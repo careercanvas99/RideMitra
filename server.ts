@@ -1,0 +1,5499 @@
+import 'dotenv/config';
+import crypto from 'crypto';
+import express from 'express';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { and, desc, eq, gte, ilike, inArray, lte, or, sql } from 'drizzle-orm';
+import { createServer as createViteServer } from 'vite';
+import { db } from './src/db/index.ts';
+import {
+  auditLogs,
+  bookingPassengers,
+  bookings,
+  commissionSettings,
+  commissionSettlements,
+  driverPayouts,
+  driverProfiles,
+  messages,
+  notifications,
+  passengerProfiles,
+  payments,
+  platformPaymentSettings,
+  profiles,
+  refunds,
+  reviews,
+  rideSeats,
+  rideStops,
+  rides,
+  supportTickets,
+  tripCommissions,
+  userCredentials,
+  userRoles,
+  vehicleDocuments,
+  vehicles,
+} from './src/db/schema.ts';
+import { ensureSeedData, generatePlatformUpiQr } from './src/db/seed.ts';
+import {
+  AuthRequest,
+  DEFAULT_OWNER_ADMIN_EMAIL,
+  isConfiguredAdminEmail,
+  loadAuthUserByProfileId,
+  optionalAuth,
+  rateLimit,
+  requireAuth,
+  requireRole,
+} from './src/middleware/auth.ts';
+import {
+  calculateTripCommission,
+  CommissionRuleInput,
+  CommissionType,
+  DEFAULT_PLATFORM_COMMISSION_RULE,
+  DRIVER_RESTRICTION_MESSAGE,
+  DRIVER_VERIFICATION_MESSAGE,
+  DRIVER_WARNING_MESSAGE,
+} from './src/lib/commission.ts';
+import { findCityCoordinates, haversineDistanceKm } from './src/lib/indianCities.ts';
+import {
+  encryptCredentialField,
+  hashCredentialLookup,
+  hashPassword,
+  signSessionToken,
+  verifyPassword,
+} from './src/lib/security.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+type DbTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+function maskEmailHint(email: string): string {
+  const [local, domain] = email.split('@');
+  if (!local || !domain) return email;
+  const visible = local.slice(0, 3);
+  return `${visible}***@${domain}`;
+}
+
+function escapeCsvCell(val: unknown): string {
+  const str = String(val ?? '');
+  if (/[",\r\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+async function getActiveGlobalCommissionRule(txOrDb: DbTransaction | typeof db = db): Promise<CommissionRuleInput> {
+  const [def] = await txOrDb
+    .select()
+    .from(commissionSettings)
+    .where(and(eq(commissionSettings.isDefault, true), eq(commissionSettings.isActive, true)))
+    .orderBy(desc(commissionSettings.effectiveFrom))
+    .limit(1);
+
+  if (!def) {
+    return { ...DEFAULT_PLATFORM_COMMISSION_RULE };
+  }
+
+  return {
+    commissionType: def.commissionType as CommissionType,
+    fixedAmountPaise: def.fixedAmountPaise,
+    percentageBps: def.percentageBps,
+    minCommissionPaise: def.minCommissionPaise,
+    maxCommissionPaise: def.maxCommissionPaise,
+    appliedSource: 'global_default',
+    commissionSettingId: def.id,
+  };
+}
+
+async function resolveRuleForRide(
+  ride: {
+    commissionOverrideType: string | null;
+    commissionOverrideValue: number | null;
+  },
+  txOrDb: DbTransaction | typeof db = db
+): Promise<CommissionRuleInput> {
+  if (ride.commissionOverrideType && ride.commissionOverrideValue !== null) {
+    return {
+      commissionType: ride.commissionOverrideType as CommissionType,
+      fixedAmountPaise:
+        ride.commissionOverrideType === 'fixed' ? ride.commissionOverrideValue : 0,
+      percentageBps:
+        ride.commissionOverrideType === 'percentage' ? ride.commissionOverrideValue : 0,
+      minCommissionPaise: 0,
+      maxCommissionPaise: 0,
+      appliedSource: 'ride_override',
+      commissionSettingId: null,
+    };
+  }
+  return getActiveGlobalCommissionRule(txOrDb);
+}
+
+/**
+ * Authoritative PostgreSQL wallet & restriction calculator for a driver.
+ * Enforces the 2-unpaid-completed-rides restriction and payment verification hold.
+ */
+async function recalculateDriverCommissionWallet(
+  tx: DbTransaction,
+  driverProfileId: string,
+  options?: { clearManualAdminSuspension?: boolean }
+) {
+  const [drv] = await tx
+    .select()
+    .from(driverProfiles)
+    .where(eq(driverProfiles.id, driverProfileId));
+  if (!drv) return null;
+
+  const comms = await tx
+    .select()
+    .from(tripCommissions)
+    .where(eq(tripCommissions.driverProfileId, driverProfileId));
+
+  const activeComms = comms.filter((c) => c.status !== 'reversed');
+  const unpaidComms = activeComms.filter((c) =>
+    ['pending', 'payment_verification', 'rejected'].includes(c.status)
+  );
+  const paidComms = activeComms.filter((c) => c.status === 'paid');
+
+  const unpaidRideIds = new Set(unpaidComms.map((c) => c.rideId));
+  const unpaidCompletedRidesCount = unpaidRideIds.size;
+  const pendingCommissionPaise = unpaidComms.reduce((sum, c) => sum + c.adminCommissionPaise, 0);
+  const paidCommissionPaise = paidComms.reduce((sum, c) => sum + c.adminCommissionPaise, 0);
+
+  const pendingSettlements = await tx
+    .select()
+    .from(commissionSettlements)
+    .where(
+      and(
+        eq(commissionSettlements.driverProfileId, driverProfileId),
+        eq(commissionSettlements.status, 'payment_verification')
+      )
+    );
+
+  const isManualSuspended =
+    !options?.clearManualAdminSuspension &&
+    drv.accountStatus === 'temporarily_restricted' &&
+    drv.restrictionReason.startsWith('Admin suspended:');
+
+  let accountStatus: 'active' | 'payment_pending' | 'temporarily_restricted' | 'payment_verification' = 'active';
+  let restrictionReason = '';
+
+  if (isManualSuspended) {
+    accountStatus = 'temporarily_restricted';
+    restrictionReason = drv.restrictionReason;
+  } else if (pendingSettlements.length > 0) {
+    accountStatus = 'payment_verification';
+    restrictionReason = DRIVER_VERIFICATION_MESSAGE;
+  } else if (unpaidCompletedRidesCount >= 2) {
+    accountStatus = 'temporarily_restricted';
+    restrictionReason = DRIVER_RESTRICTION_MESSAGE;
+  } else if (unpaidCompletedRidesCount === 1) {
+    accountStatus = 'payment_pending';
+    restrictionReason = '';
+  } else {
+    accountStatus = 'active';
+    restrictionReason = '';
+  }
+
+  const [updated] = await tx
+    .update(driverProfiles)
+    .set({
+      accountStatus,
+      unpaidCompletedRidesCount,
+      pendingCommissionPaise,
+      paidCommissionPaise,
+      restrictionReason,
+      updatedAt: new Date(),
+    })
+    .where(eq(driverProfiles.id, driverProfileId))
+    .returning();
+
+  return updated;
+}
+
+async function assertDriverEligibleForNewBookings(
+  tx: DbTransaction,
+  driverProfileId: string
+): Promise<void> {
+  await tx.execute(sql`SELECT id FROM driver_profiles WHERE id = ${driverProfileId} FOR UPDATE`);
+  const drv = await recalculateDriverCommissionWallet(tx, driverProfileId);
+  if (!drv) {
+    throw new Error('DRIVER_NOT_FOUND');
+  }
+  if (drv.accountStatus === 'payment_verification') {
+    throw new Error('DRIVER_PAYMENT_VERIFICATION_HOLD');
+  }
+  if (drv.accountStatus === 'temporarily_restricted' || drv.unpaidCompletedRidesCount >= 2) {
+    throw new Error('DRIVER_COMMISSION_RESTRICTED');
+  }
+}
+
+async function writeAuditLog(
+  params: {
+    actorProfileId?: string | null;
+    actorEmail?: string;
+    actorRole?: string;
+    action: string;
+    entityType: string;
+    entityId: string;
+    details?: Record<string, unknown>;
+    ipAddress?: string;
+    isDemo?: boolean;
+  },
+  txOrDb: DbTransaction | typeof db = db
+) {
+  await txOrDb.insert(auditLogs).values({
+    actorProfileId: params.actorProfileId || null,
+    actorEmail: params.actorEmail || 'system',
+    actorRole: params.actorRole || 'system',
+    action: params.action,
+    entityType: params.entityType,
+    entityId: params.entityId,
+    details: params.details || {},
+    ipAddress: params.ipAddress || '',
+    isDemo: Boolean(params.isDemo),
+  });
+}
+
+async function getOrInitPlatformPaymentSettings() {
+  const [existing] = await db.select().from(platformPaymentSettings).limit(1);
+  if (existing) return existing;
+  const upiId = 'ridemitra.settlements@upi';
+  const accountHolderName = 'RideMitra Mobility India';
+  const qrCodeDataUrl = await generatePlatformUpiQr(
+    upiId,
+    accountHolderName,
+    undefined,
+    'RideMitra Driver Commission Settlement'
+  );
+  const [created] = await db
+    .insert(platformPaymentSettings)
+    .values({
+      upiId,
+      accountHolderName,
+      bankName: 'HDFC Bank (Hyderabad Jubilee Hills)',
+      bankAccountNumber: '50200084910234',
+      bankIfsc: 'HDFC0000512',
+      paymentInstructions:
+        'Pay your pending commission via any UPI app to the UPI ID or QR above, then submit the UTR reference and payment screenshot for admin verification.',
+      qrCodeDataUrl,
+    })
+    .returning();
+  return created;
+}
+
+async function startServer() {
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '4mb' }));
+
+  // Ensure demo dataset & platform UPI settings are initialized lazily on API traffic
+  app.use('/api', async (_req, _res, next) => {
+    await ensureSeedData();
+    next();
+  });
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, service: 'RideMitra API', timestamp: new Date().toISOString() });
+  });
+
+  app.get('/api/config/public', async (_req, res) => {
+    try {
+      const globalRule = await getActiveGlobalCommissionRule();
+      const paySettings = await getOrInitPlatformPaymentSettings();
+      res.json({
+        paymentModel: 'cash_and_direct_upi',
+        googleMapsConfigured: Boolean(process.env.VITE_GOOGLE_MAPS_API_KEY),
+        defaultCommission: globalRule,
+        platformUpiId: paySettings.upiId,
+      });
+    } catch (err) {
+      console.error('Failed to load public config:', err);
+      res.status(500).json({ error: 'Failed to load configuration' });
+    }
+  });
+
+  // =========================================================================
+  // ENCRYPTED CREDENTIAL AUTHENTICATION & ADMIN CLAIM
+  // =========================================================================
+
+  app.get('/api/auth/admin-claim-status', async (_req, res) => {
+    try {
+      const adminEmail = (process.env.ADMIN_EMAIL || DEFAULT_OWNER_ADMIN_EMAIL).trim().toLowerCase();
+      const adminHash = hashCredentialLookup(adminEmail);
+      const [existing] = await db
+        .select({ id: userCredentials.id })
+        .from(userCredentials)
+        .where(eq(userCredentials.emailHash, adminHash));
+
+      res.json({
+        claimed: Boolean(existing),
+        adminEmailHint: maskEmailHint(adminEmail),
+      });
+    } catch (err) {
+      console.error('Admin claim status error:', err);
+      res.status(500).json({ error: 'Failed to check admin setup status' });
+    }
+  });
+
+  app.post('/api/auth/admin-claim', rateLimit(10, 60000), async (req, res) => {
+    try {
+      const { email, username, password } = req.body as {
+        email?: string;
+        username?: string;
+        password?: string;
+      };
+      const normalizedEmail = (email || '').trim().toLowerCase();
+      if (!normalizedEmail || !isConfiguredAdminEmail(normalizedEmail)) {
+        return res.status(403).json({
+          error: 'Only the configured platform owner email can claim Super Admin credentials.',
+        });
+      }
+      if (!password || password.length < 8) {
+        return res.status(400).json({ error: 'Password must be at least 8 characters long.' });
+      }
+
+      const envPasscode = (process.env.ADMIN_PASSCODE || '').trim();
+      const emailHash = hashCredentialLookup(normalizedEmail);
+
+      const [existingCred] = await db
+        .select()
+        .from(userCredentials)
+        .where(eq(userCredentials.emailHash, emailHash));
+
+      // If admin credentials already exist, require env passcode or refuse duplicate claim
+      if (existingCred) {
+        if (!envPasscode || password !== envPasscode) {
+          return res.status(409).json({
+            error: 'Super Admin credentials are already configured. Please sign in with your email and password.',
+          });
+        }
+      }
+
+      const safeUsername = (username || normalizedEmail.split('@')[0] || 'Admin').trim();
+      const usernameHash = hashCredentialLookup(safeUsername);
+      const encEmail = encryptCredentialField(normalizedEmail);
+      const encUsername = encryptCredentialField(safeUsername);
+      const pwHash = hashPassword(password);
+
+      const profileId = await db.transaction(async (tx) => {
+        const [existingProf] = await tx
+          .select()
+          .from(profiles)
+          .where(eq(profiles.email, normalizedEmail));
+
+        let profId: string;
+        if (existingProf) {
+          await tx
+            .update(profiles)
+            .set({
+              encryptedEmail: encEmail,
+              encryptedUsername: encUsername,
+              emailVerified: true,
+              updatedAt: new Date(),
+            })
+            .where(eq(profiles.id, existingProf.id));
+          profId = existingProf.id;
+        } else {
+          const [inserted] = await tx
+            .insert(profiles)
+            .values({
+              uid: `cred-${crypto.randomUUID()}`,
+              fullName: safeUsername,
+              email: normalizedEmail,
+              encryptedEmail: encEmail,
+              encryptedUsername: encUsername,
+              city: 'Hyderabad',
+              state: 'Telangana',
+              emailVerified: true,
+              isDemo: false,
+            })
+            .returning();
+          profId = inserted.id;
+        }
+
+        await tx
+          .insert(userCredentials)
+          .values({
+            profileId: profId,
+            emailHash,
+            usernameHash,
+            encryptedEmail: encEmail,
+            encryptedUsername: encUsername,
+            passwordHash: pwHash,
+            isAdminCredential: true,
+          })
+          .onConflictDoUpdate({
+            target: userCredentials.profileId,
+            set: {
+              emailHash,
+              usernameHash,
+              encryptedEmail: encEmail,
+              encryptedUsername: encUsername,
+              passwordHash: pwHash,
+              isAdminCredential: true,
+              updatedAt: new Date(),
+            },
+          });
+
+        await tx
+          .insert(userRoles)
+          .values([
+            { profileId: profId, role: 'passenger' },
+            { profileId: profId, role: 'super_admin' },
+          ])
+          .onConflictDoNothing();
+
+        return profId;
+      });
+
+      const authUser = await loadAuthUserByProfileId(profileId);
+      const token = signSessionToken({
+        uid: authUser!.uid,
+        profileId: authUser!.profileId,
+        email: authUser!.email,
+      });
+
+      await writeAuditLog({
+        actorProfileId: authUser!.profileId,
+        actorEmail: authUser!.email,
+        actorRole: 'super_admin',
+        action: 'ADMIN_CREDENTIAL_CONFIGURED',
+        entityType: 'user_credentials',
+        entityId: authUser!.profileId,
+      });
+
+      res.status(201).json({ token, user: authUser });
+    } catch (err) {
+      console.error('Admin claim failed:', err);
+      res.status(500).json({ error: 'Failed to configure admin credentials' });
+    }
+  });
+
+  app.post('/api/auth/register', rateLimit(15, 60000), async (req, res) => {
+    try {
+      const { fullName, username, email, password, phone, city } = req.body as Record<string, string>;
+      const cleanEmail = (email || '').trim().toLowerCase();
+      const cleanUsername = (username || cleanEmail.split('@')[0] || '').trim();
+      const cleanName = (fullName || cleanUsername).trim();
+
+      if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        return res.status(400).json({ error: 'Please enter a valid email address.' });
+      }
+      if (!password || password.length < 8) {
+        return res.status(400).json({ error: 'Password must be at least 8 characters long.' });
+      }
+      if (cleanName.length < 2) {
+        return res.status(400).json({ error: 'Full name is required.' });
+      }
+      if (isConfiguredAdminEmail(cleanEmail)) {
+        return res.status(403).json({
+          error: 'This email is reserved for platform Super Admin. Use Admin Setup or Sign In instead.',
+        });
+      }
+
+      const emailHash = hashCredentialLookup(cleanEmail);
+      const usernameHash = hashCredentialLookup(cleanUsername);
+
+      const [dupEmail] = await db
+        .select({ id: userCredentials.id })
+        .from(userCredentials)
+        .where(eq(userCredentials.emailHash, emailHash));
+      if (dupEmail) {
+        return res.status(409).json({ error: 'An account with this email already exists. Please sign in.' });
+      }
+
+      const [dupUser] = await db
+        .select({ id: userCredentials.id })
+        .from(userCredentials)
+        .where(eq(userCredentials.usernameHash, usernameHash));
+      if (dupUser) {
+        return res.status(409).json({ error: 'This username is already taken. Choose another.' });
+      }
+
+      const encEmail = encryptCredentialField(cleanEmail);
+      const encUsername = encryptCredentialField(cleanUsername);
+      const pwHash = hashPassword(password);
+
+      const profileId = await db.transaction(async (tx) => {
+        const [existingProf] = await tx
+          .select()
+          .from(profiles)
+          .where(eq(profiles.email, cleanEmail));
+
+        let profId: string;
+        if (existingProf) {
+          await tx
+            .update(profiles)
+            .set({
+              fullName: cleanName,
+              encryptedEmail: encEmail,
+              encryptedUsername: encUsername,
+              phone: phone?.trim() || existingProf.phone,
+              city: city?.trim() || existingProf.city,
+              updatedAt: new Date(),
+            })
+            .where(eq(profiles.id, existingProf.id));
+          profId = existingProf.id;
+        } else {
+          const [created] = await tx
+            .insert(profiles)
+            .values({
+              uid: `cred-${crypto.randomUUID()}`,
+              fullName: cleanName,
+              email: cleanEmail,
+              encryptedEmail: encEmail,
+              encryptedUsername: encUsername,
+              phone: phone?.trim() || '',
+              city: city?.trim() || 'Hyderabad',
+              state: 'Telangana',
+              emailVerified: true,
+              isDemo: false,
+            })
+            .returning();
+          profId = created.id;
+        }
+
+        await tx.insert(userCredentials).values({
+          profileId: profId,
+          emailHash,
+          usernameHash,
+          encryptedEmail: encEmail,
+          encryptedUsername: encUsername,
+          passwordHash: pwHash,
+          isAdminCredential: false,
+        });
+
+        await tx
+          .insert(userRoles)
+          .values({ profileId: profId, role: 'passenger' })
+          .onConflictDoNothing();
+
+        return profId;
+      });
+
+      const authUser = await loadAuthUserByProfileId(profileId);
+      const token = signSessionToken({
+        uid: authUser!.uid,
+        profileId: authUser!.profileId,
+        email: authUser!.email,
+      });
+
+      await writeAuditLog({
+        actorProfileId: authUser!.profileId,
+        actorEmail: authUser!.email,
+        actorRole: 'passenger',
+        action: 'USER_REGISTERED_CREDENTIALS',
+        entityType: 'profiles',
+        entityId: authUser!.profileId,
+      });
+
+      res.status(201).json({ token, user: authUser });
+    } catch (err) {
+      console.error('Register error:', err);
+      res.status(500).json({ error: 'Registration failed' });
+    }
+  });
+
+  app.post('/api/auth/login', rateLimit(20, 60000), async (req, res) => {
+    try {
+      const { identifier, email, password } = req.body as {
+        identifier?: string;
+        email?: string;
+        password?: string;
+      };
+      const loginKey = (identifier || email || '').trim().toLowerCase();
+      if (!loginKey || !password) {
+        return res.status(400).json({ error: 'Email/username and password are required.' });
+      }
+
+      const lookupHash = hashCredentialLookup(loginKey);
+      let [cred] = await db
+        .select()
+        .from(userCredentials)
+        .where(or(eq(userCredentials.emailHash, lookupHash), eq(userCredentials.usernameHash, lookupHash)));
+
+      // Support env-configured ADMIN_PASSCODE for first-time login if no credential row exists yet
+      if (!cred && isConfiguredAdminEmail(loginKey)) {
+        const envPasscode = (process.env.ADMIN_PASSCODE || '').trim();
+        if (envPasscode && password === envPasscode) {
+          const encEmail = encryptCredentialField(loginKey);
+          const encUsername = encryptCredentialField('RideMitra Super Admin');
+          const pwHash = hashPassword(password);
+          const profId = await db.transaction(async (tx) => {
+            const [existingProf] = await tx
+              .select()
+              .from(profiles)
+              .where(eq(profiles.email, loginKey));
+            let pid = existingProf?.id;
+            if (!pid) {
+              const [created] = await tx
+                .insert(profiles)
+                .values({
+                  uid: `cred-${crypto.randomUUID()}`,
+                  fullName: 'RideMitra Super Admin',
+                  email: loginKey,
+                  encryptedEmail: encEmail,
+                  encryptedUsername: encUsername,
+                  city: 'Hyderabad',
+                  state: 'Telangana',
+                  emailVerified: true,
+                  isDemo: false,
+                })
+                .returning();
+              pid = created.id;
+            }
+            const [insertedCred] = await tx
+              .insert(userCredentials)
+              .values({
+                profileId: pid,
+                emailHash: hashCredentialLookup(loginKey),
+                usernameHash: hashCredentialLookup('ridemitra_admin'),
+                encryptedEmail: encEmail,
+                encryptedUsername: encUsername,
+                passwordHash: pwHash,
+                isAdminCredential: true,
+              })
+              .returning();
+            cred = insertedCred;
+            await tx
+              .insert(userRoles)
+              .values([
+                { profileId: pid, role: 'passenger' },
+                { profileId: pid, role: 'super_admin' },
+              ])
+              .onConflictDoNothing();
+            return pid;
+          });
+          const authUser = await loadAuthUserByProfileId(profId);
+          const token = signSessionToken({
+            uid: authUser!.uid,
+            profileId: authUser!.profileId,
+            email: authUser!.email,
+          });
+          return res.json({ token, user: authUser });
+        }
+      }
+
+      if (!cred || !verifyPassword(password, cred.passwordHash)) {
+        return res.status(401).json({ error: 'Invalid username/email or password.' });
+      }
+
+      if (cred.isAdminCredential) {
+        await db
+          .insert(userRoles)
+          .values({ profileId: cred.profileId, role: 'super_admin' })
+          .onConflictDoNothing();
+      }
+
+      const authUser = await loadAuthUserByProfileId(cred.profileId);
+      if (!authUser) {
+        return res.status(401).json({ error: 'Account profile not found.' });
+      }
+
+      const token = signSessionToken({
+        uid: authUser.uid,
+        profileId: authUser.profileId,
+        email: authUser.email,
+      });
+
+      res.json({ token, user: authUser });
+    } catch (err) {
+      console.error('Login error:', err);
+      res.status(500).json({ error: 'Sign in failed' });
+    }
+  });
+
+  // Auth & Profile
+  app.get('/api/auth/me', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const ctx = req.authUser!;
+      const [profile] = await db.select().from(profiles).where(eq(profiles.id, ctx.profileId));
+      const [driverProfile] = ctx.driverProfileId
+        ? await db.select().from(driverProfiles).where(eq(driverProfiles.id, ctx.driverProfileId))
+        : [null];
+      const [passengerProfile] = ctx.passengerProfileId
+        ? await db.select().from(passengerProfiles).where(eq(passengerProfiles.id, ctx.passengerProfileId))
+        : [null];
+      const driverVehicles = driverProfile
+        ? await db.select().from(vehicles).where(eq(vehicles.driverProfileId, driverProfile.id))
+        : [];
+      const userNotifications = await db
+        .select()
+        .from(notifications)
+        .where(eq(notifications.profileId, ctx.profileId))
+        .orderBy(desc(notifications.createdAt))
+        .limit(20);
+
+      res.json({
+        profile,
+        roles: ctx.roles,
+        driverProfile,
+        passengerProfile,
+        vehicles: driverVehicles,
+        notifications: userNotifications,
+      });
+    } catch (err) {
+      console.error('Error loading /api/auth/me:', err);
+      res.status(500).json({ error: 'Failed to load user profile' });
+    }
+  });
+
+  app.patch('/api/profile', requireAuth, rateLimit(30, 60000), async (req: AuthRequest, res) => {
+    try {
+      const ctx = req.authUser!;
+      const {
+        fullName,
+        phone,
+        city,
+        state,
+        bio,
+        emergencyContactName,
+        emergencyContactPhone,
+        verifyMobileOtp,
+      } = req.body as Record<string, unknown>;
+
+      const updates: Partial<typeof profiles.$inferInsert> = {
+        updatedAt: new Date(),
+      };
+
+      if (typeof fullName === 'string' && fullName.trim().length >= 2) {
+        updates.fullName = fullName.trim().slice(0, 120);
+      }
+      if (typeof phone === 'string') {
+        const cleaned = phone.trim();
+        if (cleaned && !/^[+\d\s-]{8,18}$/.test(cleaned)) {
+          return res.status(400).json({ error: 'Please enter a valid Indian mobile number.' });
+        }
+        updates.phone = cleaned;
+      }
+      if (typeof city === 'string' && city.trim()) updates.city = city.trim().slice(0, 80);
+      if (typeof state === 'string' && state.trim()) updates.state = state.trim().slice(0, 80);
+      if (typeof bio === 'string') updates.bio = bio.trim().slice(0, 400);
+      if (typeof emergencyContactName === 'string') {
+        updates.emergencyContactName = emergencyContactName.trim().slice(0, 100);
+      }
+      if (typeof emergencyContactPhone === 'string') {
+        updates.emergencyContactPhone = emergencyContactPhone.trim().slice(0, 20);
+      }
+      if (verifyMobileOtp === true) {
+        updates.mobileVerified = true;
+      }
+
+      const [updated] = await db
+        .update(profiles)
+        .set(updates)
+        .where(eq(profiles.id, ctx.profileId))
+        .returning();
+
+      res.json({ profile: updated });
+    } catch (err) {
+      console.error('Profile update failed:', err);
+      res.status(500).json({ error: 'Failed to update profile' });
+    }
+  });
+
+  app.post('/api/notifications/read-all', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      await db
+        .update(notifications)
+        .set({ isRead: true })
+        .where(eq(notifications.profileId, req.authUser!.profileId));
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Failed to mark notifications read:', err);
+      res.status(500).json({ error: 'Failed to update notifications' });
+    }
+  });
+
+  // =========================================================================
+  // PUBLIC RIDE DISCOVERY
+  // =========================================================================
+
+  app.get('/api/rides', optionalAuth, async (req: AuthRequest, res) => {
+    try {
+      const from = String(req.query.from || '').trim();
+      const to = String(req.query.to || '').trim();
+      const dateStr = String(req.query.date || '').trim();
+      const seatsNeeded = Math.max(1, Number(req.query.seats || 1));
+      const vehicleType = String(req.query.vehicleType || '').trim().toLowerCase();
+      const maxPriceInr = Number(req.query.maxPriceInr || 0);
+      const departureWindow = String(req.query.departureWindow || '').trim().toLowerCase();
+      const includeAllStatuses = req.query.allStatuses === 'true';
+
+      const conditions = [];
+      if (!includeAllStatuses) {
+        conditions.push(or(eq(rides.status, 'scheduled'), eq(rides.status, 'active')));
+        // Hide rides from temporarily restricted or payment-verification-held drivers
+        conditions.push(
+          or(
+            eq(driverProfiles.accountStatus, 'active'),
+            eq(driverProfiles.accountStatus, 'payment_pending')
+          )
+        );
+      }
+      if (from) conditions.push(ilike(rides.originCity, `%${from}%`));
+      if (to) conditions.push(ilike(rides.destinationCity, `%${to}%`));
+      if (seatsNeeded > 0) conditions.push(gte(rides.availableSeats, seatsNeeded));
+      if (maxPriceInr > 0) conditions.push(lte(rides.pricePerSeatPaise, Math.round(maxPriceInr * 100)));
+      if (dateStr && /^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+        const start = new Date(`${dateStr}T00:00:00.000Z`);
+        const end = new Date(`${dateStr}T23:59:59.999Z`);
+        conditions.push(gte(rides.departureTime, start));
+        conditions.push(lte(rides.departureTime, end));
+      }
+
+      const rawRides = await db
+        .select({
+          ride: rides,
+          driver: driverProfiles,
+          driverUser: {
+            id: profiles.id,
+            fullName: profiles.fullName,
+            avatarUrl: profiles.avatarUrl,
+            city: profiles.city,
+            mobileVerified: profiles.mobileVerified,
+            emailVerified: profiles.emailVerified,
+            isDemo: profiles.isDemo,
+          },
+          vehicle: {
+            id: vehicles.id,
+            makeModel: vehicles.makeModel,
+            vehicleType: vehicles.vehicleType,
+            color: vehicles.color,
+            acAvailable: vehicles.acAvailable,
+            verificationStatus: vehicles.verificationStatus,
+            photoUrl: vehicles.photoUrl,
+          },
+        })
+        .from(rides)
+        .innerJoin(driverProfiles, eq(rides.driverProfileId, driverProfiles.id))
+        .innerJoin(profiles, eq(driverProfiles.profileId, profiles.id))
+        .innerJoin(vehicles, eq(rides.vehicleId, vehicles.id))
+        .where(conditions.length > 0 ? and(...conditions) : undefined)
+        .orderBy(rides.departureTime);
+
+      const globalRule = await getActiveGlobalCommissionRule();
+
+      const filtered = rawRides.filter((row) => {
+        if (vehicleType && vehicleType !== 'all' && row.vehicle.vehicleType.toLowerCase() !== vehicleType) {
+          return false;
+        }
+        if (departureWindow && departureWindow !== 'all') {
+          const hr = new Date(row.ride.departureTime).getHours();
+          if (departureWindow === 'morning' && (hr < 5 || hr >= 12)) return false;
+          if (departureWindow === 'afternoon' && (hr < 12 || hr >= 17)) return false;
+          if (departureWindow === 'evening' && (hr < 17 || hr >= 21)) return false;
+          if (departureWindow === 'night' && hr >= 5 && hr < 21) return false;
+        }
+        return true;
+      });
+
+      const rideIds = filtered.map((r) => r.ride.id);
+      const stopsMap: Record<string, Array<typeof rideStops.$inferSelect>> = {};
+      if (rideIds.length > 0) {
+        const allStops = await db.select().from(rideStops).where(inArray(rideStops.rideId, rideIds));
+        for (const st of allStops) {
+          if (!stopsMap[st.rideId]) stopsMap[st.rideId] = [];
+          stopsMap[st.rideId].push(st);
+        }
+      }
+
+      const enriched = filtered.map((row) => {
+        const rule =
+          row.ride.commissionOverrideType && row.ride.commissionOverrideValue !== null
+            ? {
+                commissionType: row.ride.commissionOverrideType as CommissionType,
+                fixedAmountPaise:
+                  row.ride.commissionOverrideType === 'fixed'
+                    ? row.ride.commissionOverrideValue
+                    : 0,
+                percentageBps:
+                  row.ride.commissionOverrideType === 'percentage'
+                    ? row.ride.commissionOverrideValue
+                    : 0,
+                minCommissionPaise: 0,
+                maxCommissionPaise: 0,
+                appliedSource: 'ride_override' as const,
+              }
+            : globalRule;
+
+        const sampleCalc = calculateTripCommission(row.ride.pricePerSeatPaise, rule);
+
+        return {
+          ...row.ride,
+          driver: {
+            id: row.driver.id,
+            profileId: row.driverUser.id,
+            fullName: row.driverUser.fullName,
+            avatarUrl: row.driverUser.avatarUrl,
+            city: row.driverUser.city,
+            licenseVerified: row.driver.licenseStatus === 'verified',
+            mobileVerified: row.driverUser.mobileVerified,
+            ratingAvg: row.driver.ratingAvg,
+            ratingCount: row.driver.ratingCount,
+            totalTrips: row.driver.totalTrips,
+            accountStatus: row.driver.accountStatus,
+            isDemo: row.driverUser.isDemo,
+          },
+          vehicle: row.vehicle,
+          stops: (stopsMap[row.ride.id] || []).sort((a, b) => a.stopOrder - b.stopOrder),
+          pricingPreview: sampleCalc,
+        };
+      });
+
+      res.json({ rides: enriched });
+    } catch (err) {
+      console.error('Ride search failed:', err);
+      res.status(500).json({ error: 'Failed to search rides' });
+    }
+  });
+
+  app.get('/api/rides/:id', async (req, res) => {
+    try {
+      const rideId = req.params.id;
+      const [row] = await db
+        .select({
+          ride: rides,
+          driver: driverProfiles,
+          driverUser: {
+            id: profiles.id,
+            fullName: profiles.fullName,
+            avatarUrl: profiles.avatarUrl,
+            city: profiles.city,
+            bio: profiles.bio,
+            mobileVerified: profiles.mobileVerified,
+            emailVerified: profiles.emailVerified,
+            isDemo: profiles.isDemo,
+          },
+          vehicle: {
+            id: vehicles.id,
+            makeModel: vehicles.makeModel,
+            vehicleType: vehicles.vehicleType,
+            color: vehicles.color,
+            acAvailable: vehicles.acAvailable,
+            seatCapacity: vehicles.seatCapacity,
+            verificationStatus: vehicles.verificationStatus,
+            photoUrl: vehicles.photoUrl,
+          },
+        })
+        .from(rides)
+        .innerJoin(driverProfiles, eq(rides.driverProfileId, driverProfiles.id))
+        .innerJoin(profiles, eq(driverProfiles.profileId, profiles.id))
+        .innerJoin(vehicles, eq(rides.vehicleId, vehicles.id))
+        .where(eq(rides.id, rideId));
+
+      if (!row) {
+        return res.status(404).json({ error: 'Ride not found' });
+      }
+
+      const stops = await db.select().from(rideStops).where(eq(rideStops.rideId, rideId));
+      const seats = await db.select().from(rideSeats).where(eq(rideSeats.rideId, rideId));
+      const driverReviews = await db
+        .select({
+          id: reviews.id,
+          rating: reviews.rating,
+          comment: reviews.comment,
+          createdAt: reviews.createdAt,
+          reviewerName: profiles.fullName,
+        })
+        .from(reviews)
+        .innerJoin(profiles, eq(reviews.reviewerProfileId, profiles.id))
+        .where(eq(reviews.revieweeProfileId, row.driverUser.id))
+        .orderBy(desc(reviews.createdAt))
+        .limit(10);
+
+      const rule = await resolveRuleForRide(row.ride);
+
+      res.json({
+        ride: {
+          ...row.ride,
+          driver: {
+            id: row.driver.id,
+            profileId: row.driverUser.id,
+            fullName: row.driverUser.fullName,
+            avatarUrl: row.driverUser.avatarUrl,
+            city: row.driverUser.city,
+            bio: row.driverUser.bio,
+            licenseVerified: row.driver.licenseStatus === 'verified',
+            mobileVerified: row.driverUser.mobileVerified,
+            ratingAvg: row.driver.ratingAvg,
+            ratingCount: row.driver.ratingCount,
+            totalTrips: row.driver.totalTrips,
+            accountStatus: row.driver.accountStatus,
+            isDemo: row.driverUser.isDemo,
+          },
+          vehicle: row.vehicle,
+          stops: stops.sort((a, b) => a.stopOrder - b.stopOrder),
+          seats: seats.sort((a, b) => a.seatNumber - b.seatNumber),
+          reviews: driverReviews,
+          commissionRule: rule,
+        },
+      });
+    } catch (err) {
+      console.error('Ride detail fetch failed:', err);
+      res.status(500).json({ error: 'Failed to load ride details' });
+    }
+  });
+
+  // =========================================================================
+  // DRIVER ONBOARDING, DASHBOARD, COMMISSION WALLET & UPI SETTLEMENT
+  // =========================================================================
+
+  app.post('/api/driver/register', requireAuth, rateLimit(20, 60000), async (req: AuthRequest, res) => {
+    try {
+      const ctx = req.authUser!;
+      const {
+        fullName,
+        phone,
+        licenseNumber,
+        aadhaarLast4,
+        registrationNumber,
+        makeModel,
+        vehicleType,
+        color,
+        seatCapacity,
+        acAvailable,
+        instantBookDefault,
+      } = req.body as Record<string, unknown>;
+
+      if (typeof licenseNumber !== 'string' || licenseNumber.trim().length < 6) {
+        return res.status(400).json({ error: 'Valid driving licence number is required.' });
+      }
+      if (typeof registrationNumber !== 'string' || registrationNumber.trim().length < 5) {
+        return res.status(400).json({ error: 'Valid vehicle registration number (e.g., TS 09 AB 1234) is required.' });
+      }
+      if (typeof makeModel !== 'string' || makeModel.trim().length < 2) {
+        return res.status(400).json({ error: 'Vehicle model is required.' });
+      }
+
+      const seats = Math.max(1, Math.min(7, Number(seatCapacity || 4)));
+      const cleanReg = registrationNumber.trim().toUpperCase();
+
+      const result = await db.transaction(async (tx) => {
+        if (typeof fullName === 'string' && fullName.trim().length >= 2) {
+          await tx
+            .update(profiles)
+            .set({
+              fullName: fullName.trim(),
+              phone: typeof phone === 'string' ? phone.trim() : undefined,
+              updatedAt: new Date(),
+            })
+            .where(eq(profiles.id, ctx.profileId));
+        }
+
+        await tx
+          .insert(userRoles)
+          .values({ profileId: ctx.profileId, role: 'driver' })
+          .onConflictDoNothing();
+
+        const [dp] = await tx
+          .insert(driverProfiles)
+          .values({
+            profileId: ctx.profileId,
+            licenseNumber: licenseNumber.trim().toUpperCase(),
+            licenseStatus: 'pending',
+            aadhaarLast4: typeof aadhaarLast4 === 'string' ? aadhaarLast4.trim().slice(0, 4) : '',
+            instantBookDefault: Boolean(instantBookDefault),
+            accountStatus: 'active',
+            isDemo: false,
+          })
+          .onConflictDoUpdate({
+            target: driverProfiles.profileId,
+            set: {
+              licenseNumber: licenseNumber.trim().toUpperCase(),
+              aadhaarLast4: typeof aadhaarLast4 === 'string' ? aadhaarLast4.trim().slice(0, 4) : '',
+              instantBookDefault: Boolean(instantBookDefault),
+              updatedAt: new Date(),
+            },
+          })
+          .returning();
+
+        const [veh] = await tx
+          .insert(vehicles)
+          .values({
+            driverProfileId: dp.id,
+            registrationNumber: cleanReg,
+            makeModel: makeModel.trim(),
+            vehicleType: typeof vehicleType === 'string' ? vehicleType.toLowerCase() : 'sedan',
+            color: typeof color === 'string' && color.trim() ? color.trim() : 'Pearl White',
+            seatCapacity: seats,
+            acAvailable: acAvailable !== false,
+            photoUrl: '/src/assets/images/safety_verified_car_1795674179064.jpg',
+            verificationStatus: 'pending',
+            isDemo: false,
+          })
+          .onConflictDoUpdate({
+            target: vehicles.registrationNumber,
+            set: {
+              makeModel: makeModel.trim(),
+              vehicleType: typeof vehicleType === 'string' ? vehicleType.toLowerCase() : 'sedan',
+              seatCapacity: seats,
+              updatedAt: new Date(),
+            },
+          })
+          .returning();
+
+        await tx.insert(vehicleDocuments).values([
+          {
+            vehicleId: veh.id,
+            docType: 'driving_license',
+            docNumber: licenseNumber.trim().toUpperCase(),
+            verificationStatus: 'pending',
+          },
+          {
+            vehicleId: veh.id,
+            docType: 'rc_book',
+            docNumber: cleanReg,
+            verificationStatus: 'pending',
+          },
+        ]);
+
+        return { driverProfile: dp, vehicle: veh };
+      });
+
+      await writeAuditLog({
+        actorProfileId: ctx.profileId,
+        actorEmail: ctx.email,
+        actorRole: 'driver',
+        action: 'DRIVER_REGISTERED',
+        entityType: 'driver_profiles',
+        entityId: result.driverProfile.id,
+        details: { registrationNumber: cleanReg, makeModel },
+      });
+
+      res.status(201).json(result);
+    } catch (err) {
+      console.error('Driver registration error:', err);
+      res.status(500).json({ error: 'Failed to register driver profile' });
+    }
+  });
+
+  app.get('/api/driver/dashboard', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const ctx = req.authUser!;
+      if (!ctx.driverProfileId) {
+        return res.json({
+          registered: false,
+          driverProfile: null,
+          vehicles: [],
+          rides: [],
+          bookingRequests: [],
+          payouts: [],
+          summary: {
+            totalEarnedPaise: 0,
+            totalCommissionPaise: 0,
+            pendingCommissionPaise: 0,
+            paidCommissionPaise: 0,
+            unpaidCompletedRidesCount: 0,
+            completedTrips: 0,
+            accountStatus: 'active',
+          },
+        });
+      }
+
+      const dp = await db.transaction((tx) =>
+        recalculateDriverCommissionWallet(tx, ctx.driverProfileId!)
+      );
+      const driverVehicles = await db
+        .select()
+        .from(vehicles)
+        .where(eq(vehicles.driverProfileId, ctx.driverProfileId));
+      const myRides = await db
+        .select()
+        .from(rides)
+        .where(eq(rides.driverProfileId, ctx.driverProfileId))
+        .orderBy(desc(rides.departureTime));
+
+      const myRideIds = myRides.map((r) => r.id);
+      const bookingRequests =
+        myRideIds.length > 0
+          ? await db
+              .select({
+                booking: bookings,
+                ride: {
+                  id: rides.id,
+                  originCity: rides.originCity,
+                  destinationCity: rides.destinationCity,
+                  departureTime: rides.departureTime,
+                  status: rides.status,
+                },
+                passengerName: profiles.fullName,
+                passengerPhone: profiles.phone,
+                passengerCity: profiles.city,
+              })
+              .from(bookings)
+              .innerJoin(rides, eq(bookings.rideId, rides.id))
+              .innerJoin(passengerProfiles, eq(bookings.passengerProfileId, passengerProfiles.id))
+              .innerJoin(profiles, eq(passengerProfiles.profileId, profiles.id))
+              .where(eq(rides.driverProfileId, ctx.driverProfileId))
+              .orderBy(desc(bookings.createdAt))
+          : [];
+
+      const safeBookingRequests = bookingRequests.map((br) => ({
+        ...br.booking,
+        ride: br.ride,
+        passengerName: br.passengerName,
+        passengerCity: br.passengerCity,
+        passengerPhone:
+          br.booking.bookingStatus === 'confirmed' || br.booking.bookingStatus === 'completed'
+            ? br.passengerPhone
+            : 'Shared upon confirmation',
+      }));
+
+      const payouts = await db
+        .select()
+        .from(driverPayouts)
+        .where(eq(driverPayouts.driverProfileId, ctx.driverProfileId))
+        .orderBy(desc(driverPayouts.createdAt));
+
+      const comms = await db
+        .select()
+        .from(tripCommissions)
+        .where(eq(tripCommissions.driverProfileId, ctx.driverProfileId));
+
+      const activeComms = comms.filter((c) => c.status !== 'reversed');
+      const totalEarnedPaise = activeComms.reduce((acc, c) => acc + c.driverNetPaise, 0);
+      const totalCommissionPaise = activeComms.reduce((acc, c) => acc + c.adminCommissionPaise, 0);
+
+      res.json({
+        registered: true,
+        driverProfile: dp,
+        vehicles: driverVehicles,
+        rides: myRides,
+        bookingRequests: safeBookingRequests,
+        payouts,
+        summary: {
+          totalEarnedPaise,
+          totalCommissionPaise,
+          pendingCommissionPaise: dp?.pendingCommissionPaise || 0,
+          paidCommissionPaise: dp?.paidCommissionPaise || 0,
+          unpaidCompletedRidesCount: dp?.unpaidCompletedRidesCount || 0,
+          completedTrips: myRides.filter((r) => r.status === 'completed').length,
+          accountStatus: dp?.accountStatus || 'active',
+        },
+      });
+    } catch (err) {
+      console.error('Driver dashboard error:', err);
+      res.status(500).json({ error: 'Failed to load driver dashboard' });
+    }
+  });
+
+  app.get('/api/driver/wallet', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const ctx = req.authUser!;
+      if (!ctx.driverProfileId) {
+        return res.status(403).json({ error: 'Driver profile required to view commission wallet.' });
+      }
+
+      const dp = await db.transaction((tx) =>
+        recalculateDriverCommissionWallet(tx, ctx.driverProfileId!)
+      );
+      if (!dp) {
+        return res.status(404).json({ error: 'Driver profile not found.' });
+      }
+
+      const commRows = await db
+        .select({
+          commission: tripCommissions,
+          rideOrigin: rides.originCity,
+          rideDest: rides.destinationCity,
+          rideDeparture: rides.departureTime,
+          bookingStatus: bookings.bookingStatus,
+          bookingPaymentStatus: bookings.paymentStatus,
+          passengerName: profiles.fullName,
+        })
+        .from(tripCommissions)
+        .innerJoin(rides, eq(tripCommissions.rideId, rides.id))
+        .innerJoin(bookings, eq(tripCommissions.bookingId, bookings.id))
+        .innerJoin(passengerProfiles, eq(bookings.passengerProfileId, passengerProfiles.id))
+        .innerJoin(profiles, eq(passengerProfiles.profileId, profiles.id))
+        .where(eq(tripCommissions.driverProfileId, ctx.driverProfileId))
+        .orderBy(desc(tripCommissions.createdAt));
+
+      const settlementRows = await db
+        .select()
+        .from(commissionSettlements)
+        .where(eq(commissionSettlements.driverProfileId, ctx.driverProfileId))
+        .orderBy(desc(commissionSettlements.createdAt));
+
+      const platformPay = await getOrInitPlatformPaymentSettings();
+      const pendingInr = Math.round((dp.pendingCommissionPaise || 0) / 100);
+      const dynamicQrDataUrl =
+        pendingInr > 0
+          ? await generatePlatformUpiQr(
+              platformPay.upiId,
+              platformPay.accountHolderName,
+              pendingInr,
+              `RideMitra Commission (${dp.unpaidCompletedRidesCount} rides)`
+            )
+          : platformPay.qrCodeDataUrl;
+
+      const activeComms = commRows.filter((c) => c.commission.status !== 'reversed');
+      const completedRideIds = new Set(activeComms.map((c) => c.commission.rideId));
+      const totalTripValuePaise = activeComms.reduce(
+        (s, c) => s + c.commission.commissionableAmountPaise,
+        0
+      );
+      const totalDriverEarningsPaise = activeComms.reduce(
+        (s, c) => s + c.commission.driverNetPaise,
+        0
+      );
+      const totalCommissionGeneratedPaise = activeComms.reduce(
+        (s, c) => s + c.commission.adminCommissionPaise,
+        0
+      );
+
+      res.json({
+        wallet: {
+          accountStatus: dp.accountStatus,
+          restrictionReason: dp.restrictionReason,
+          unpaidCompletedRidesCount: dp.unpaidCompletedRidesCount,
+          maxAllowedUnpaidRides: 2,
+          totalCompletedRides: completedRideIds.size,
+          totalTripValuePaise,
+          totalDriverEarningsPaise,
+          totalCommissionGeneratedPaise,
+          commissionAlreadyPaidPaise: dp.paidCommissionPaise,
+          pendingCommissionPaise: dp.pendingCommissionPaise,
+          lastPaymentVerifiedAt: dp.lastPaymentVerifiedAt,
+          alertMessage:
+            dp.accountStatus === 'temporarily_restricted'
+              ? dp.restrictionReason || DRIVER_RESTRICTION_MESSAGE
+              : dp.accountStatus === 'payment_verification'
+              ? DRIVER_VERIFICATION_MESSAGE
+              : dp.unpaidCompletedRidesCount === 1
+              ? DRIVER_WARNING_MESSAGE
+              : '',
+        },
+        platformPaymentSettings: {
+          ...platformPay,
+          dynamicQrDataUrl,
+        },
+        transactions: commRows.map((r) => ({
+          ...r.commission,
+          originCity: r.rideOrigin,
+          destinationCity: r.rideDest,
+          departureTime: r.rideDeparture,
+          bookingStatus: r.bookingStatus,
+          bookingPaymentStatus: r.bookingPaymentStatus,
+          passengerName: r.passengerName,
+        })),
+        settlements: settlementRows,
+      });
+    } catch (err) {
+      console.error('Driver wallet error:', err);
+      res.status(500).json({ error: 'Failed to load commission wallet' });
+    }
+  });
+
+  app.get('/api/driver/wallet/export.csv', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const ctx = req.authUser!;
+      if (!ctx.driverProfileId) {
+        return res.status(403).json({ error: 'Driver profile required.' });
+      }
+
+      const commRows = await db
+        .select({
+          commission: tripCommissions,
+          rideOrigin: rides.originCity,
+          rideDest: rides.destinationCity,
+          bookingPaymentStatus: bookings.paymentStatus,
+          passengerName: profiles.fullName,
+        })
+        .from(tripCommissions)
+        .innerJoin(rides, eq(tripCommissions.rideId, rides.id))
+        .innerJoin(bookings, eq(tripCommissions.bookingId, bookings.id))
+        .innerJoin(passengerProfiles, eq(bookings.passengerProfileId, passengerProfiles.id))
+        .innerJoin(profiles, eq(passengerProfiles.profileId, profiles.id))
+        .where(eq(tripCommissions.driverProfileId, ctx.driverProfileId))
+        .orderBy(desc(tripCommissions.createdAt));
+
+      const headers = [
+        'Commission ID',
+        'Ride ID',
+        'Corridor',
+        'Passenger',
+        'Trip Amount (INR)',
+        'Driver Earnings 90% (INR)',
+        'Platform Commission 10% (INR)',
+        'Passenger Payment Method',
+        'Passenger Payment Status',
+        'Commission Status',
+        'UTR Reference',
+        'Date',
+      ];
+      const lines = [headers.map(escapeCsvCell).join(',')];
+      for (const r of commRows) {
+        const c = r.commission;
+        lines.push(
+          [
+            c.id,
+            c.rideId,
+            `${r.rideOrigin} -> ${r.rideDest}`,
+            r.passengerName,
+            (c.commissionableAmountPaise / 100).toFixed(2),
+            (c.driverNetPaise / 100).toFixed(2),
+            (c.adminCommissionPaise / 100).toFixed(2),
+            c.paymentMethod.toUpperCase(),
+            r.bookingPaymentStatus,
+            c.status,
+            c.paymentReference || '',
+            new Date(c.createdAt).toISOString(),
+          ]
+            .map(escapeCsvCell)
+            .join(',')
+        );
+      }
+
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="ridemitra-driver-commission-statement.csv"');
+      res.send(`\uFEFF${lines.join('\n')}`);
+    } catch (err) {
+      console.error('Driver CSV export failed:', err);
+      res.status(500).json({ error: 'Failed to export commission statement' });
+    }
+  });
+
+  app.post('/api/driver/settlements', requireAuth, rateLimit(15, 60000), async (req: AuthRequest, res) => {
+    try {
+      const ctx = req.authUser!;
+      if (!ctx.driverProfileId) {
+        return res.status(403).json({ error: 'Driver profile required.' });
+      }
+
+      const { utrNumber, screenshotDataUrl } = req.body as {
+        utrNumber?: string;
+        screenshotDataUrl?: string;
+      };
+
+      const cleanUtr = (utrNumber || '').trim().toUpperCase();
+      if (!/^[A-Z0-9-]{6,40}$/.test(cleanUtr)) {
+        return res.status(400).json({
+          error: 'Please enter a valid UPI UTR / Transaction Reference (6–40 alphanumeric characters).',
+        });
+      }
+
+      if (
+        typeof screenshotDataUrl !== 'string' ||
+        !/^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/.test(screenshotDataUrl)
+      ) {
+        return res.status(400).json({
+          error: 'Please upload a valid payment screenshot image (PNG, JPG, or WebP).',
+        });
+      }
+
+      const base64Body = screenshotDataUrl.split(',')[1] || '';
+      const approxBytes = Math.floor((base64Body.length * 3) / 4);
+      if (approxBytes < 100 || approxBytes > 2 * 1024 * 1024) {
+        return res.status(400).json({
+          error: 'Screenshot file size must be between 100 bytes and 2 MB.',
+        });
+      }
+
+      const result = await db.transaction(async (tx) => {
+        await tx.execute(
+          sql`SELECT id FROM driver_profiles WHERE id = ${ctx.driverProfileId} FOR UPDATE`
+        );
+
+        const existingPending = await tx
+          .select()
+          .from(commissionSettlements)
+          .where(
+            and(
+              eq(commissionSettlements.driverProfileId, ctx.driverProfileId!),
+              eq(commissionSettlements.status, 'payment_verification')
+            )
+          );
+        if (existingPending.length > 0) {
+          throw new Error('SETTLEMENT_ALREADY_PENDING');
+        }
+
+        const existingUtr = await tx
+          .select()
+          .from(commissionSettlements)
+          .where(eq(commissionSettlements.utrNumber, cleanUtr));
+        if (existingUtr.some((s) => s.status !== 'rejected')) {
+          throw new Error('DUPLICATE_UTR');
+        }
+
+        const unpaidComms = await tx
+          .select()
+          .from(tripCommissions)
+          .where(
+            and(
+              eq(tripCommissions.driverProfileId, ctx.driverProfileId!),
+              inArray(tripCommissions.status, ['pending', 'rejected'])
+            )
+          );
+
+        if (unpaidComms.length === 0) {
+          throw new Error('NO_PENDING_COMMISSION');
+        }
+
+        const amountPaise = unpaidComms.reduce((s, c) => s + c.adminCommissionPaise, 0);
+        if (amountPaise <= 0) {
+          throw new Error('NO_PENDING_COMMISSION');
+        }
+
+        const rideCount = new Set(unpaidComms.map((c) => c.rideId)).size;
+        const commIds = unpaidComms.map((c) => c.id);
+
+        const [settlement] = await tx
+          .insert(commissionSettlements)
+          .values({
+            driverProfileId: ctx.driverProfileId!,
+            amountPaise,
+            utrNumber: cleanUtr,
+            screenshotDataUrl,
+            commissionIdsJson: commIds,
+            rideCount,
+            status: 'payment_verification',
+            isDemo: false,
+          })
+          .returning();
+
+        await tx
+          .update(tripCommissions)
+          .set({
+            status: 'payment_verification',
+            settlementId: settlement.id,
+            paymentReference: cleanUtr,
+            updatedAt: new Date(),
+          })
+          .where(inArray(tripCommissions.id, commIds));
+
+        // Account stays paused under payment_verification until manual Admin verification
+        const updatedDriver = await recalculateDriverCommissionWallet(tx, ctx.driverProfileId!);
+
+        await tx.insert(notifications).values({
+          profileId: ctx.profileId,
+          title: 'Commission Payment Submitted for Verification',
+          body: `UTR ${cleanUtr} for ₹${(amountPaise / 100).toFixed(0)} received. Your account is under Admin review and will be restored once verified.`,
+          category: 'payment',
+          link: '/driver',
+        });
+
+        await writeAuditLog(
+          {
+            actorProfileId: ctx.profileId,
+            actorEmail: ctx.email,
+            actorRole: 'driver',
+            action: 'DRIVER_COMMISSION_PROOF_SUBMITTED',
+            entityType: 'commission_settlements',
+            entityId: settlement.id,
+            details: { utrNumber: cleanUtr, amountPaise, rideCount },
+          },
+          tx
+        );
+
+        return { settlement, driverProfile: updatedDriver };
+      });
+
+      res.status(201).json(result);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'SETTLEMENT_ALREADY_PENDING') {
+        return res.status(409).json({
+          error: 'A commission settlement is already awaiting admin verification. Duplicate submission blocked.',
+        });
+      }
+      if (msg === 'DUPLICATE_UTR') {
+        return res.status(409).json({
+          error: 'This UTR / UPI transaction reference has already been used.',
+        });
+      }
+      if (msg === 'NO_PENDING_COMMISSION') {
+        return res.status(400).json({ error: 'You have no pending commission dues to settle.' });
+      }
+      console.error('Submit settlement error:', err);
+      res.status(500).json({ error: 'Failed to submit commission payment proof' });
+    }
+  });
+
+  // =========================================================================
+  // PUBLISH & COMPLETE / CANCEL RIDES
+  // =========================================================================
+
+  app.post('/api/rides', requireAuth, rateLimit(20, 60000), async (req: AuthRequest, res) => {
+    try {
+      const ctx = req.authUser!;
+      if (!ctx.driverProfileId) {
+        return res.status(403).json({ error: 'Please complete Driver Registration before offering a ride.' });
+      }
+
+      const {
+        vehicleId,
+        originCity,
+        originAddress,
+        originLat,
+        originLng,
+        destinationCity,
+        destinationAddress,
+        destinationLat,
+        destinationLng,
+        departureTime,
+        availableSeats,
+        pricePerSeatInr,
+        distanceKm,
+        durationMinutes,
+        routePolyline,
+        stops,
+        luggageAllowance,
+        musicPreference,
+        smokingAllowed,
+        petsAllowed,
+        womenOnly,
+        instantBook,
+        instructions,
+      } = req.body as Record<string, unknown>;
+
+      if (typeof originCity !== 'string' || !originCity.trim() || typeof destinationCity !== 'string' || !destinationCity.trim()) {
+        return res.status(400).json({ error: 'Origin and destination locations are required.' });
+      }
+
+      const [veh] = await db
+        .select()
+        .from(vehicles)
+        .where(
+          typeof vehicleId === 'string' && vehicleId
+            ? and(eq(vehicles.id, vehicleId), eq(vehicles.driverProfileId, ctx.driverProfileId))
+            : eq(vehicles.driverProfileId, ctx.driverProfileId)
+        );
+
+      if (!veh) {
+        return res.status(400).json({ error: 'No registered vehicle found for your driver profile.' });
+      }
+
+      const origFallback = findCityCoordinates(originCity);
+      const destFallback = findCityCoordinates(destinationCity);
+      const oLat = typeof originLat === 'number' && originLat !== 0 ? originLat : origFallback.lat;
+      const oLng = typeof originLng === 'number' && originLng !== 0 ? originLng : origFallback.lng;
+      const dLat = typeof destinationLat === 'number' && destinationLat !== 0 ? destinationLat : destFallback.lat;
+      const dLng = typeof destinationLng === 'number' && destinationLng !== 0 ? destinationLng : destFallback.lng;
+
+      const calcDist =
+        typeof distanceKm === 'number' && distanceKm > 0
+          ? Math.round(distanceKm)
+          : haversineDistanceKm(oLat, oLng, dLat, dLng);
+      const calcMins =
+        typeof durationMinutes === 'number' && durationMinutes > 0
+          ? Math.round(durationMinutes)
+          : Math.max(30, Math.round((calcDist / 65) * 60));
+
+      const seats = Math.max(1, Math.min(veh.seatCapacity, Number(availableSeats || 3)));
+      const pricePaise = Math.max(5000, Math.round(Number(pricePerSeatInr || 500) * 100));
+      const depDate = departureTime ? new Date(String(departureTime)) : new Date(Date.now() + 3600000);
+      if (Number.isNaN(depDate.getTime())) {
+        return res.status(400).json({ error: 'Invalid departure date/time.' });
+      }
+      const arrDate = new Date(depDate.getTime() + calcMins * 60000);
+
+      const created = await db.transaction(async (tx) => {
+        // Server-side enforcement: blocked/verification-held drivers cannot publish new rides
+        await assertDriverEligibleForNewBookings(tx, ctx.driverProfileId!);
+
+        const [ride] = await tx
+          .insert(rides)
+          .values({
+            driverProfileId: ctx.driverProfileId!,
+            vehicleId: veh.id,
+            originCity: originCity.trim(),
+            originAddress: typeof originAddress === 'string' && originAddress.trim() ? originAddress.trim() : `${originCity.trim()} Central Hub`,
+            originLat: oLat,
+            originLng: oLng,
+            destinationCity: destinationCity.trim(),
+            destinationAddress: typeof destinationAddress === 'string' && destinationAddress.trim() ? destinationAddress.trim() : `${destinationCity.trim()} Drop Hub`,
+            destinationLat: dLat,
+            destinationLng: dLng,
+            departureTime: depDate,
+            estimatedArrivalTime: arrDate,
+            distanceKm: calcDist,
+            durationMinutes: calcMins,
+            routePolyline: typeof routePolyline === 'string' ? routePolyline : '',
+            totalSeats: seats,
+            availableSeats: seats,
+            pricePerSeatPaise: pricePaise,
+            totalTripCostPaise: pricePaise * seats,
+            luggageAllowance: typeof luggageAllowance === 'string' && luggageAllowance.trim() ? luggageAllowance.trim() : '1 cabin bag per passenger',
+            musicPreference: typeof musicPreference === 'string' && musicPreference.trim() ? musicPreference.trim() : 'Soft instrumental / Bollywood',
+            smokingAllowed: Boolean(smokingAllowed),
+            petsAllowed: Boolean(petsAllowed),
+            womenOnly: Boolean(womenOnly),
+            instantBook: Boolean(instantBook),
+            instructions: typeof instructions === 'string' ? instructions.trim().slice(0, 500) : '',
+            status: 'scheduled',
+            isDemo: false,
+          })
+          .returning();
+
+        if (Array.isArray(stops)) {
+          for (let idx = 0; idx < stops.length; idx++) {
+            const st = stops[idx] as { city?: string; address?: string };
+            if (st?.city?.trim()) {
+              const stCoords = findCityCoordinates(st.city);
+              await tx.insert(rideStops).values({
+                rideId: ride.id,
+                stopOrder: idx + 1,
+                city: st.city.trim(),
+                address: st.address?.trim() || `${st.city.trim()} Highway Stop`,
+                lat: stCoords.lat,
+                lng: stCoords.lng,
+                estimatedArrivalOffsetMins: Math.round(((idx + 1) / (stops.length + 1)) * calcMins),
+                segmentPricePaise: Math.round(pricePaise * 0.6),
+              });
+            }
+          }
+        }
+
+        const seatLabels = ['Front Passenger', 'Rear Window Left', 'Rear Window Right', 'Rear Middle', 'Third Row Left', 'Third Row Right'];
+        for (let s = 1; s <= seats; s++) {
+          await tx.insert(rideSeats).values({
+            rideId: ride.id,
+            seatNumber: s,
+            seatLabel: seatLabels[s - 1] || `Seat ${s}`,
+            status: 'available',
+          });
+        }
+
+        return ride;
+      });
+
+      await writeAuditLog({
+        actorProfileId: ctx.profileId,
+        actorEmail: ctx.email,
+        actorRole: 'driver',
+        action: 'RIDE_PUBLISHED',
+        entityType: 'rides',
+        entityId: created.id,
+        details: { originCity, destinationCity, seats, pricePaise },
+      });
+
+      res.status(201).json({ ride: created });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'DRIVER_COMMISSION_RESTRICTED') {
+        return res.status(403).json({ error: DRIVER_RESTRICTION_MESSAGE });
+      }
+      if (msg === 'DRIVER_PAYMENT_VERIFICATION_HOLD') {
+        return res.status(403).json({ error: DRIVER_VERIFICATION_MESSAGE });
+      }
+      console.error('Create ride failed:', err);
+      res.status(500).json({ error: 'Failed to publish ride' });
+    }
+  });
+
+  // Update Ride Status — Commission calculated ONLY when ride is marked 'completed'
+  app.patch('/api/rides/:id', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const ctx = req.authUser!;
+      const rideId = req.params.id;
+      const { status, pricePerSeatInr, instructions } = req.body as Record<string, unknown>;
+
+      const [ride] = await db.select().from(rides).where(eq(rides.id, rideId));
+      if (!ride) return res.status(404).json({ error: 'Ride not found' });
+
+      const isAdmin = ctx.roles.includes('super_admin');
+      if (ride.driverProfileId !== ctx.driverProfileId && !isAdmin) {
+        return res.status(403).json({ error: 'Only the ride driver can update this trip.' });
+      }
+
+      const result = await db.transaction(async (tx) => {
+        await tx.execute(sql`SELECT id FROM rides WHERE id = ${rideId} FOR UPDATE`);
+        const [currentRide] = await tx.select().from(rides).where(eq(rides.id, rideId));
+
+        if (currentRide.status === 'cancelled' && status === 'completed') {
+          throw new Error('CANNOT_COMPLETE_CANCELLED_RIDE');
+        }
+
+        const updates: Partial<typeof rides.$inferInsert> = { updatedAt: new Date() };
+        if (typeof pricePerSeatInr === 'number' && pricePerSeatInr >= 50 && currentRide.status === 'scheduled') {
+          updates.pricePerSeatPaise = Math.round(pricePerSeatInr * 100);
+          updates.totalTripCostPaise = updates.pricePerSeatPaise * currentRide.totalSeats;
+        }
+        if (typeof instructions === 'string') {
+          updates.instructions = instructions.trim().slice(0, 500);
+        }
+        if (typeof status === 'string' && ['scheduled', 'active', 'completed', 'cancelled'].includes(status)) {
+          updates.status = status;
+        }
+
+        const [saved] = await tx.update(rides).set(updates).where(eq(rides.id, rideId)).returning();
+
+        let walletAfter = null;
+
+        // Calculate 10% platform commission ONLY when ride is marked completed
+        if (status === 'completed') {
+          const rideBookings = await tx.select().from(bookings).where(eq(bookings.rideId, rideId));
+          const rule = await resolveRuleForRide(currentRide, tx);
+          const [drv] = await tx
+            .select()
+            .from(driverProfiles)
+            .where(eq(driverProfiles.id, currentRide.driverProfileId));
+
+          let createdAnyCommission = false;
+          for (const b of rideBookings) {
+            if (b.bookingStatus === 'cancelled' || b.bookingStatus === 'rejected') continue;
+            // Only settle confirmed/accepted/completed bookings (not unaccepted 'requested' ones)
+            if (b.bookingStatus === 'requested') continue;
+
+            const isCash = b.paymentMethod === 'cash';
+            const nextPayStatus = isCash ? 'cash_collected' : 'upi_paid';
+            const calc = calculateTripCommission(b.subtotalPaise, rule);
+
+            await tx
+              .update(bookings)
+              .set({
+                bookingStatus: 'completed',
+                paymentStatus: nextPayStatus,
+                adminCommissionPaise: calc.adminCommissionPaise,
+                driverNetPaise: calc.driverNetPaise,
+                updatedAt: new Date(),
+              })
+              .where(eq(bookings.id, b.id));
+
+            await tx
+              .update(payments)
+              .set({
+                status: nextPayStatus,
+                collectedByDriver: true,
+                verifiedServerSide: true,
+                updatedAt: new Date(),
+              })
+              .where(eq(payments.bookingId, b.id));
+
+            const insertedComm = await tx
+              .insert(tripCommissions)
+              .values({
+                bookingId: b.id,
+                rideId: currentRide.id,
+                driverProfileId: currentRide.driverProfileId,
+                passengerProfileId: b.passengerProfileId,
+                commissionSettingId: rule.commissionSettingId || null,
+                appliedSource: calc.appliedSource,
+                commissionType: calc.commissionType,
+                commissionPercentage: Math.round(calc.effectivePercent),
+                commissionRateSnapshotBps: calc.commissionRateSnapshotBps,
+                commissionFixedSnapshotPaise: calc.commissionFixedSnapshotPaise,
+                commissionableAmountPaise: calc.commissionableAmountPaise,
+                adminCommissionPaise: calc.adminCommissionPaise,
+                driverNetPaise: calc.driverNetPaise,
+                paymentMethod: b.paymentMethod,
+                status: 'pending', // Cash collected from passenger NEVER marks platform commission as paid
+                isDemo: b.isDemo,
+              })
+              .onConflictDoNothing()
+              .returning();
+
+            if (insertedComm.length > 0) {
+              createdAnyCommission = true;
+            }
+
+            await tx
+              .insert(driverPayouts)
+              .values({
+                driverProfileId: currentRide.driverProfileId,
+                bookingId: b.id,
+                rideId: currentRide.id,
+                grossPaise: calc.commissionableAmountPaise,
+                commissionDeductedPaise: calc.adminCommissionPaise,
+                netPayoutPaise: calc.driverNetPaise,
+                payoutStatus: isCash ? 'collected_in_cash' : 'paid',
+                settledAt: new Date(),
+                isDemo: b.isDemo,
+              })
+              .onConflictDoNothing();
+          }
+
+          if (drv) {
+            await tx
+              .update(driverProfiles)
+              .set({ totalTrips: drv.totalTrips + (currentRide.status !== 'completed' ? 1 : 0) })
+              .where(eq(driverProfiles.id, drv.id));
+
+            walletAfter = await recalculateDriverCommissionWallet(tx, drv.id);
+
+            if (createdAnyCommission && walletAfter) {
+              if (walletAfter.unpaidCompletedRidesCount >= 2) {
+                await tx.insert(notifications).values({
+                  profileId: drv.profileId,
+                  title: 'Action Required: Ride Bookings Suspended',
+                  body: DRIVER_RESTRICTION_MESSAGE,
+                  category: 'payment',
+                  link: '/driver',
+                });
+              } else if (walletAfter.unpaidCompletedRidesCount === 1) {
+                await tx.insert(notifications).values({
+                  profileId: drv.profileId,
+                  title: 'Platform Commission Added to Wallet',
+                  body: DRIVER_WARNING_MESSAGE,
+                  category: 'payment',
+                  link: '/driver',
+                });
+              }
+            }
+          }
+        }
+
+        // Cancelled rides generate ZERO commission
+        if (status === 'cancelled') {
+          const rideBookings = await tx.select().from(bookings).where(eq(bookings.rideId, rideId));
+          for (const b of rideBookings) {
+            if (b.bookingStatus === 'cancelled' || b.bookingStatus === 'rejected') continue;
+            await tx
+              .update(bookings)
+              .set({
+                bookingStatus: 'cancelled',
+                paymentStatus: 'failed',
+                adminCommissionPaise: 0,
+                cancellationReason: 'Ride cancelled by driver (₹0 commission)',
+                cancelledBy: 'driver',
+                updatedAt: new Date(),
+              })
+              .where(eq(bookings.id, b.id));
+
+            await tx
+              .update(payments)
+              .set({ status: 'failed', updatedAt: new Date() })
+              .where(eq(payments.bookingId, b.id));
+          }
+        }
+
+        return { ride: saved, wallet: walletAfter };
+      });
+
+      await writeAuditLog({
+        actorProfileId: ctx.profileId,
+        actorEmail: ctx.email,
+        actorRole: isAdmin ? 'super_admin' : 'driver',
+        action: `RIDE_${String(status || 'UPDATED').toUpperCase()}`,
+        entityType: 'rides',
+        entityId: rideId,
+        details: {
+          status,
+          driverAccountStatus: result.wallet?.accountStatus,
+          unpaidRides: result.wallet?.unpaidCompletedRidesCount,
+        },
+      });
+
+      res.json(result);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'CANNOT_COMPLETE_CANCELLED_RIDE') {
+        return res.status(400).json({ error: 'Cancelled rides cannot be marked completed.' });
+      }
+      console.error('Ride update failed:', err);
+      res.status(500).json({ error: 'Failed to update ride' });
+    }
+  });
+
+  // =========================================================================
+  // BOOKINGS — CASH PRIMARY + DIRECT UPI TO DRIVER (ZERO PAID GATEWAYS)
+  // =========================================================================
+
+  app.post('/api/bookings', requireAuth, rateLimit(20, 60000), async (req: AuthRequest, res) => {
+    try {
+      const ctx = req.authUser!;
+      const { rideId, seatsBooked, pickupStop, dropoffStop, passengers, paymentMethod } =
+        req.body as Record<string, unknown>;
+
+      if (typeof rideId !== 'string' || !rideId) {
+        return res.status(400).json({ error: 'Ride ID is required.' });
+      }
+      const requestedSeats = Math.max(1, Math.min(6, Math.round(Number(seatsBooked || 1))));
+      const safeMethod: 'cash' | 'upi' = paymentMethod === 'upi' ? 'upi' : 'cash';
+
+      const txResult = await db.transaction(async (tx) => {
+        const lockedRows = await tx.execute(
+          sql`SELECT * FROM rides WHERE id = ${rideId} FOR UPDATE`
+        );
+        const locked = lockedRows.rows[0] as Record<string, unknown> | undefined;
+        if (!locked) throw new Error('RIDE_NOT_FOUND');
+        if (locked.status !== 'scheduled' && locked.status !== 'active') {
+          throw new Error('RIDE_UNAVAILABLE');
+        }
+        const availSeats = Number(locked.available_seats);
+        if (availSeats < requestedSeats) {
+          throw new Error('INSUFFICIENT_SEATS');
+        }
+
+        const [ride] = await tx.select().from(rides).where(eq(rides.id, rideId));
+        if (ride.driverProfileId === ctx.driverProfileId) {
+          throw new Error('SELF_BOOKING_NOT_ALLOWED');
+        }
+
+        // Enforce driver's commission compliance before allowing new bookings
+        await assertDriverEligibleForNewBookings(tx, ride.driverProfileId);
+
+        const subtotalPaise = ride.pricePerSeatPaise * requestedSeats;
+        const rule = await resolveRuleForRide(ride, tx);
+        const calc = calculateTripCommission(subtotalPaise, rule);
+
+        const initialBookingStatus = ride.instantBook ? 'confirmed' : 'requested';
+        const initialPayStatus = safeMethod === 'cash' ? 'cash_pending' : 'upi_pending';
+
+        const [booking] = await tx
+          .insert(bookings)
+          .values({
+            rideId: ride.id,
+            passengerProfileId: ctx.passengerProfileId!,
+            pickupStop:
+              typeof pickupStop === 'string' && pickupStop.trim()
+                ? pickupStop.trim()
+                : ride.originCity,
+            dropoffStop:
+              typeof dropoffStop === 'string' && dropoffStop.trim()
+                ? dropoffStop.trim()
+                : ride.destinationCity,
+            seatsBooked: requestedSeats,
+            subtotalPaise: calc.commissionableAmountPaise,
+            adminCommissionPaise: calc.adminCommissionPaise,
+            driverNetPaise: calc.driverNetPaise,
+            totalPayablePaise: calc.commissionableAmountPaise,
+            paymentMethod: safeMethod,
+            bookingStatus: initialBookingStatus,
+            paymentStatus: initialPayStatus,
+            isDemo: false,
+          })
+          .returning();
+
+        await tx
+          .update(rides)
+          .set({
+            availableSeats: ride.availableSeats - requestedSeats,
+            updatedAt: new Date(),
+          })
+          .where(eq(rides.id, ride.id));
+
+        const paxList = Array.isArray(passengers) ? passengers : [];
+        for (let i = 0; i < requestedSeats; i++) {
+          const paxItem = (paxList[i] || {}) as { fullName?: string; age?: number; gender?: string };
+          await tx.insert(bookingPassengers).values({
+            bookingId: booking.id,
+            fullName: paxItem.fullName?.trim() || ctx.fullName,
+            age: Number(paxItem.age || 28),
+            gender: paxItem.gender || 'Prefer not to say',
+            seatNumber: i + 1,
+          });
+        }
+
+        const [payment] = await tx
+          .insert(payments)
+          .values({
+            bookingId: booking.id,
+            paymentRef: `RM-${safeMethod.toUpperCase()}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
+            paymentMethod: safeMethod,
+            amountPaise: calc.commissionableAmountPaise,
+            currency: 'INR',
+            status: 'pending',
+            collectedByDriver: false,
+            verifiedServerSide: true,
+            isDemo: false,
+          })
+          .returning();
+
+        const [drv] = await tx
+          .select()
+          .from(driverProfiles)
+          .where(eq(driverProfiles.id, ride.driverProfileId));
+        if (drv) {
+          await tx.insert(notifications).values({
+            profileId: drv.profileId,
+            title: ride.instantBook ? 'Instant Seat Confirmed' : 'New Booking Request',
+            body: `${ctx.fullName} booked ${requestedSeats} seat(s) on ${ride.originCity} to ${ride.destinationCity} (${safeMethod === 'cash' ? 'Cash on Ride' : 'Direct UPI to Driver'}).`,
+            category: 'booking',
+            link: '/driver',
+          });
+        }
+
+        await tx.insert(notifications).values({
+          profileId: ctx.profileId,
+          title: ride.instantBook ? 'Seat Confirmed' : 'Booking Request Sent',
+          body:
+            safeMethod === 'cash'
+              ? `Pay ₹${(calc.commissionableAmountPaise / 100).toFixed(0)} directly to your driver in cash during the trip.`
+              : `Pay ₹${(calc.commissionableAmountPaise / 100).toFixed(0)} directly to your driver via UPI during pickup.`,
+          category: 'booking',
+          link: '/passenger',
+        });
+
+        return { booking, payment, ride, calc };
+      });
+
+      await writeAuditLog({
+        actorProfileId: ctx.profileId,
+        actorEmail: ctx.email,
+        actorRole: 'passenger',
+        action: 'BOOKING_CREATED',
+        entityType: 'bookings',
+        entityId: txResult.booking.id,
+        details: {
+          rideId: txResult.ride.id,
+          seatsBooked: requestedSeats,
+          paymentMethod: safeMethod,
+          subtotalPaise: txResult.calc.commissionableAmountPaise,
+        },
+      });
+
+      res.status(201).json({
+        booking: txResult.booking,
+        payment: txResult.payment,
+        breakdown: txResult.calc,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'RIDE_NOT_FOUND') return res.status(404).json({ error: 'Ride not found.' });
+      if (msg === 'RIDE_UNAVAILABLE') return res.status(400).json({ error: 'This ride is no longer accepting bookings.' });
+      if (msg === 'INSUFFICIENT_SEATS') return res.status(409).json({ error: 'Not enough available seats left on this ride.' });
+      if (msg === 'SELF_BOOKING_NOT_ALLOWED') return res.status(400).json({ error: 'Drivers cannot book seats on their own ride.' });
+      if (msg === 'DRIVER_COMMISSION_RESTRICTED') {
+        return res.status(403).json({
+          error: 'This driver is temporarily unavailable until pending platform commission dues are cleared.',
+        });
+      }
+      if (msg === 'DRIVER_PAYMENT_VERIFICATION_HOLD') {
+        return res.status(403).json({
+          error: 'This driver is awaiting admin commission verification and cannot accept bookings yet.',
+        });
+      }
+      console.error('Booking creation error:', err);
+      res.status(500).json({ error: 'Failed to create booking' });
+    }
+  });
+
+  app.get('/api/bookings/my', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const ctx = req.authUser!;
+      const rows = await db
+        .select({
+          booking: bookings,
+          ride: rides,
+          driverUser: {
+            fullName: profiles.fullName,
+            avatarUrl: profiles.avatarUrl,
+            phone: profiles.phone,
+          },
+          vehicle: {
+            makeModel: vehicles.makeModel,
+            vehicleType: vehicles.vehicleType,
+            registrationNumber: vehicles.registrationNumber,
+            color: vehicles.color,
+          },
+        })
+        .from(bookings)
+        .innerJoin(rides, eq(bookings.rideId, rides.id))
+        .innerJoin(driverProfiles, eq(rides.driverProfileId, driverProfiles.id))
+        .innerJoin(profiles, eq(driverProfiles.profileId, profiles.id))
+        .innerJoin(vehicles, eq(rides.vehicleId, vehicles.id))
+        .where(eq(bookings.passengerProfileId, ctx.passengerProfileId!))
+        .orderBy(desc(bookings.createdAt));
+
+      const payRows = await db.select().from(payments);
+      const payMap = new Map(payRows.map((p) => [p.bookingId, p]));
+
+      const enriched = rows.map((r) => ({
+        ...r.booking,
+        ride: {
+          ...r.ride,
+          driverName: r.driverUser.fullName,
+          driverAvatar: r.driverUser.avatarUrl,
+          driverPhone:
+            r.booking.bookingStatus === 'confirmed' || r.booking.bookingStatus === 'completed'
+              ? r.driverUser.phone
+              : 'Shared after confirmation',
+          vehicle: {
+            makeModel: r.vehicle.makeModel,
+            vehicleType: r.vehicle.vehicleType,
+            color: r.vehicle.color,
+            registrationNumber:
+              r.booking.bookingStatus === 'confirmed' || r.booking.bookingStatus === 'completed'
+                ? r.vehicle.registrationNumber
+                : 'Verified Plate',
+          },
+        },
+        payment: payMap.get(r.booking.id) || null,
+      }));
+
+      res.json({ bookings: enriched });
+    } catch (err) {
+      console.error('Failed to fetch passenger bookings:', err);
+      res.status(500).json({ error: 'Failed to load your bookings' });
+    }
+  });
+
+  app.patch('/api/bookings/:id/decision', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const ctx = req.authUser!;
+      const bookingId = req.params.id;
+      const { decision } = req.body as { decision?: 'accept' | 'reject' };
+
+      if (decision !== 'accept' && decision !== 'reject') {
+        return res.status(400).json({ error: 'Decision must be accept or reject.' });
+      }
+
+      const updated = await db.transaction(async (tx) => {
+        const [booking] = await tx.select().from(bookings).where(eq(bookings.id, bookingId));
+        if (!booking) throw new Error('BOOKING_NOT_FOUND');
+
+        const [ride] = await tx.select().from(rides).where(eq(rides.id, booking.rideId));
+        if (!ride || ride.driverProfileId !== ctx.driverProfileId) {
+          throw new Error('FORBIDDEN');
+        }
+
+        if (decision === 'accept') {
+          // Restricted drivers cannot accept new bookings
+          await assertDriverEligibleForNewBookings(tx, ctx.driverProfileId!);
+
+          const [saved] = await tx
+            .update(bookings)
+            .set({ bookingStatus: 'confirmed', updatedAt: new Date() })
+            .where(eq(bookings.id, bookingId))
+            .returning();
+
+          const [paxProf] = await tx
+            .select()
+            .from(passengerProfiles)
+            .where(eq(passengerProfiles.id, booking.passengerProfileId));
+          if (paxProf) {
+            await tx.insert(notifications).values({
+              profileId: paxProf.profileId,
+              title: 'Seat Confirmed by Driver',
+              body: `Driver confirmed your seat on ${ride.originCity} to ${ride.destinationCity}. Pay directly in ${booking.paymentMethod === 'cash' ? 'Cash' : 'UPI'} on trip pickup.`,
+              category: 'booking',
+              link: '/passenger',
+            });
+          }
+          return saved;
+        } else {
+          const [saved] = await tx
+            .update(bookings)
+            .set({
+              bookingStatus: 'rejected',
+              paymentStatus: 'failed',
+              cancellationReason: 'Declined by driver',
+              cancelledBy: 'driver',
+              updatedAt: new Date(),
+            })
+            .where(eq(bookings.id, bookingId))
+            .returning();
+
+          await tx
+            .update(rides)
+            .set({
+              availableSeats: Math.min(ride.totalSeats, ride.availableSeats + booking.seatsBooked),
+              updatedAt: new Date(),
+            })
+            .where(eq(rides.id, ride.id));
+
+          return saved;
+        }
+      });
+
+      res.json({ booking: updated });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'BOOKING_NOT_FOUND') return res.status(404).json({ error: 'Booking not found.' });
+      if (msg === 'FORBIDDEN') return res.status(403).json({ error: 'Only the ride driver can manage this request.' });
+      if (msg === 'DRIVER_COMMISSION_RESTRICTED') {
+        return res.status(403).json({ error: DRIVER_RESTRICTION_MESSAGE });
+      }
+      if (msg === 'DRIVER_PAYMENT_VERIFICATION_HOLD') {
+        return res.status(403).json({ error: DRIVER_VERIFICATION_MESSAGE });
+      }
+      console.error('Decision error:', err);
+      res.status(500).json({ error: 'Failed to update booking request' });
+    }
+  });
+
+  app.post('/api/bookings/:id/cancel', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const ctx = req.authUser!;
+      const bookingId = req.params.id;
+      const { reason } = req.body as { reason?: string };
+
+      const result = await db.transaction(async (tx) => {
+        const [booking] = await tx.select().from(bookings).where(eq(bookings.id, bookingId));
+        if (!booking) throw new Error('BOOKING_NOT_FOUND');
+
+        const [ride] = await tx.select().from(rides).where(eq(rides.id, booking.rideId));
+        const isPassengerOwner = booking.passengerProfileId === ctx.passengerProfileId;
+        const isDriverOwner = ride && ride.driverProfileId === ctx.driverProfileId;
+        const isAdmin = ctx.roles.includes('super_admin');
+
+        if (!isPassengerOwner && !isDriverOwner && !isAdmin) {
+          throw new Error('FORBIDDEN');
+        }
+        if (booking.bookingStatus === 'cancelled' || booking.bookingStatus === 'completed') {
+          throw new Error('CANNOT_CANCEL');
+        }
+
+        // Cancelled rides/bookings NEVER generate commission
+        const [saved] = await tx
+          .update(bookings)
+          .set({
+            bookingStatus: 'cancelled',
+            paymentStatus: 'failed',
+            adminCommissionPaise: 0,
+            cancellationReason: reason?.trim() || 'Cancelled by user (₹0 commission)',
+            cancelledBy: isAdmin ? 'admin' : isDriverOwner ? 'driver' : 'passenger',
+            updatedAt: new Date(),
+          })
+          .where(eq(bookings.id, bookingId))
+          .returning();
+
+        if (ride) {
+          await tx
+            .update(rides)
+            .set({
+              availableSeats: Math.min(ride.totalSeats, ride.availableSeats + booking.seatsBooked),
+              updatedAt: new Date(),
+            })
+            .where(eq(rides.id, ride.id));
+        }
+
+        await tx
+          .update(payments)
+          .set({ status: 'failed', updatedAt: new Date() })
+          .where(eq(payments.bookingId, bookingId));
+
+        return { booking: saved, refund: null };
+      });
+
+      await writeAuditLog({
+        actorProfileId: ctx.profileId,
+        actorEmail: ctx.email,
+        actorRole: ctx.roles.join(','),
+        action: 'BOOKING_CANCELLED',
+        entityType: 'bookings',
+        entityId: bookingId,
+        details: { reason: reason || 'Cancelled', commissionGenerated: 0 },
+      });
+
+      res.json(result);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'BOOKING_NOT_FOUND') return res.status(404).json({ error: 'Booking not found.' });
+      if (msg === 'FORBIDDEN') return res.status(403).json({ error: 'Not authorized to cancel this booking.' });
+      if (msg === 'CANNOT_CANCEL') return res.status(400).json({ error: 'Booking cannot be cancelled in its current state.' });
+      console.error('Cancel booking error:', err);
+      res.status(500).json({ error: 'Failed to cancel booking' });
+    }
+  });
+
+  // =========================================================================
+  // REVIEWS, MESSAGES & SUPPORT TICKETS
+  // =========================================================================
+
+  app.post('/api/reviews', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const ctx = req.authUser!;
+      const { bookingId, rating, comment } = req.body as {
+        bookingId?: string;
+        rating?: number;
+        comment?: string;
+      };
+      if (!bookingId || typeof rating !== 'number' || rating < 1 || rating > 5) {
+        return res.status(400).json({ error: 'Booking ID and rating (1-5) are required.' });
+      }
+
+      const [booking] = await db.select().from(bookings).where(eq(bookings.id, bookingId));
+      if (!booking || booking.passengerProfileId !== ctx.passengerProfileId) {
+        return res.status(403).json({ error: 'You can only review your own completed trips.' });
+      }
+
+      const [ride] = await db.select().from(rides).where(eq(rides.id, booking.rideId));
+      const [drv] = await db.select().from(driverProfiles).where(eq(driverProfiles.id, ride.driverProfileId));
+
+      const [rev] = await db
+        .insert(reviews)
+        .values({
+          bookingId: booking.id,
+          rideId: ride.id,
+          reviewerProfileId: ctx.profileId,
+          revieweeProfileId: drv.profileId,
+          rating: Math.round(rating),
+          comment: (comment || '').trim().slice(0, 500),
+          isDemo: false,
+        })
+        .returning();
+
+      const newCount = drv.ratingCount + 1;
+      const newAvg = Math.round((drv.ratingAvg * drv.ratingCount + Math.round(rating) * 100) / newCount);
+      await db
+        .update(driverProfiles)
+        .set({ ratingCount: newCount, ratingAvg: newAvg, updatedAt: new Date() })
+        .where(eq(driverProfiles.id, drv.id));
+
+      res.status(201).json({ review: rev });
+    } catch (err) {
+      console.error('Review submission failed:', err);
+      res.status(500).json({ error: 'Failed to submit review' });
+    }
+  });
+
+  app.get('/api/messages/:rideId', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const rideId = req.params.rideId;
+      const rows = await db
+        .select({
+          id: messages.id,
+          rideId: messages.rideId,
+          senderProfileId: messages.senderProfileId,
+          receiverProfileId: messages.receiverProfileId,
+          body: messages.body,
+          createdAt: messages.createdAt,
+          senderName: profiles.fullName,
+        })
+        .from(messages)
+        .innerJoin(profiles, eq(messages.senderProfileId, profiles.id))
+        .where(eq(messages.rideId, rideId))
+        .orderBy(messages.createdAt);
+
+      res.json({ messages: rows });
+    } catch (err) {
+      console.error('Load messages failed:', err);
+      res.status(500).json({ error: 'Failed to load messages' });
+    }
+  });
+
+  app.post('/api/messages', requireAuth, rateLimit(40, 60000), async (req: AuthRequest, res) => {
+    try {
+      const ctx = req.authUser!;
+      const { rideId, receiverProfileId, body } = req.body as {
+        rideId?: string;
+        receiverProfileId?: string;
+        body?: string;
+      };
+      if (!rideId || !receiverProfileId || !body?.trim()) {
+        return res.status(400).json({ error: 'Ride, receiver, and message text are required.' });
+      }
+      const [msg] = await db
+        .insert(messages)
+        .values({
+          rideId,
+          senderProfileId: ctx.profileId,
+          receiverProfileId,
+          body: body.trim().slice(0, 600),
+        })
+        .returning();
+      res.status(201).json({ message: msg });
+    } catch (err) {
+      console.error('Send message failed:', err);
+      res.status(500).json({ error: 'Failed to send message' });
+    }
+  });
+
+  app.get('/api/support-tickets', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const rows = await db
+        .select()
+        .from(supportTickets)
+        .where(eq(supportTickets.profileId, req.authUser!.profileId))
+        .orderBy(desc(supportTickets.createdAt));
+      res.json({ tickets: rows });
+    } catch (err) {
+      console.error('Load support tickets failed:', err);
+      res.status(500).json({ error: 'Failed to load support tickets' });
+    }
+  });
+
+  app.post('/api/support-tickets', requireAuth, rateLimit(10, 60000), async (req: AuthRequest, res) => {
+    try {
+      const ctx = req.authUser!;
+      const { category, subject, description, priority, rideId, bookingId, reportedProfileId } =
+        req.body as Record<string, string>;
+      if (!subject?.trim() || !description?.trim()) {
+        return res.status(400).json({ error: 'Subject and description are required.' });
+      }
+      const [ticket] = await db
+        .insert(supportTickets)
+        .values({
+          profileId: ctx.profileId,
+          category: category || 'general',
+          subject: subject.trim().slice(0, 140),
+          description: description.trim().slice(0, 1500),
+          priority: priority || (category === 'safety' ? 'high' : 'medium'),
+          rideId: rideId || null,
+          bookingId: bookingId || null,
+          reportedProfileId: reportedProfileId || null,
+        })
+        .returning();
+
+      await writeAuditLog({
+        actorProfileId: ctx.profileId,
+        actorEmail: ctx.email,
+        actorRole: ctx.roles.join(','),
+        action: 'SUPPORT_TICKET_CREATED',
+        entityType: 'support_tickets',
+        entityId: ticket.id,
+        details: { category: ticket.category, priority: ticket.priority },
+      });
+
+      res.status(201).json({ ticket });
+    } catch (err) {
+      console.error('Create ticket failed:', err);
+      res.status(500).json({ error: 'Failed to submit support ticket' });
+    }
+  });
+
+  // =========================================================================
+  // SUPER ADMIN API ROUTES (Strictly protected by requireRole('super_admin'))
+  // =========================================================================
+
+  app.get('/api/admin/overview', requireAuth, requireRole('super_admin'), async (req: AuthRequest, res) => {
+    try {
+      const scope = String(req.query.scope || 'live_and_demo');
+      const matchesScope = (isDemo: boolean) => {
+        if (scope === 'live') return !isDemo;
+        if (scope === 'demo') return isDemo;
+        return true;
+      };
+
+      const allProfiles = await db.select().from(profiles);
+      const allDrivers = await db.select().from(driverProfiles);
+      const allPassengers = await db.select().from(passengerProfiles);
+      const allRides = await db.select().from(rides);
+      const allBookings = await db.select().from(bookings);
+      const allCommissions = await db.select().from(tripCommissions);
+      const allSettlements = await db.select().from(commissionSettlements);
+      const allTickets = await db.select().from(supportTickets);
+
+      const scopedProfiles = allProfiles.filter((x) => matchesScope(x.isDemo));
+      const scopedDrivers = allDrivers.filter((x) => matchesScope(x.isDemo));
+      const scopedPassengers = allPassengers.filter((x) => matchesScope(x.isDemo));
+      const scopedRides = allRides.filter((x) => matchesScope(x.isDemo));
+      const scopedBookings = allBookings.filter((x) => matchesScope(x.isDemo));
+      const scopedCommissions = allCommissions.filter((x) => matchesScope(x.isDemo));
+      const scopedSettlements = allSettlements.filter((x) => matchesScope(x.isDemo));
+
+      const liveCommissionPaise = allCommissions
+        .filter((c) => !c.isDemo && c.status !== 'reversed')
+        .reduce((s, c) => s + c.adminCommissionPaise, 0);
+      const demoCommissionPaise = allCommissions
+        .filter((c) => c.isDemo && c.status !== 'reversed')
+        .reduce((s, c) => s + c.adminCommissionPaise, 0);
+
+      const totalBookingValuePaise = scopedBookings
+        .filter((b) => b.bookingStatus === 'completed')
+        .reduce((s, b) => s + b.totalPayablePaise, 0);
+
+      const totalAdminCommissionPaise = scopedCommissions
+        .filter((c) => c.status !== 'reversed')
+        .reduce((s, c) => s + c.adminCommissionPaise, 0);
+
+      const collectedCommissionPaise = scopedCommissions
+        .filter((c) => c.status === 'paid')
+        .reduce((s, c) => s + c.adminCommissionPaise, 0);
+
+      const pendingCommissionPaise = scopedCommissions
+        .filter((c) => ['pending', 'payment_verification', 'rejected'].includes(c.status))
+        .reduce((s, c) => s + c.adminCommissionPaise, 0);
+
+      const now = Date.now();
+      const dailySeries = Array.from({ length: 7 }).map((_, idx) => {
+        const dayOffset = 6 - idx;
+        const d = new Date(now - dayOffset * 86400000);
+        const label = d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short' });
+        const dayKey = d.toISOString().slice(0, 10);
+        const dayComms = scopedCommissions.filter(
+          (c) => c.status !== 'reversed' && new Date(c.createdAt).toISOString().slice(0, 10) === dayKey
+        );
+        return {
+          label,
+          grossPaise: dayComms.reduce((s, c) => s + c.commissionableAmountPaise, 0),
+          commissionPaise: dayComms.reduce((s, c) => s + c.adminCommissionPaise, 0),
+        };
+      });
+
+      const weeklySeries = ['Week -3', 'Week -2', 'Last Week', 'This Week'].map((label, idx) => {
+        const startMs = now - (4 - idx) * 7 * 86400000;
+        const endMs = now - (3 - idx) * 7 * 86400000;
+        const wkComms = scopedCommissions.filter((c) => {
+          const ts = new Date(c.createdAt).getTime();
+          return c.status !== 'reversed' && ts >= startMs && ts < endMs;
+        });
+        return {
+          label,
+          grossPaise: wkComms.reduce((s, c) => s + c.commissionableAmountPaise, 0),
+          commissionPaise: wkComms.reduce((s, c) => s + c.adminCommissionPaise, 0),
+        };
+      });
+
+      const monthlySeries = Array.from({ length: 6 }).map((_, idx) => {
+        const d = new Date();
+        d.setMonth(d.getMonth() - (5 - idx));
+        const ym = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+        const label = d.toLocaleDateString('en-IN', { month: 'short' });
+        const mComms = scopedCommissions.filter(
+          (c) => c.status !== 'reversed' && new Date(c.createdAt).toISOString().slice(0, 7) === ym
+        );
+        return {
+          label,
+          grossPaise: mComms.reduce((s, c) => s + c.commissionableAmountPaise, 0),
+          commissionPaise: mComms.reduce((s, c) => s + c.adminCommissionPaise, 0),
+        };
+      });
+
+      res.json({
+        scope,
+        stats: {
+          totalUsers: scopedProfiles.length,
+          activeDrivers: scopedDrivers.filter((d) => d.accountStatus === 'active' || d.accountStatus === 'payment_pending').length,
+          restrictedDrivers: scopedDrivers.filter((d) => d.accountStatus === 'temporarily_restricted').length,
+          pendingVerificationCount: scopedSettlements.filter((s) => s.status === 'payment_verification').length,
+          pendingDrivers: scopedDrivers.filter((d) => d.licenseStatus === 'pending').length,
+          totalPassengers: scopedPassengers.length,
+          totalRides: scopedRides.length,
+          completedTrips: scopedRides.filter((r) => r.status === 'completed').length,
+          cancelledTrips: scopedRides.filter((r) => r.status === 'cancelled').length,
+          totalBookingValuePaise,
+          totalAdminCommissionPaise,
+          collectedCommissionPaise,
+          pendingCommissionPaise,
+          openSupportTickets: allTickets.filter((t) => t.status === 'open').length,
+          liveCommissionPaise,
+          demoCommissionPaise,
+        },
+        charts: {
+          daily: dailySeries,
+          weekly: weeklySeries,
+          monthly: monthlySeries,
+        },
+      });
+    } catch (err) {
+      console.error('Admin overview failed:', err);
+      res.status(500).json({ error: 'Failed to load admin overview' });
+    }
+  });
+
+  // Platform UPI & Bank Details Config
+  app.get('/api/admin/payment-settings', requireAuth, requireRole('super_admin'), async (_req, res) => {
+    try {
+      const settings = await getOrInitPlatformPaymentSettings();
+      res.json({ settings });
+    } catch (err) {
+      console.error('Load platform payment settings failed:', err);
+      res.status(500).json({ error: 'Failed to load platform UPI settings' });
+    }
+  });
+
+  app.put('/api/admin/payment-settings', requireAuth, requireRole('super_admin'), async (req: AuthRequest, res) => {
+    try {
+      const { upiId, accountHolderName, bankName, bankAccountNumber, bankIfsc, paymentInstructions, qrCodeDataUrl } =
+        req.body as Record<string, string>;
+
+      if (!upiId?.trim() || !upiId.includes('@')) {
+        return res.status(400).json({ error: 'Please enter a valid UPI ID (e.g., ridemitra@upi).' });
+      }
+      if (!accountHolderName?.trim()) {
+        return res.status(400).json({ error: 'Account holder name is required.' });
+      }
+
+      const current = await getOrInitPlatformPaymentSettings();
+      const generatedQr =
+        qrCodeDataUrl?.startsWith('data:image/')
+          ? qrCodeDataUrl
+          : await generatePlatformUpiQr(
+              upiId.trim(),
+              accountHolderName.trim(),
+              undefined,
+              'RideMitra Commission Settlement'
+            );
+
+      const [updated] = await db
+        .update(platformPaymentSettings)
+        .set({
+          upiId: upiId.trim(),
+          accountHolderName: accountHolderName.trim(),
+          bankName: (bankName || '').trim(),
+          bankAccountNumber: (bankAccountNumber || '').trim(),
+          bankIfsc: (bankIfsc || '').trim().toUpperCase(),
+          paymentInstructions:
+            paymentInstructions?.trim() ||
+            'Pay your pending commission via UPI, then submit UTR reference and screenshot for admin verification.',
+          qrCodeDataUrl: generatedQr,
+          updatedBy: req.authUser!.profileId,
+          updatedAt: new Date(),
+        })
+        .where(eq(platformPaymentSettings.id, current.id))
+        .returning();
+
+      await writeAuditLog({
+        actorProfileId: req.authUser!.profileId,
+        actorEmail: req.authUser!.email,
+        actorRole: 'super_admin',
+        action: 'PLATFORM_UPI_SETTINGS_UPDATED',
+        entityType: 'platform_payment_settings',
+        entityId: updated.id,
+        details: { upiId: updated.upiId, accountHolderName: updated.accountHolderName },
+      });
+
+      res.json({ settings: updated });
+    } catch (err) {
+      console.error('Update platform payment settings failed:', err);
+      res.status(500).json({ error: 'Failed to update platform UPI settings' });
+    }
+  });
+
+  // Full Financial & Commission Management Dataset (with Search & Filters)
+  app.get('/api/admin/commission-management', requireAuth, requireRole('super_admin'), async (req: AuthRequest, res) => {
+    try {
+      const q = String(req.query.q || '').trim().toLowerCase();
+      const paymentStatus = String(req.query.paymentStatus || 'all').trim();
+      const fromDate = String(req.query.fromDate || '').trim();
+      const toDate = String(req.query.toDate || '').trim();
+      const scope = String(req.query.scope || 'live_and_demo').trim();
+
+      const matchesScope = (isDemo: boolean) => {
+        if (scope === 'live') return !isDemo;
+        if (scope === 'demo') return isDemo;
+        return true;
+      };
+
+      const driverRows = await db
+        .select({
+          driver: driverProfiles,
+          profile: profiles,
+        })
+        .from(driverProfiles)
+        .innerJoin(profiles, eq(driverProfiles.profileId, profiles.id));
+
+      const commRows = await db
+        .select({
+          commission: tripCommissions,
+          rideOrigin: rides.originCity,
+          rideDest: rides.destinationCity,
+          rideDeparture: rides.departureTime,
+          bookingStatus: bookings.bookingStatus,
+          bookingPaymentStatus: bookings.paymentStatus,
+          driverUserName: profiles.fullName,
+          driverUserPhone: profiles.phone,
+        })
+        .from(tripCommissions)
+        .innerJoin(rides, eq(tripCommissions.rideId, rides.id))
+        .innerJoin(bookings, eq(tripCommissions.bookingId, bookings.id))
+        .innerJoin(driverProfiles, eq(rides.driverProfileId, driverProfiles.id))
+        .innerJoin(profiles, eq(driverProfiles.profileId, profiles.id))
+        .orderBy(desc(tripCommissions.createdAt));
+
+      const settlementRows = await db
+        .select({
+          settlement: commissionSettlements,
+          driverName: profiles.fullName,
+          driverPhone: profiles.phone,
+          driverEmail: profiles.email,
+          driverAccountStatus: driverProfiles.accountStatus,
+        })
+        .from(commissionSettlements)
+        .innerJoin(driverProfiles, eq(commissionSettlements.driverProfileId, driverProfiles.id))
+        .innerJoin(profiles, eq(driverProfiles.profileId, profiles.id))
+        .orderBy(desc(commissionSettlements.createdAt));
+
+      const cashBookingRows = await db
+        .select({
+          booking: bookings,
+          originCity: rides.originCity,
+          destinationCity: rides.destinationCity,
+          departureTime: rides.departureTime,
+          driverName: profiles.fullName,
+        })
+        .from(bookings)
+        .innerJoin(rides, eq(bookings.rideId, rides.id))
+        .innerJoin(driverProfiles, eq(rides.driverProfileId, driverProfiles.id))
+        .innerJoin(profiles, eq(driverProfiles.profileId, profiles.id))
+        .where(eq(bookings.paymentMethod, 'cash'))
+        .orderBy(desc(bookings.createdAt));
+
+      const scopedDrivers = driverRows.filter((d) => matchesScope(d.driver.isDemo));
+      const scopedComms = commRows.filter((c) => matchesScope(c.commission.isDemo));
+      const scopedSettlements = settlementRows.filter((s) => matchesScope(s.settlement.isDemo));
+      const scopedCashBookings = cashBookingRows.filter((b) => matchesScope(b.booking.isDemo));
+
+      const filteredDrivers = scopedDrivers.filter((d) => {
+        if (paymentStatus !== 'all' && paymentStatus !== 'paid') {
+          if (['active', 'payment_pending', 'temporarily_restricted', 'payment_verification'].includes(paymentStatus)) {
+            if (d.driver.accountStatus !== paymentStatus) return false;
+          }
+        }
+        if (q) {
+          const hay = `${d.profile.fullName} ${d.profile.phone || ''} ${d.profile.email} ${d.driver.licenseNumber}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+      const fromMs = fromDate ? new Date(`${fromDate}T00:00:00.000Z`).getTime() : 0;
+      const toMs = toDate ? new Date(`${toDate}T23:59:59.999Z`).getTime() : Number.MAX_SAFE_INTEGER;
+
+      const filteredLedger = scopedComms.filter((c) => {
+        const ts = new Date(c.commission.createdAt).getTime();
+        if (ts < fromMs || ts > toMs) return false;
+        if (paymentStatus !== 'all' && ['pending', 'payment_verification', 'paid', 'rejected', 'reversed'].includes(paymentStatus)) {
+          if (c.commission.status !== paymentStatus) return false;
+        }
+        if (q) {
+          const hay = `${c.driverUserName} ${c.driverUserPhone || ''} ${c.commission.rideId} ${c.commission.paymentReference || ''} ${c.rideOrigin} ${c.rideDest}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+      const totalGeneratedPaise = scopedComms
+        .filter((c) => c.commission.status !== 'reversed')
+        .reduce((s, c) => s + c.commission.adminCommissionPaise, 0);
+      const totalCollectedPaise = scopedComms
+        .filter((c) => c.commission.status === 'paid')
+        .reduce((s, c) => s + c.commission.adminCommissionPaise, 0);
+      const totalPendingPaise = scopedComms
+        .filter((c) => ['pending', 'payment_verification', 'rejected'].includes(c.commission.status))
+        .reduce((s, c) => s + c.commission.adminCommissionPaise, 0);
+
+      res.json({
+        summary: {
+          totalGeneratedPaise,
+          totalCollectedPaise,
+          totalPendingPaise,
+          cashPaidRidesCount: scopedCashBookings.filter((b) => b.booking.paymentStatus === 'cash_collected').length,
+          pendingVerificationCount: scopedSettlements.filter((s) => s.settlement.status === 'payment_verification').length,
+          activeDriversCount: scopedDrivers.filter((d) => d.driver.accountStatus === 'active').length,
+          pendingCommissionDriversCount: scopedDrivers.filter((d) => d.driver.pendingCommissionPaise > 0).length,
+          restrictedDriversCount: scopedDrivers.filter((d) => d.driver.accountStatus === 'temporarily_restricted').length,
+        },
+        drivers: filteredDrivers.map((d) => ({
+          id: d.driver.id,
+          profileId: d.profile.id,
+          fullName: d.profile.fullName,
+          email: d.profile.email,
+          phone: d.profile.phone,
+          city: d.profile.city,
+          licenseNumber: d.driver.licenseNumber,
+          licenseStatus: d.driver.licenseStatus,
+          totalTrips: d.driver.totalTrips,
+          accountStatus: d.driver.accountStatus,
+          unpaidCompletedRidesCount: d.driver.unpaidCompletedRidesCount,
+          pendingCommissionPaise: d.driver.pendingCommissionPaise,
+          paidCommissionPaise: d.driver.paidCommissionPaise,
+          restrictionReason: d.driver.restrictionReason,
+          lastPaymentVerifiedAt: d.driver.lastPaymentVerifiedAt,
+          isDemo: d.driver.isDemo,
+        })),
+        settlements: scopedSettlements.map((s) => ({
+          ...s.settlement,
+          driverName: s.driverName,
+          driverPhone: s.driverPhone,
+          driverEmail: s.driverEmail,
+          driverAccountStatus: s.driverAccountStatus,
+        })),
+        ledger: filteredLedger.map((c) => ({
+          ...c.commission,
+          originCity: c.rideOrigin,
+          destinationCity: c.rideDest,
+          departureTime: c.rideDeparture,
+          bookingStatus: c.bookingStatus,
+          bookingPaymentStatus: c.bookingPaymentStatus,
+          driverName: c.driverUserName,
+          driverPhone: c.driverUserPhone,
+        })),
+        cashRides: scopedCashBookings.map((b) => ({
+          ...b.booking,
+          originCity: b.originCity,
+          destinationCity: b.destinationCity,
+          departureTime: b.departureTime,
+          driverName: b.driverName,
+        })),
+      });
+    } catch (err) {
+      console.error('Admin commission management error:', err);
+      res.status(500).json({ error: 'Failed to load commission management data' });
+    }
+  });
+
+  app.get('/api/admin/commission-management/export.csv', requireAuth, requireRole('super_admin'), async (req: AuthRequest, res) => {
+    try {
+      const q = String(req.query.q || '').trim().toLowerCase();
+      const paymentStatus = String(req.query.paymentStatus || 'all').trim();
+      const fromDate = String(req.query.fromDate || '').trim();
+      const toDate = String(req.query.toDate || '').trim();
+      const scope = String(req.query.scope || 'live_and_demo').trim();
+
+      const rows = await db
+        .select({
+          commission: tripCommissions,
+          rideOrigin: rides.originCity,
+          rideDest: rides.destinationCity,
+          bookingPaymentStatus: bookings.paymentStatus,
+          driverName: profiles.fullName,
+          driverPhone: profiles.phone,
+        })
+        .from(tripCommissions)
+        .innerJoin(rides, eq(tripCommissions.rideId, rides.id))
+        .innerJoin(bookings, eq(tripCommissions.bookingId, bookings.id))
+        .innerJoin(driverProfiles, eq(rides.driverProfileId, driverProfiles.id))
+        .innerJoin(profiles, eq(driverProfiles.profileId, profiles.id))
+        .orderBy(desc(tripCommissions.createdAt));
+
+      const fromMs = fromDate ? new Date(`${fromDate}T00:00:00.000Z`).getTime() : 0;
+      const toMs = toDate ? new Date(`${toDate}T23:59:59.999Z`).getTime() : Number.MAX_SAFE_INTEGER;
+
+      const filtered = rows.filter((c) => {
+        if (scope === 'live' && c.commission.isDemo) return false;
+        if (scope === 'demo' && !c.commission.isDemo) return false;
+        const ts = new Date(c.commission.createdAt).getTime();
+        if (ts < fromMs || ts > toMs) return false;
+        if (paymentStatus !== 'all' && ['pending', 'payment_verification', 'paid', 'rejected', 'reversed'].includes(paymentStatus)) {
+          if (c.commission.status !== paymentStatus) return false;
+        }
+        if (q) {
+          const hay = `${c.driverName} ${c.driverPhone || ''} ${c.commission.rideId} ${c.commission.paymentReference || ''}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+      const headers = [
+        'Commission ID',
+        'Ride ID',
+        'Driver Name',
+        'Driver Phone',
+        'Corridor',
+        'Trip Amount (INR)',
+        'Driver Earnings (INR)',
+        'Platform Commission (INR)',
+        'Passenger Payment',
+        'Commission Status',
+        'UTR Reference',
+        'Record Scope',
+        'Created At',
+      ];
+      const lines = [headers.map(escapeCsvCell).join(',')];
+      for (const r of filtered) {
+        const c = r.commission;
+        lines.push(
+          [
+            c.id,
+            c.rideId,
+            r.driverName,
+            r.driverPhone || '',
+            `${r.rideOrigin} -> ${r.rideDest}`,
+            (c.commissionableAmountPaise / 100).toFixed(2),
+            (c.driverNetPaise / 100).toFixed(2),
+            (c.adminCommissionPaise / 100).toFixed(2),
+            `${c.paymentMethod.toUpperCase()} (${r.bookingPaymentStatus})`,
+            c.status,
+            c.paymentReference || '',
+            c.isDemo ? 'Demo' : 'Live',
+            new Date(c.createdAt).toISOString(),
+          ]
+            .map(escapeCsvCell)
+            .join(',')
+        );
+      }
+
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="ridemitra-admin-commission-report.csv"');
+      res.send(`\uFEFF${lines.join('\n')}`);
+    } catch (err) {
+      console.error('Admin CSV export failed:', err);
+      res.status(500).json({ error: 'Failed to export commission report' });
+    }
+  });
+
+  app.get('/api/admin/drivers/:id/ledger', requireAuth, requireRole('super_admin'), async (req, res) => {
+    try {
+      const driverProfileId = req.params.id;
+      const [drvRow] = await db
+        .select({ driver: driverProfiles, profile: profiles })
+        .from(driverProfiles)
+        .innerJoin(profiles, eq(driverProfiles.profileId, profiles.id))
+        .where(eq(driverProfiles.id, driverProfileId));
+      if (!drvRow) return res.status(404).json({ error: 'Driver not found.' });
+
+      const comms = await db
+        .select({
+          commission: tripCommissions,
+          originCity: rides.originCity,
+          destinationCity: rides.destinationCity,
+          bookingPaymentStatus: bookings.paymentStatus,
+        })
+        .from(tripCommissions)
+        .innerJoin(rides, eq(tripCommissions.rideId, rides.id))
+        .innerJoin(bookings, eq(tripCommissions.bookingId, bookings.id))
+        .where(eq(tripCommissions.driverProfileId, driverProfileId))
+        .orderBy(desc(tripCommissions.createdAt));
+
+      const settlements = await db
+        .select()
+        .from(commissionSettlements)
+        .where(eq(commissionSettlements.driverProfileId, driverProfileId))
+        .orderBy(desc(commissionSettlements.createdAt));
+
+      res.json({
+        driver: { ...drvRow.driver, fullName: drvRow.profile.fullName, phone: drvRow.profile.phone, email: drvRow.profile.email },
+        commissions: comms.map((c) => ({
+          ...c.commission,
+          originCity: c.originCity,
+          destinationCity: c.destinationCity,
+          bookingPaymentStatus: c.bookingPaymentStatus,
+        })),
+        settlements,
+      });
+    } catch (err) {
+      console.error('Driver ledger failed:', err);
+      res.status(500).json({ error: 'Failed to load driver ledger' });
+    }
+  });
+
+  app.post('/api/admin/settlements/:id/review', requireAuth, requireRole('super_admin'), async (req: AuthRequest, res) => {
+    try {
+      const settlementId = req.params.id;
+      const { action, adminNotes } = req.body as {
+        action?: 'approve' | 'reject';
+        adminNotes?: string;
+      };
+
+      if (action !== 'approve' && action !== 'reject') {
+        return res.status(400).json({ error: 'Action must be approve or reject.' });
+      }
+
+      const result = await db.transaction(async (tx) => {
+        await tx.execute(
+          sql`SELECT id FROM commission_settlements WHERE id = ${settlementId} FOR UPDATE`
+        );
+        const [settlement] = await tx
+          .select()
+          .from(commissionSettlements)
+          .where(eq(commissionSettlements.id, settlementId));
+
+        if (!settlement) throw new Error('SETTLEMENT_NOT_FOUND');
+        if (settlement.status !== 'payment_verification') {
+          throw new Error('ALREADY_REVIEWED');
+        }
+
+        const [drv] = await tx
+          .select()
+          .from(driverProfiles)
+          .where(eq(driverProfiles.id, settlement.driverProfileId));
+        if (!drv) throw new Error('DRIVER_NOT_FOUND');
+
+        const commIds = Array.isArray(settlement.commissionIdsJson) ? settlement.commissionIdsJson : [];
+
+        if (action === 'approve') {
+          const [updatedSettlement] = await tx
+            .update(commissionSettlements)
+            .set({
+              status: 'approved',
+              adminNotes: adminNotes?.trim() || 'Verified & approved by Super Admin.',
+              reviewedBy: req.authUser!.profileId,
+              reviewedAt: new Date(),
+              updatedAt: new Date(),
+            })
+            .where(eq(commissionSettlements.id, settlementId))
+            .returning();
+
+          if (commIds.length > 0) {
+            await tx
+              .update(tripCommissions)
+              .set({
+                status: 'paid',
+                paymentReference: settlement.utrNumber,
+                updatedAt: new Date(),
+              })
+              .where(inArray(tripCommissions.id, commIds));
+          }
+
+          await tx
+            .update(driverProfiles)
+            .set({ lastPaymentVerifiedAt: new Date(), updatedAt: new Date() })
+            .where(eq(driverProfiles.id, drv.id));
+
+          const updatedDriver = await recalculateDriverCommissionWallet(tx, drv.id);
+
+          await tx.insert(notifications).values({
+            profileId: drv.profileId,
+            title: 'Commission Payment Verified — Account Active Again',
+            body: `Your UPI payment (UTR ${settlement.utrNumber}) of ₹${(settlement.amountPaise / 100).toFixed(0)} has been verified. Your ride eligibility is now restored.`,
+            category: 'payment',
+            link: '/driver',
+          });
+
+          await writeAuditLog(
+            {
+              actorProfileId: req.authUser!.profileId,
+              actorEmail: req.authUser!.email,
+              actorRole: 'super_admin',
+              action: 'COMMISSION_SETTLEMENT_APPROVED',
+              entityType: 'commission_settlements',
+              entityId: settlementId,
+              details: {
+                driverProfileId: drv.id,
+                utrNumber: settlement.utrNumber,
+                amountPaise: settlement.amountPaise,
+                driverStatusAfter: updatedDriver?.accountStatus,
+              },
+            },
+            tx
+          );
+
+          return { settlement: updatedSettlement, driverProfile: updatedDriver };
+        } else {
+          const rejectReason = adminNotes?.trim() || 'UPI UTR or payment screenshot could not be verified.';
+          const [updatedSettlement] = await tx
+            .update(commissionSettlements)
+            .set({
+              status: 'rejected',
+              adminNotes: rejectReason,
+              reviewedBy: req.authUser!.profileId,
+              reviewedAt: new Date(),
+              updatedAt: new Date(),
+            })
+            .where(eq(commissionSettlements.id, settlementId))
+            .returning();
+
+          if (commIds.length > 0) {
+            await tx
+              .update(tripCommissions)
+              .set({
+                status: 'pending',
+                settlementId: null,
+                updatedAt: new Date(),
+              })
+              .where(inArray(tripCommissions.id, commIds));
+          }
+
+          const updatedDriver = await recalculateDriverCommissionWallet(tx, drv.id);
+
+          await tx.insert(notifications).values({
+            profileId: drv.profileId,
+            title: 'Commission Payment Verification Rejected',
+            body: `Your submission (UTR ${settlement.utrNumber}) was rejected: ${rejectReason}. Please submit a valid UPI payment proof.`,
+            category: 'payment',
+            link: '/driver',
+          });
+
+          await writeAuditLog(
+            {
+              actorProfileId: req.authUser!.profileId,
+              actorEmail: req.authUser!.email,
+              actorRole: 'super_admin',
+              action: 'COMMISSION_SETTLEMENT_REJECTED',
+              entityType: 'commission_settlements',
+              entityId: settlementId,
+              details: {
+                driverProfileId: drv.id,
+                utrNumber: settlement.utrNumber,
+                reason: rejectReason,
+              },
+            },
+            tx
+          );
+
+          return { settlement: updatedSettlement, driverProfile: updatedDriver };
+        }
+      });
+
+      res.json(result);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'SETTLEMENT_NOT_FOUND') return res.status(404).json({ error: 'Settlement submission not found.' });
+      if (msg === 'ALREADY_REVIEWED') {
+        return res.status(409).json({ error: 'This settlement has already been reviewed. Duplicate approval blocked.' });
+      }
+      console.error('Settlement review failed:', err);
+      res.status(500).json({ error: 'Failed to review commission settlement' });
+    }
+  });
+
+  app.post('/api/admin/drivers/:id/access', requireAuth, requireRole('super_admin'), async (req: AuthRequest, res) => {
+    try {
+      const driverProfileId = req.params.id;
+      const { action, reason } = req.body as { action?: 'restrict' | 'restore'; reason?: string };
+      if (action !== 'restrict' && action !== 'restore') {
+        return res.status(400).json({ error: 'Action must be restrict or restore.' });
+      }
+
+      const updated = await db.transaction(async (tx) => {
+        const [drv] = await tx
+          .select()
+          .from(driverProfiles)
+          .where(eq(driverProfiles.id, driverProfileId));
+        if (!drv) throw new Error('DRIVER_NOT_FOUND');
+
+        if (action === 'restrict') {
+          const note = `Admin suspended: ${reason?.trim() || 'Manual compliance review'}`;
+          const [saved] = await tx
+            .update(driverProfiles)
+            .set({
+              accountStatus: 'temporarily_restricted',
+              restrictionReason: note,
+              updatedAt: new Date(),
+            })
+            .where(eq(driverProfiles.id, driverProfileId))
+            .returning();
+
+          await tx.insert(notifications).values({
+            profileId: drv.profileId,
+            title: 'Driver Access Temporarily Restricted',
+            body: note,
+            category: 'safety',
+            link: '/driver',
+          });
+
+          await writeAuditLog(
+            {
+              actorProfileId: req.authUser!.profileId,
+              actorEmail: req.authUser!.email,
+              actorRole: 'super_admin',
+              action: 'DRIVER_MANUALLY_RESTRICTED',
+              entityType: 'driver_profiles',
+              entityId: driverProfileId,
+              details: { reason: note },
+            },
+            tx
+          );
+          return saved;
+        } else {
+          // Clear manual admin suspension & recalculate
+          const restored = await recalculateDriverCommissionWallet(tx, driverProfileId, {
+            clearManualAdminSuspension: true,
+          });
+          if (restored && restored.unpaidCompletedRidesCount >= 2) {
+            throw new Error('CANNOT_RESTORE_UNPAID_DUES');
+          }
+
+          await tx.insert(notifications).values({
+            profileId: drv.profileId,
+            title: 'Driver Access Restored',
+            body: 'Your RideMitra driver account access has been restored by Super Admin.',
+            category: 'system',
+            link: '/driver',
+          });
+
+          await writeAuditLog(
+            {
+              actorProfileId: req.authUser!.profileId,
+              actorEmail: req.authUser!.email,
+              actorRole: 'super_admin',
+              action: 'DRIVER_MANUALLY_RESTORED',
+              entityType: 'driver_profiles',
+              entityId: driverProfileId,
+              details: { reason: reason?.trim() || 'Admin manual restore' },
+            },
+            tx
+          );
+          return restored;
+        }
+      });
+
+      res.json({ driverProfile: updated });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'DRIVER_NOT_FOUND') return res.status(404).json({ error: 'Driver not found.' });
+      if (msg === 'CANNOT_RESTORE_UNPAID_DUES') {
+        return res.status(400).json({
+          error: 'Driver still has 2+ unpaid completed rides. Verify/settle their commission dues first.',
+        });
+      }
+      console.error('Driver access update failed:', err);
+      res.status(500).json({ error: 'Failed to update driver access' });
+    }
+  });
+
+  app.patch('/api/admin/commissions/ledger/:id/status', requireAuth, requireRole('super_admin'), async (req: AuthRequest, res) => {
+    try {
+      const commId = req.params.id;
+      const { status, paymentReference, reason } = req.body as {
+        status?: 'pending' | 'paid' | 'reversed';
+        paymentReference?: string;
+        reason?: string;
+      };
+
+      if (!status || !['pending', 'paid', 'reversed'].includes(status)) {
+        return res.status(400).json({ error: 'Invalid commission status.' });
+      }
+      if (!reason?.trim()) {
+        return res.status(400).json({ error: 'An audit reason is required when manually modifying payment status.' });
+      }
+
+      const result = await db.transaction(async (tx) => {
+        const [existing] = await tx
+          .select()
+          .from(tripCommissions)
+          .where(eq(tripCommissions.id, commId));
+        if (!existing) throw new Error('COMMISSION_NOT_FOUND');
+
+        const [updated] = await tx
+          .update(tripCommissions)
+          .set({
+            status,
+            paymentReference:
+              typeof paymentReference === 'string' && paymentReference.trim()
+                ? paymentReference.trim().toUpperCase()
+                : existing.paymentReference,
+            reversedPaise: status === 'reversed' ? existing.adminCommissionPaise : 0,
+            updatedAt: new Date(),
+          })
+          .where(eq(tripCommissions.id, commId))
+          .returning();
+
+        let wallet = null;
+        if (existing.driverProfileId) {
+          if (status === 'paid') {
+            await tx
+              .update(driverProfiles)
+              .set({ lastPaymentVerifiedAt: new Date() })
+              .where(eq(driverProfiles.id, existing.driverProfileId));
+          }
+          wallet = await recalculateDriverCommissionWallet(tx, existing.driverProfileId);
+        }
+
+        await writeAuditLog(
+          {
+            actorProfileId: req.authUser!.profileId,
+            actorEmail: req.authUser!.email,
+            actorRole: 'super_admin',
+            action: 'ADMIN_MANUAL_COMMISSION_STATUS_OVERRIDE',
+            entityType: 'trip_commissions',
+            entityId: commId,
+            details: {
+              previousStatus: existing.status,
+              newStatus: status,
+              paymentReference: updated.paymentReference,
+              reason: reason.trim(),
+            },
+          },
+          tx
+        );
+
+        return { commission: updated, wallet };
+      });
+
+      res.json(result);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'COMMISSION_NOT_FOUND') return res.status(404).json({ error: 'Commission record not found.' });
+      console.error('Manual commission status update failed:', err);
+      res.status(500).json({ error: 'Failed to update commission status' });
+    }
+  });
+
+  app.post('/api/admin/settlements/:id/delete', requireAuth, requireRole('super_admin'), async (req: AuthRequest, res) => {
+    try {
+      const settlementId = req.params.id;
+      const result = await db.transaction(async (tx) => {
+        const [existing] = await tx
+          .select()
+          .from(commissionSettlements)
+          .where(eq(commissionSettlements.id, settlementId));
+        if (!existing) throw new Error('SETTLEMENT_NOT_FOUND');
+
+        const commIds = Array.isArray(existing.commissionIdsJson) ? existing.commissionIdsJson : [];
+        if (commIds.length > 0 && existing.status !== 'approved') {
+          await tx
+            .update(tripCommissions)
+            .set({ status: 'pending', settlementId: null, updatedAt: new Date() })
+            .where(inArray(tripCommissions.id, commIds));
+        } else {
+          await tx
+            .update(tripCommissions)
+            .set({ settlementId: null, updatedAt: new Date() })
+            .where(eq(tripCommissions.settlementId, settlementId));
+        }
+
+        await tx.delete(commissionSettlements).where(eq(commissionSettlements.id, settlementId));
+        const wallet = await recalculateDriverCommissionWallet(tx, existing.driverProfileId);
+
+        await writeAuditLog(
+          {
+            actorProfileId: req.authUser!.profileId,
+            actorEmail: req.authUser!.email,
+            actorRole: 'super_admin',
+            action: 'ADMIN_SETTLEMENT_DELETED',
+            entityType: 'commission_settlements',
+            entityId: settlementId,
+            details: { utrNumber: existing.utrNumber, status: existing.status, amountPaise: existing.amountPaise },
+          },
+          tx
+        );
+
+        return { ok: true, wallet };
+      });
+
+      res.json(result);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'SETTLEMENT_NOT_FOUND') return res.status(404).json({ error: 'Settlement record not found.' });
+      console.error('Delete settlement failed:', err);
+      res.status(500).json({ error: 'Failed to delete settlement record' });
+    }
+  });
+
+  app.delete('/api/admin/settlements/:id', requireAuth, requireRole('super_admin'), async (req: AuthRequest, res) => {
+    try {
+      const settlementId = req.params.id;
+      const result = await db.transaction(async (tx) => {
+        const [existing] = await tx
+          .select()
+          .from(commissionSettlements)
+          .where(eq(commissionSettlements.id, settlementId));
+        if (!existing) throw new Error('SETTLEMENT_NOT_FOUND');
+
+        const commIds = Array.isArray(existing.commissionIdsJson) ? existing.commissionIdsJson : [];
+        if (commIds.length > 0 && existing.status !== 'approved') {
+          await tx
+            .update(tripCommissions)
+            .set({ status: 'pending', settlementId: null, updatedAt: new Date() })
+            .where(inArray(tripCommissions.id, commIds));
+        } else {
+          await tx
+            .update(tripCommissions)
+            .set({ settlementId: null, updatedAt: new Date() })
+            .where(eq(tripCommissions.settlementId, settlementId));
+        }
+
+        await tx.delete(commissionSettlements).where(eq(commissionSettlements.id, settlementId));
+        const wallet = await recalculateDriverCommissionWallet(tx, existing.driverProfileId);
+
+        await writeAuditLog(
+          {
+            actorProfileId: req.authUser!.profileId,
+            actorEmail: req.authUser!.email,
+            actorRole: 'super_admin',
+            action: 'ADMIN_SETTLEMENT_DELETED',
+            entityType: 'commission_settlements',
+            entityId: settlementId,
+            details: { utrNumber: existing.utrNumber, status: existing.status, amountPaise: existing.amountPaise },
+          },
+          tx
+        );
+
+        return { ok: true, wallet };
+      });
+
+      res.json(result);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'SETTLEMENT_NOT_FOUND') return res.status(404).json({ error: 'Settlement record not found.' });
+      console.error('Delete settlement failed:', err);
+      res.status(500).json({ error: 'Failed to delete settlement record' });
+    }
+  });
+
+  app.get('/api/admin/users', requireAuth, requireRole('super_admin'), async (_req, res) => {
+    try {
+      const allProfiles = await db.select().from(profiles).orderBy(desc(profiles.createdAt));
+      const allRoles = await db.select().from(userRoles);
+      const allDrivers = await db.select().from(driverProfiles);
+      const allPassengers = await db.select().from(passengerProfiles);
+      const allVehicles = await db.select().from(vehicles);
+      const allDocs = await db.select().from(vehicleDocuments);
+
+      const rolesMap = new Map<string, string[]>();
+      for (const r of allRoles) {
+        rolesMap.set(r.profileId, [...(rolesMap.get(r.profileId) || []), r.role]);
+      }
+      const drvMap = new Map(allDrivers.map((d) => [d.profileId, d]));
+      const paxMap = new Map(allPassengers.map((p) => [p.profileId, p]));
+
+      const users = allProfiles.map((p) => {
+        const drv = drvMap.get(p.id) || null;
+        const pax = paxMap.get(p.id) || null;
+        const drvVehicles = drv ? allVehicles.filter((v) => v.driverProfileId === drv.id) : [];
+        const vehDocs = drvVehicles.flatMap((v) => allDocs.filter((d) => d.vehicleId === v.id));
+        return {
+          ...p,
+          roles: rolesMap.get(p.id) || ['passenger'],
+          driverProfile: drv,
+          passengerProfile: pax,
+          vehicles: drvVehicles,
+          documents: vehDocs,
+        };
+      });
+
+      res.json({ users });
+    } catch (err) {
+      console.error('Admin users failed:', err);
+      res.status(500).json({ error: 'Failed to load users' });
+    }
+  });
+
+  app.get('/api/admin/users/:id', requireAuth, requireRole('super_admin'), async (req, res) => {
+    try {
+      const profileId = req.params.id;
+      const [user] = await db.select().from(profiles).where(eq(profiles.id, profileId));
+      if (!user) return res.status(404).json({ error: 'User not found.' });
+
+      const roleRows = await db.select().from(userRoles).where(eq(userRoles.profileId, profileId));
+      const [drv] = await db.select().from(driverProfiles).where(eq(driverProfiles.profileId, profileId));
+      const [pax] = await db.select().from(passengerProfiles).where(eq(passengerProfiles.profileId, profileId));
+      const userVehicles = drv
+        ? await db.select().from(vehicles).where(eq(vehicles.driverProfileId, drv.id))
+        : [];
+      const userDocs =
+        userVehicles.length > 0
+          ? await db
+              .select()
+              .from(vehicleDocuments)
+              .where(inArray(vehicleDocuments.vehicleId, userVehicles.map((v) => v.id)))
+          : [];
+      const userRides = drv
+        ? await db.select().from(rides).where(eq(rides.driverProfileId, drv.id)).orderBy(desc(rides.departureTime)).limit(15)
+        : [];
+      const userBookings = pax
+        ? await db
+            .select({
+              booking: bookings,
+              originCity: rides.originCity,
+              destinationCity: rides.destinationCity,
+              departureTime: rides.departureTime,
+            })
+            .from(bookings)
+            .innerJoin(rides, eq(bookings.rideId, rides.id))
+            .where(eq(bookings.passengerProfileId, pax.id))
+            .orderBy(desc(bookings.createdAt))
+            .limit(15)
+        : [];
+
+      res.json({
+        user: {
+          ...user,
+          roles: roleRows.map((r) => r.role),
+          driverProfile: drv || null,
+          passengerProfile: pax || null,
+          vehicles: userVehicles,
+          documents: userDocs,
+          rides: userRides,
+          bookings: userBookings.map((b) => ({
+            ...b.booking,
+            originCity: b.originCity,
+            destinationCity: b.destinationCity,
+            departureTime: b.departureTime,
+          })),
+        },
+      });
+    } catch (err) {
+      console.error('Admin user detail failed:', err);
+      res.status(500).json({ error: 'Failed to load user details' });
+    }
+  });
+
+  app.patch('/api/admin/users/:id', requireAuth, requireRole('super_admin'), async (req: AuthRequest, res) => {
+    try {
+      const profileId = req.params.id;
+      const body = req.body as {
+        fullName?: string;
+        phone?: string;
+        city?: string;
+        state?: string;
+        bio?: string;
+        emergencyContactName?: string;
+        emergencyContactPhone?: string;
+        mobileVerified?: boolean;
+        emailVerified?: boolean;
+        isDemo?: boolean;
+        roles?: string[];
+        driverUpdates?: {
+          licenseNumber?: string;
+          licenseStatus?: 'pending' | 'verified' | 'rejected';
+          aadhaarLast4?: string;
+          accountStatus?: 'active' | 'payment_pending' | 'temporarily_restricted' | 'payment_verification';
+          restrictionReason?: string;
+          instantBookDefault?: boolean;
+        };
+        vehicleUpdates?: {
+          id?: string;
+          makeModel?: string;
+          registrationNumber?: string;
+          vehicleType?: string;
+          color?: string;
+          seatCapacity?: number;
+          acAvailable?: boolean;
+          verificationStatus?: 'pending' | 'verified' | 'rejected';
+        };
+      };
+
+      const result = await db.transaction(async (tx) => {
+        const [existing] = await tx.select().from(profiles).where(eq(profiles.id, profileId));
+        if (!existing) throw new Error('USER_NOT_FOUND');
+
+        const profileUpdates: Partial<typeof profiles.$inferInsert> = {
+          updatedAt: new Date(),
+        };
+        if (typeof body.fullName === 'string' && body.fullName.trim().length >= 2) {
+          profileUpdates.fullName = body.fullName.trim().slice(0, 120);
+        }
+        if (typeof body.phone === 'string') {
+          const cleaned = body.phone.trim();
+          if (cleaned && !/^[+\d\s-]{6,20}$/.test(cleaned)) {
+            throw new Error('INVALID_PHONE');
+          }
+          profileUpdates.phone = cleaned;
+        }
+        if (typeof body.city === 'string' && body.city.trim()) {
+          profileUpdates.city = body.city.trim().slice(0, 80);
+        }
+        if (typeof body.state === 'string' && body.state.trim()) {
+          profileUpdates.state = body.state.trim().slice(0, 80);
+        }
+        if (typeof body.bio === 'string') {
+          profileUpdates.bio = body.bio.trim().slice(0, 500);
+        }
+        if (typeof body.emergencyContactName === 'string') {
+          profileUpdates.emergencyContactName = body.emergencyContactName.trim().slice(0, 100);
+        }
+        if (typeof body.emergencyContactPhone === 'string') {
+          profileUpdates.emergencyContactPhone = body.emergencyContactPhone.trim().slice(0, 25);
+        }
+        if (typeof body.mobileVerified === 'boolean') {
+          profileUpdates.mobileVerified = body.mobileVerified;
+        }
+        if (typeof body.emailVerified === 'boolean') {
+          profileUpdates.emailVerified = body.emailVerified;
+        }
+        if (typeof body.isDemo === 'boolean') {
+          profileUpdates.isDemo = body.isDemo;
+        }
+
+        const [updatedProfile] = await tx
+          .update(profiles)
+          .set(profileUpdates)
+          .where(eq(profiles.id, profileId))
+          .returning();
+
+        // Roles synchronization
+        let finalRoles: string[] | undefined;
+        if (Array.isArray(body.roles)) {
+          const allowed = new Set(['passenger', 'driver', 'super_admin']);
+          const cleanRoles = Array.from(new Set(body.roles.filter((r) => allowed.has(r))));
+          if (cleanRoles.length === 0) cleanRoles.push('passenger');
+          if (profileId === req.authUser!.profileId && !cleanRoles.includes('super_admin')) {
+            throw new Error('CANNOT_DEMOTE_SELF');
+          }
+          await tx.delete(userRoles).where(eq(userRoles.profileId, profileId));
+          await tx.insert(userRoles).values(cleanRoles.map((role) => ({ profileId, role })));
+          finalRoles = cleanRoles;
+
+          if (cleanRoles.includes('passenger')) {
+            await tx
+              .insert(passengerProfiles)
+              .values({ profileId, preferredCity: updatedProfile.city || 'Hyderabad', isDemo: updatedProfile.isDemo })
+              .onConflictDoNothing();
+          }
+          if (cleanRoles.includes('driver')) {
+            const [existingDrv] = await tx
+              .select()
+              .from(driverProfiles)
+              .where(eq(driverProfiles.profileId, profileId));
+            if (!existingDrv) {
+              await tx.insert(driverProfiles).values({
+                profileId,
+                licenseNumber: body.driverUpdates?.licenseNumber?.trim().toUpperCase() || `TS09-PENDING-${profileId.slice(0, 6).toUpperCase()}`,
+                licenseStatus: body.driverUpdates?.licenseStatus || 'pending',
+                aadhaarLast4: body.driverUpdates?.aadhaarLast4?.trim().slice(0, 4) || '',
+                accountStatus: body.driverUpdates?.accountStatus || 'active',
+                isDemo: updatedProfile.isDemo,
+              });
+            }
+          }
+        }
+
+        // Driver updates if present
+        let updatedDriver = null;
+        if (body.driverUpdates) {
+          const [drv] = await tx
+            .select()
+            .from(driverProfiles)
+            .where(eq(driverProfiles.profileId, profileId));
+          if (drv) {
+            const drvSet: Partial<typeof driverProfiles.$inferInsert> = { updatedAt: new Date() };
+            if (typeof body.driverUpdates.licenseNumber === 'string' && body.driverUpdates.licenseNumber.trim()) {
+              drvSet.licenseNumber = body.driverUpdates.licenseNumber.trim().toUpperCase();
+            }
+            if (
+              body.driverUpdates.licenseStatus &&
+              ['pending', 'verified', 'rejected'].includes(body.driverUpdates.licenseStatus)
+            ) {
+              drvSet.licenseStatus = body.driverUpdates.licenseStatus;
+            }
+            if (typeof body.driverUpdates.aadhaarLast4 === 'string') {
+              drvSet.aadhaarLast4 = body.driverUpdates.aadhaarLast4.trim().slice(0, 4);
+            }
+            if (typeof body.driverUpdates.instantBookDefault === 'boolean') {
+              drvSet.instantBookDefault = body.driverUpdates.instantBookDefault;
+            }
+            if (
+              body.driverUpdates.accountStatus &&
+              ['active', 'payment_pending', 'temporarily_restricted', 'payment_verification'].includes(
+                body.driverUpdates.accountStatus
+              )
+            ) {
+              drvSet.accountStatus = body.driverUpdates.accountStatus;
+              if (body.driverUpdates.accountStatus === 'temporarily_restricted') {
+                drvSet.restrictionReason =
+                  body.driverUpdates.restrictionReason?.trim() ||
+                  (drv.restrictionReason || 'Admin suspended: Manual review');
+                if (!drvSet.restrictionReason.startsWith('Admin suspended:')) {
+                  drvSet.restrictionReason = `Admin suspended: ${drvSet.restrictionReason}`;
+                }
+              } else if (body.driverUpdates.accountStatus === 'active') {
+                drvSet.restrictionReason = '';
+              }
+            } else if (typeof body.driverUpdates.restrictionReason === 'string') {
+              drvSet.restrictionReason = body.driverUpdates.restrictionReason.trim();
+            }
+
+            [updatedDriver] = await tx
+              .update(driverProfiles)
+              .set(drvSet)
+              .where(eq(driverProfiles.id, drv.id))
+              .returning();
+          }
+        }
+
+        // Vehicle updates if present
+        let updatedVehicle = null;
+        if (body.vehicleUpdates) {
+          const [drv] = await tx
+            .select()
+            .from(driverProfiles)
+            .where(eq(driverProfiles.profileId, profileId));
+          if (drv) {
+            const targetVeh = body.vehicleUpdates.id
+              ? (await tx.select().from(vehicles).where(and(eq(vehicles.id, body.vehicleUpdates.id), eq(vehicles.driverProfileId, drv.id))))[0]
+              : (await tx.select().from(vehicles).where(eq(vehicles.driverProfileId, drv.id)))[0];
+
+            if (targetVeh) {
+              const vehSet: Partial<typeof vehicles.$inferInsert> = { updatedAt: new Date() };
+              if (typeof body.vehicleUpdates.makeModel === 'string' && body.vehicleUpdates.makeModel.trim()) {
+                vehSet.makeModel = body.vehicleUpdates.makeModel.trim();
+              }
+              if (
+                typeof body.vehicleUpdates.registrationNumber === 'string' &&
+                body.vehicleUpdates.registrationNumber.trim()
+              ) {
+                vehSet.registrationNumber = body.vehicleUpdates.registrationNumber.trim().toUpperCase();
+              }
+              if (typeof body.vehicleUpdates.vehicleType === 'string' && body.vehicleUpdates.vehicleType.trim()) {
+                vehSet.vehicleType = body.vehicleUpdates.vehicleType.trim().toLowerCase();
+              }
+              if (typeof body.vehicleUpdates.color === 'string' && body.vehicleUpdates.color.trim()) {
+                vehSet.color = body.vehicleUpdates.color.trim();
+              }
+              if (typeof body.vehicleUpdates.seatCapacity === 'number' && body.vehicleUpdates.seatCapacity >= 1) {
+                vehSet.seatCapacity = Math.min(8, Math.max(1, Math.round(body.vehicleUpdates.seatCapacity)));
+              }
+              if (typeof body.vehicleUpdates.acAvailable === 'boolean') {
+                vehSet.acAvailable = body.vehicleUpdates.acAvailable;
+              }
+              if (
+                body.vehicleUpdates.verificationStatus &&
+                ['pending', 'verified', 'rejected'].includes(body.vehicleUpdates.verificationStatus)
+              ) {
+                vehSet.verificationStatus = body.vehicleUpdates.verificationStatus;
+              }
+              [updatedVehicle] = await tx
+                .update(vehicles)
+                .set(vehSet)
+                .where(eq(vehicles.id, targetVeh.id))
+                .returning();
+            }
+          }
+        }
+
+        await writeAuditLog(
+          {
+            actorProfileId: req.authUser!.profileId,
+            actorEmail: req.authUser!.email,
+            actorRole: 'super_admin',
+            action: 'ADMIN_USER_UPDATED',
+            entityType: 'profiles',
+            entityId: profileId,
+            details: {
+              fullName: updatedProfile.fullName,
+              roles: finalRoles,
+              mobileVerified: updatedProfile.mobileVerified,
+              emailVerified: updatedProfile.emailVerified,
+            },
+          },
+          tx
+        );
+
+        return { profile: updatedProfile, roles: finalRoles, driverProfile: updatedDriver, vehicle: updatedVehicle };
+      });
+
+      res.json(result);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'USER_NOT_FOUND') return res.status(404).json({ error: 'User not found.' });
+      if (msg === 'INVALID_PHONE') return res.status(400).json({ error: 'Invalid phone number format.' });
+      if (msg === 'CANNOT_DEMOTE_SELF') {
+        return res.status(400).json({ error: 'You cannot remove Super Admin privileges from your own active account.' });
+      }
+      console.error('Admin user update failed:', err);
+      res.status(500).json({ error: 'Failed to update user details' });
+    }
+  });
+
+  app.delete('/api/admin/users/:id', requireAuth, requireRole('super_admin'), async (req: AuthRequest, res) => {
+    try {
+      const profileId = req.params.id;
+      if (profileId === req.authUser!.profileId) {
+        return res.status(400).json({ error: 'You cannot delete your own currently logged-in Super Admin account.' });
+      }
+
+      const deletedInfo = await db.transaction(async (tx) => {
+        const [target] = await tx.select().from(profiles).where(eq(profiles.id, profileId));
+        if (!target) throw new Error('USER_NOT_FOUND');
+
+        const [drv] = await tx.select().from(driverProfiles).where(eq(driverProfiles.profileId, profileId));
+        const [pax] = await tx.select().from(passengerProfiles).where(eq(passengerProfiles.profileId, profileId));
+
+        const affectedDriverIds = new Set<string>();
+
+        // 1. Delete bookings where this user was a passenger
+        if (pax) {
+          const paxBookings = await tx
+            .select()
+            .from(bookings)
+            .where(eq(bookings.passengerProfileId, pax.id));
+          if (paxBookings.length > 0) {
+            const bIds = paxBookings.map((b) => b.id);
+            for (const b of paxBookings) {
+              const [r] = await tx.select().from(rides).where(eq(rides.id, b.rideId));
+              if (r) {
+                affectedDriverIds.add(r.driverProfileId);
+                if (['requested', 'accepted', 'confirmed'].includes(b.bookingStatus)) {
+                  await tx
+                    .update(rides)
+                    .set({ availableSeats: Math.min(r.totalSeats, r.availableSeats + b.seatsBooked), updatedAt: new Date() })
+                    .where(eq(rides.id, r.id));
+                }
+              }
+            }
+            await tx.delete(refunds).where(inArray(refunds.bookingId, bIds));
+            await tx.delete(driverPayouts).where(inArray(driverPayouts.bookingId, bIds));
+            await tx.delete(tripCommissions).where(inArray(tripCommissions.bookingId, bIds));
+            await tx.delete(payments).where(inArray(payments.bookingId, bIds));
+            await tx.delete(bookingPassengers).where(inArray(bookingPassengers.bookingId, bIds));
+            await tx.delete(reviews).where(inArray(reviews.bookingId, bIds));
+            await tx.delete(messages).where(inArray(messages.bookingId, bIds));
+            await tx.delete(bookings).where(inArray(bookings.id, bIds));
+          }
+        }
+
+        // 2. Delete driver rides, bookings on those rides, settlements, vehicles, and driver profile
+        if (drv) {
+          const drvRides = await tx.select().from(rides).where(eq(rides.driverProfileId, drv.id));
+          if (drvRides.length > 0) {
+            const rideIds = drvRides.map((r) => r.id);
+            const rideBookings = await tx.select().from(bookings).where(inArray(bookings.rideId, rideIds));
+            if (rideBookings.length > 0) {
+              const rbIds = rideBookings.map((b) => b.id);
+              await tx.delete(refunds).where(inArray(refunds.bookingId, rbIds));
+              await tx.delete(driverPayouts).where(inArray(driverPayouts.bookingId, rbIds));
+              await tx.delete(tripCommissions).where(inArray(tripCommissions.bookingId, rbIds));
+              await tx.delete(payments).where(inArray(payments.bookingId, rbIds));
+              await tx.delete(bookingPassengers).where(inArray(bookingPassengers.bookingId, rbIds));
+              await tx.delete(reviews).where(inArray(reviews.bookingId, rbIds));
+              await tx.delete(messages).where(inArray(messages.bookingId, rbIds));
+              await tx.delete(bookings).where(inArray(bookings.id, rbIds));
+            }
+            await tx.delete(reviews).where(inArray(reviews.rideId, rideIds));
+            await tx.delete(messages).where(inArray(messages.rideId, rideIds));
+            await tx.delete(driverPayouts).where(inArray(driverPayouts.rideId, rideIds));
+            await tx.delete(tripCommissions).where(inArray(tripCommissions.rideId, rideIds));
+            await tx.delete(rideStops).where(inArray(rideStops.rideId, rideIds));
+            await tx.delete(rideSeats).where(inArray(rideSeats.rideId, rideIds));
+            await tx.delete(rides).where(inArray(rides.id, rideIds));
+          }
+
+          await tx.delete(driverPayouts).where(eq(driverPayouts.driverProfileId, drv.id));
+          await tx.delete(tripCommissions).where(eq(tripCommissions.driverProfileId, drv.id));
+          await tx.delete(commissionSettlements).where(eq(commissionSettlements.driverProfileId, drv.id));
+
+          const drvVehicles = await tx.select().from(vehicles).where(eq(vehicles.driverProfileId, drv.id));
+          if (drvVehicles.length > 0) {
+            await tx.delete(vehicleDocuments).where(inArray(vehicleDocuments.vehicleId, drvVehicles.map((v) => v.id)));
+            await tx.delete(vehicles).where(inArray(vehicles.id, drvVehicles.map((v) => v.id)));
+          }
+          await tx.delete(driverProfiles).where(eq(driverProfiles.id, drv.id));
+          affectedDriverIds.delete(drv.id);
+        }
+
+        // 3. Delete remaining profile-linked records
+        await tx
+          .delete(reviews)
+          .where(or(eq(reviews.reviewerProfileId, profileId), eq(reviews.revieweeProfileId, profileId)));
+        await tx
+          .delete(messages)
+          .where(or(eq(messages.senderProfileId, profileId), eq(messages.receiverProfileId, profileId)));
+        await tx.delete(supportTickets).where(eq(supportTickets.profileId, profileId));
+        if (pax) await tx.delete(passengerProfiles).where(eq(passengerProfiles.id, pax.id));
+        await tx.delete(userRoles).where(eq(userRoles.profileId, profileId));
+        await tx.delete(userCredentials).where(eq(userCredentials.profileId, profileId));
+        await tx.delete(notifications).where(eq(notifications.profileId, profileId));
+        await tx.delete(profiles).where(eq(profiles.id, profileId));
+
+        for (const otherDrvId of affectedDriverIds) {
+          await recalculateDriverCommissionWallet(tx, otherDrvId);
+        }
+
+        await writeAuditLog(
+          {
+            actorProfileId: req.authUser!.profileId,
+            actorEmail: req.authUser!.email,
+            actorRole: 'super_admin',
+            action: 'ADMIN_USER_DELETED',
+            entityType: 'profiles',
+            entityId: profileId,
+            details: { deletedEmail: target.email, deletedName: target.fullName },
+          },
+          tx
+        );
+
+        return { email: target.email, fullName: target.fullName };
+      });
+
+      res.json({ ok: true, deleted: deletedInfo });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'USER_NOT_FOUND') return res.status(404).json({ error: 'User not found.' });
+      console.error('Admin delete user failed:', err);
+      res.status(500).json({ error: 'Failed to delete user' });
+    }
+  });
+
+  app.patch('/api/admin/drivers/:id/verify', requireAuth, requireRole('super_admin'), async (req: AuthRequest, res) => {
+    try {
+      const driverProfileId = req.params.id;
+      const { status } = req.body as { status?: 'verified' | 'rejected' | 'pending' };
+      if (!status || !['verified', 'rejected', 'pending'].includes(status)) {
+        return res.status(400).json({ error: 'Invalid verification status.' });
+      }
+
+      const [updated] = await db
+        .update(driverProfiles)
+        .set({ licenseStatus: status, updatedAt: new Date() })
+        .where(eq(driverProfiles.id, driverProfileId))
+        .returning();
+
+      if (!updated) return res.status(404).json({ error: 'Driver profile not found.' });
+
+      await db
+        .update(vehicles)
+        .set({ verificationStatus: status, updatedAt: new Date() })
+        .where(eq(vehicles.driverProfileId, driverProfileId));
+
+      await db.insert(notifications).values({
+        profileId: updated.profileId,
+        title: `Driver Verification ${status === 'verified' ? 'Approved' : 'Updated'}`,
+        body: `Your driving licence and vehicle verification status is now ${status}.`,
+        category: 'safety',
+        link: '/driver',
+      });
+
+      await writeAuditLog({
+        actorProfileId: req.authUser!.profileId,
+        actorEmail: req.authUser!.email,
+        actorRole: 'super_admin',
+        action: `DRIVER_VERIFICATION_${status.toUpperCase()}`,
+        entityType: 'driver_profiles',
+        entityId: driverProfileId,
+        details: { status },
+      });
+
+      res.json({ driverProfile: updated });
+    } catch (err) {
+      console.error('Driver verification failed:', err);
+      res.status(500).json({ error: 'Failed to update driver verification' });
+    }
+  });
+
+  app.patch('/api/admin/drivers/:id', requireAuth, requireRole('super_admin'), async (req: AuthRequest, res) => {
+    try {
+      const driverProfileId = req.params.id;
+      const {
+        fullName,
+        phone,
+        city,
+        licenseNumber,
+        licenseStatus,
+        aadhaarLast4,
+        accountStatus,
+        restrictionReason,
+        instantBookDefault,
+        vehicle,
+      } = req.body as {
+        fullName?: string;
+        phone?: string;
+        city?: string;
+        licenseNumber?: string;
+        licenseStatus?: 'pending' | 'verified' | 'rejected';
+        aadhaarLast4?: string;
+        accountStatus?: 'active' | 'payment_pending' | 'temporarily_restricted' | 'payment_verification';
+        restrictionReason?: string;
+        instantBookDefault?: boolean;
+        vehicle?: {
+          id?: string;
+          makeModel?: string;
+          registrationNumber?: string;
+          vehicleType?: string;
+          color?: string;
+          seatCapacity?: number;
+          acAvailable?: boolean;
+          verificationStatus?: 'pending' | 'verified' | 'rejected';
+        };
+      };
+
+      const result = await db.transaction(async (tx) => {
+        const [drv] = await tx.select().from(driverProfiles).where(eq(driverProfiles.id, driverProfileId));
+        if (!drv) throw new Error('DRIVER_NOT_FOUND');
+
+        const profUpdates: Partial<typeof profiles.$inferInsert> = { updatedAt: new Date() };
+        if (typeof fullName === 'string' && fullName.trim().length >= 2) profUpdates.fullName = fullName.trim();
+        if (typeof phone === 'string') profUpdates.phone = phone.trim();
+        if (typeof city === 'string' && city.trim()) profUpdates.city = city.trim();
+        if (Object.keys(profUpdates).length > 1) {
+          await tx.update(profiles).set(profUpdates).where(eq(profiles.id, drv.profileId));
+        }
+
+        const drvUpdates: Partial<typeof driverProfiles.$inferInsert> = { updatedAt: new Date() };
+        if (typeof licenseNumber === 'string' && licenseNumber.trim()) {
+          drvUpdates.licenseNumber = licenseNumber.trim().toUpperCase();
+        }
+        if (licenseStatus && ['pending', 'verified', 'rejected'].includes(licenseStatus)) {
+          drvUpdates.licenseStatus = licenseStatus;
+        }
+        if (typeof aadhaarLast4 === 'string') drvUpdates.aadhaarLast4 = aadhaarLast4.trim().slice(0, 4);
+        if (typeof instantBookDefault === 'boolean') drvUpdates.instantBookDefault = instantBookDefault;
+        if (
+          accountStatus &&
+          ['active', 'payment_pending', 'temporarily_restricted', 'payment_verification'].includes(accountStatus)
+        ) {
+          drvUpdates.accountStatus = accountStatus;
+          if (accountStatus === 'temporarily_restricted') {
+            const cleanReason = restrictionReason?.trim() || 'Manual compliance suspension';
+            drvUpdates.restrictionReason = cleanReason.startsWith('Admin suspended:')
+              ? cleanReason
+              : `Admin suspended: ${cleanReason}`;
+          } else if (accountStatus === 'active') {
+            drvUpdates.restrictionReason = '';
+          }
+        } else if (typeof restrictionReason === 'string') {
+          drvUpdates.restrictionReason = restrictionReason.trim();
+        }
+
+        const [updatedDriver] = await tx
+          .update(driverProfiles)
+          .set(drvUpdates)
+          .where(eq(driverProfiles.id, driverProfileId))
+          .returning();
+
+        let updatedVehicle = null;
+        if (vehicle) {
+          const targetVeh = vehicle.id
+            ? (await tx.select().from(vehicles).where(and(eq(vehicles.id, vehicle.id), eq(vehicles.driverProfileId, driverProfileId))))[0]
+            : (await tx.select().from(vehicles).where(eq(vehicles.driverProfileId, driverProfileId)))[0];
+          if (targetVeh) {
+            const vSet: Partial<typeof vehicles.$inferInsert> = { updatedAt: new Date() };
+            if (typeof vehicle.makeModel === 'string' && vehicle.makeModel.trim()) vSet.makeModel = vehicle.makeModel.trim();
+            if (typeof vehicle.registrationNumber === 'string' && vehicle.registrationNumber.trim()) {
+              vSet.registrationNumber = vehicle.registrationNumber.trim().toUpperCase();
+            }
+            if (typeof vehicle.vehicleType === 'string' && vehicle.vehicleType.trim()) {
+              vSet.vehicleType = vehicle.vehicleType.trim().toLowerCase();
+            }
+            if (typeof vehicle.color === 'string' && vehicle.color.trim()) vSet.color = vehicle.color.trim();
+            if (typeof vehicle.seatCapacity === 'number' && vehicle.seatCapacity >= 1) {
+              vSet.seatCapacity = Math.min(8, Math.max(1, Math.round(vehicle.seatCapacity)));
+            }
+            if (typeof vehicle.acAvailable === 'boolean') vSet.acAvailable = vehicle.acAvailable;
+            if (vehicle.verificationStatus && ['pending', 'verified', 'rejected'].includes(vehicle.verificationStatus)) {
+              vSet.verificationStatus = vehicle.verificationStatus;
+            }
+            [updatedVehicle] = await tx
+              .update(vehicles)
+              .set(vSet)
+              .where(eq(vehicles.id, targetVeh.id))
+              .returning();
+          }
+        }
+
+        await writeAuditLog(
+          {
+            actorProfileId: req.authUser!.profileId,
+            actorEmail: req.authUser!.email,
+            actorRole: 'super_admin',
+            action: 'ADMIN_DRIVER_UPDATED',
+            entityType: 'driver_profiles',
+            entityId: driverProfileId,
+            details: { licenseStatus: updatedDriver.licenseStatus, accountStatus: updatedDriver.accountStatus },
+          },
+          tx
+        );
+
+        return { driverProfile: updatedDriver, vehicle: updatedVehicle };
+      });
+
+      res.json(result);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'DRIVER_NOT_FOUND') return res.status(404).json({ error: 'Driver not found.' });
+      console.error('Admin driver update failed:', err);
+      res.status(500).json({ error: 'Failed to update driver details' });
+    }
+  });
+
+  app.delete('/api/admin/drivers/:id', requireAuth, requireRole('super_admin'), async (req: AuthRequest, res) => {
+    try {
+      const driverProfileId = req.params.id;
+      await db.transaction(async (tx) => {
+        const [drv] = await tx.select().from(driverProfiles).where(eq(driverProfiles.id, driverProfileId));
+        if (!drv) throw new Error('DRIVER_NOT_FOUND');
+
+        const drvRides = await tx.select().from(rides).where(eq(rides.driverProfileId, drv.id));
+        if (drvRides.length > 0) {
+          const rideIds = drvRides.map((r) => r.id);
+          const rideBookings = await tx.select().from(bookings).where(inArray(bookings.rideId, rideIds));
+          if (rideBookings.length > 0) {
+            const rbIds = rideBookings.map((b) => b.id);
+            await tx.delete(refunds).where(inArray(refunds.bookingId, rbIds));
+            await tx.delete(driverPayouts).where(inArray(driverPayouts.bookingId, rbIds));
+            await tx.delete(tripCommissions).where(inArray(tripCommissions.bookingId, rbIds));
+            await tx.delete(payments).where(inArray(payments.bookingId, rbIds));
+            await tx.delete(bookingPassengers).where(inArray(bookingPassengers.bookingId, rbIds));
+            await tx.delete(reviews).where(inArray(reviews.bookingId, rbIds));
+            await tx.delete(messages).where(inArray(messages.bookingId, rbIds));
+            await tx.delete(bookings).where(inArray(bookings.id, rbIds));
+          }
+          await tx.delete(reviews).where(inArray(reviews.rideId, rideIds));
+          await tx.delete(messages).where(inArray(messages.rideId, rideIds));
+          await tx.delete(driverPayouts).where(inArray(driverPayouts.rideId, rideIds));
+          await tx.delete(tripCommissions).where(inArray(tripCommissions.rideId, rideIds));
+          await tx.delete(rideStops).where(inArray(rideStops.rideId, rideIds));
+          await tx.delete(rideSeats).where(inArray(rideSeats.rideId, rideIds));
+          await tx.delete(rides).where(inArray(rides.id, rideIds));
+        }
+
+        await tx.delete(driverPayouts).where(eq(driverPayouts.driverProfileId, drv.id));
+        await tx.delete(tripCommissions).where(eq(tripCommissions.driverProfileId, drv.id));
+        await tx.delete(commissionSettlements).where(eq(commissionSettlements.driverProfileId, drv.id));
+
+        const drvVehicles = await tx.select().from(vehicles).where(eq(vehicles.driverProfileId, drv.id));
+        if (drvVehicles.length > 0) {
+          await tx.delete(vehicleDocuments).where(inArray(vehicleDocuments.vehicleId, drvVehicles.map((v) => v.id)));
+          await tx.delete(vehicles).where(inArray(vehicles.id, drvVehicles.map((v) => v.id)));
+        }
+
+        await tx.delete(driverProfiles).where(eq(driverProfiles.id, drv.id));
+        await tx
+          .delete(userRoles)
+          .where(and(eq(userRoles.profileId, drv.profileId), eq(userRoles.role, 'driver')));
+
+        await writeAuditLog(
+          {
+            actorProfileId: req.authUser!.profileId,
+            actorEmail: req.authUser!.email,
+            actorRole: 'super_admin',
+            action: 'ADMIN_DRIVER_PROFILE_DELETED',
+            entityType: 'driver_profiles',
+            entityId: driverProfileId,
+            details: { profileId: drv.profileId, licenseNumber: drv.licenseNumber },
+          },
+          tx
+        );
+      });
+
+      res.json({ ok: true });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'DRIVER_NOT_FOUND') return res.status(404).json({ error: 'Driver profile not found.' });
+      console.error('Admin delete driver failed:', err);
+      res.status(500).json({ error: 'Failed to delete driver profile' });
+    }
+  });
+
+  app.get('/api/admin/rides', requireAuth, requireRole('super_admin'), async (_req, res) => {
+    try {
+      const rows = await db
+        .select({
+          ride: rides,
+          driverName: profiles.fullName,
+          driverPhone: profiles.phone,
+          driverEmail: profiles.email,
+          vehicleModel: vehicles.makeModel,
+          regNumber: vehicles.registrationNumber,
+        })
+        .from(rides)
+        .innerJoin(driverProfiles, eq(rides.driverProfileId, driverProfiles.id))
+        .innerJoin(profiles, eq(driverProfiles.profileId, profiles.id))
+        .innerJoin(vehicles, eq(rides.vehicleId, vehicles.id))
+        .orderBy(desc(rides.departureTime));
+
+      res.json({
+        rides: rows.map((r) => ({
+          ...r.ride,
+          driverName: r.driverName,
+          driverPhone: r.driverPhone,
+          driverEmail: r.driverEmail,
+          vehicleModel: r.vehicleModel,
+          regNumber: r.regNumber,
+        })),
+      });
+    } catch (err) {
+      console.error('Admin rides failed:', err);
+      res.status(500).json({ error: 'Failed to load rides' });
+    }
+  });
+
+  app.get('/api/admin/rides/:id', requireAuth, requireRole('super_admin'), async (req, res) => {
+    try {
+      const rideId = req.params.id;
+      const [row] = await db
+        .select({
+          ride: rides,
+          driver: driverProfiles,
+          driverName: profiles.fullName,
+          driverPhone: profiles.phone,
+          driverEmail: profiles.email,
+          vehicle: vehicles,
+        })
+        .from(rides)
+        .innerJoin(driverProfiles, eq(rides.driverProfileId, driverProfiles.id))
+        .innerJoin(profiles, eq(driverProfiles.profileId, profiles.id))
+        .innerJoin(vehicles, eq(rides.vehicleId, vehicles.id))
+        .where(eq(rides.id, rideId));
+
+      if (!row) return res.status(404).json({ error: 'Ride not found.' });
+
+      const stops = await db.select().from(rideStops).where(eq(rideStops.rideId, rideId));
+      const rideBookings = await db
+        .select({
+          booking: bookings,
+          passengerName: profiles.fullName,
+          passengerPhone: profiles.phone,
+          passengerEmail: profiles.email,
+        })
+        .from(bookings)
+        .innerJoin(passengerProfiles, eq(bookings.passengerProfileId, passengerProfiles.id))
+        .innerJoin(profiles, eq(passengerProfiles.profileId, profiles.id))
+        .where(eq(bookings.rideId, rideId))
+        .orderBy(desc(bookings.createdAt));
+
+      res.json({
+        ride: {
+          ...row.ride,
+          driverName: row.driverName,
+          driverPhone: row.driverPhone,
+          driverEmail: row.driverEmail,
+          driverAccountStatus: row.driver.accountStatus,
+          vehicle: row.vehicle,
+          stops: stops.sort((a, b) => a.stopOrder - b.stopOrder),
+          bookings: rideBookings.map((b) => ({
+            ...b.booking,
+            passengerName: b.passengerName,
+            passengerPhone: b.passengerPhone,
+            passengerEmail: b.passengerEmail,
+          })),
+        },
+      });
+    } catch (err) {
+      console.error('Admin ride detail failed:', err);
+      res.status(500).json({ error: 'Failed to load ride details' });
+    }
+  });
+
+  app.patch('/api/admin/rides/:id', requireAuth, requireRole('super_admin'), async (req: AuthRequest, res) => {
+    try {
+      const rideId = req.params.id;
+      const body = req.body as {
+        originCity?: string;
+        originAddress?: string;
+        destinationCity?: string;
+        destinationAddress?: string;
+        departureTime?: string;
+        estimatedArrivalTime?: string;
+        distanceKm?: number;
+        durationMinutes?: number;
+        totalSeats?: number;
+        availableSeats?: number;
+        pricePerSeatInr?: number;
+        luggageAllowance?: string;
+        musicPreference?: string;
+        smokingAllowed?: boolean;
+        petsAllowed?: boolean;
+        womenOnly?: boolean;
+        instantBook?: boolean;
+        instructions?: string;
+        status?: 'scheduled' | 'active' | 'completed' | 'cancelled';
+        commissionOverrideType?: 'none' | 'fixed' | 'percentage';
+        commissionOverrideFixedInr?: number;
+        commissionOverridePct?: number;
+      };
+
+      const result = await db.transaction(async (tx) => {
+        await tx.execute(sql`SELECT id FROM rides WHERE id = ${rideId} FOR UPDATE`);
+        const [currentRide] = await tx.select().from(rides).where(eq(rides.id, rideId));
+        if (!currentRide) throw new Error('RIDE_NOT_FOUND');
+
+        const updates: Partial<typeof rides.$inferInsert> = { updatedAt: new Date() };
+        if (typeof body.originCity === 'string' && body.originCity.trim()) {
+          updates.originCity = body.originCity.trim();
+        }
+        if (typeof body.originAddress === 'string' && body.originAddress.trim()) {
+          updates.originAddress = body.originAddress.trim();
+        }
+        if (typeof body.destinationCity === 'string' && body.destinationCity.trim()) {
+          updates.destinationCity = body.destinationCity.trim();
+        }
+        if (typeof body.destinationAddress === 'string' && body.destinationAddress.trim()) {
+          updates.destinationAddress = body.destinationAddress.trim();
+        }
+        if (typeof body.departureTime === 'string' && body.departureTime) {
+          const dt = new Date(body.departureTime);
+          if (!Number.isNaN(dt.getTime())) updates.departureTime = dt;
+        }
+        if (typeof body.estimatedArrivalTime === 'string' && body.estimatedArrivalTime) {
+          const at = new Date(body.estimatedArrivalTime);
+          if (!Number.isNaN(at.getTime())) updates.estimatedArrivalTime = at;
+        }
+        if (typeof body.distanceKm === 'number' && body.distanceKm >= 0) {
+          updates.distanceKm = Math.round(body.distanceKm);
+        }
+        if (typeof body.durationMinutes === 'number' && body.durationMinutes >= 0) {
+          updates.durationMinutes = Math.round(body.durationMinutes);
+        }
+        const nextTotalSeats =
+          typeof body.totalSeats === 'number' && body.totalSeats >= 1
+            ? Math.min(8, Math.max(1, Math.round(body.totalSeats)))
+            : currentRide.totalSeats;
+        updates.totalSeats = nextTotalSeats;
+        if (typeof body.availableSeats === 'number') {
+          updates.availableSeats = Math.max(0, Math.min(nextTotalSeats, Math.round(body.availableSeats)));
+        }
+        if (typeof body.pricePerSeatInr === 'number' && body.pricePerSeatInr >= 10) {
+          updates.pricePerSeatPaise = Math.round(body.pricePerSeatInr * 100);
+          updates.totalTripCostPaise = updates.pricePerSeatPaise * nextTotalSeats;
+        }
+        if (typeof body.luggageAllowance === 'string') updates.luggageAllowance = body.luggageAllowance.trim();
+        if (typeof body.musicPreference === 'string') updates.musicPreference = body.musicPreference.trim();
+        if (typeof body.smokingAllowed === 'boolean') updates.smokingAllowed = body.smokingAllowed;
+        if (typeof body.petsAllowed === 'boolean') updates.petsAllowed = body.petsAllowed;
+        if (typeof body.womenOnly === 'boolean') updates.womenOnly = body.womenOnly;
+        if (typeof body.instantBook === 'boolean') updates.instantBook = body.instantBook;
+        if (typeof body.instructions === 'string') updates.instructions = body.instructions.trim().slice(0, 500);
+
+        if (body.commissionOverrideType === 'none') {
+          updates.commissionOverrideType = null;
+          updates.commissionOverrideValue = null;
+        } else if (body.commissionOverrideType === 'fixed') {
+          updates.commissionOverrideType = 'fixed';
+          updates.commissionOverrideValue = Math.max(0, Math.round(Number(body.commissionOverrideFixedInr || 0) * 100));
+        } else if (body.commissionOverrideType === 'percentage') {
+          updates.commissionOverrideType = 'percentage';
+          updates.commissionOverrideValue = Math.max(0, Math.min(5000, Math.round(Number(body.commissionOverridePct || 0) * 100)));
+        }
+
+        if (body.status && ['scheduled', 'active', 'completed', 'cancelled'].includes(body.status)) {
+          updates.status = body.status;
+        }
+
+        const [saved] = await tx.update(rides).set(updates).where(eq(rides.id, rideId)).returning();
+        let wallet = null;
+
+        if (body.status === 'completed' && currentRide.status !== 'completed') {
+          const rideBookings = await tx.select().from(bookings).where(eq(bookings.rideId, rideId));
+          const rule = await resolveRuleForRide(saved, tx);
+          for (const b of rideBookings) {
+            if (b.bookingStatus === 'cancelled' || b.bookingStatus === 'rejected' || b.bookingStatus === 'requested') continue;
+            const isCash = b.paymentMethod === 'cash';
+            const nextPayStatus = isCash ? 'cash_collected' : 'upi_paid';
+            const calc = calculateTripCommission(b.subtotalPaise, rule);
+
+            await tx
+              .update(bookings)
+              .set({
+                bookingStatus: 'completed',
+                paymentStatus: nextPayStatus,
+                adminCommissionPaise: calc.adminCommissionPaise,
+                driverNetPaise: calc.driverNetPaise,
+                updatedAt: new Date(),
+              })
+              .where(eq(bookings.id, b.id));
+
+            await tx
+              .update(payments)
+              .set({ status: nextPayStatus, collectedByDriver: true, verifiedServerSide: true, updatedAt: new Date() })
+              .where(eq(payments.bookingId, b.id));
+
+            await tx
+              .insert(tripCommissions)
+              .values({
+                bookingId: b.id,
+                rideId: saved.id,
+                driverProfileId: saved.driverProfileId,
+                passengerProfileId: b.passengerProfileId,
+                commissionSettingId: rule.commissionSettingId || null,
+                appliedSource: calc.appliedSource,
+                commissionType: calc.commissionType,
+                commissionPercentage: Math.round(calc.effectivePercent),
+                commissionRateSnapshotBps: calc.commissionRateSnapshotBps,
+                commissionFixedSnapshotPaise: calc.commissionFixedSnapshotPaise,
+                commissionableAmountPaise: calc.commissionableAmountPaise,
+                adminCommissionPaise: calc.adminCommissionPaise,
+                driverNetPaise: calc.driverNetPaise,
+                paymentMethod: b.paymentMethod,
+                status: 'pending',
+                isDemo: b.isDemo,
+              })
+              .onConflictDoNothing();
+
+            await tx
+              .insert(driverPayouts)
+              .values({
+                driverProfileId: saved.driverProfileId,
+                bookingId: b.id,
+                rideId: saved.id,
+                grossPaise: calc.commissionableAmountPaise,
+                commissionDeductedPaise: calc.adminCommissionPaise,
+                netPayoutPaise: calc.driverNetPaise,
+                payoutStatus: isCash ? 'collected_in_cash' : 'paid',
+                settledAt: new Date(),
+                isDemo: b.isDemo,
+              })
+              .onConflictDoNothing();
+          }
+
+          const [drv] = await tx.select().from(driverProfiles).where(eq(driverProfiles.id, saved.driverProfileId));
+          if (drv) {
+            await tx
+              .update(driverProfiles)
+              .set({ totalTrips: drv.totalTrips + 1, updatedAt: new Date() })
+              .where(eq(driverProfiles.id, drv.id));
+            wallet = await recalculateDriverCommissionWallet(tx, drv.id);
+          }
+        } else if (body.status === 'cancelled' && currentRide.status !== 'cancelled') {
+          const rideBookings = await tx.select().from(bookings).where(eq(bookings.rideId, rideId));
+          for (const b of rideBookings) {
+            if (b.bookingStatus === 'cancelled' || b.bookingStatus === 'rejected') continue;
+            await tx
+              .update(bookings)
+              .set({
+                bookingStatus: 'cancelled',
+                paymentStatus: 'failed',
+                adminCommissionPaise: 0,
+                cancellationReason: 'Ride cancelled by Super Admin (₹0 commission)',
+                cancelledBy: 'admin',
+                updatedAt: new Date(),
+              })
+              .where(eq(bookings.id, b.id));
+            await tx.update(payments).set({ status: 'failed', updatedAt: new Date() }).where(eq(payments.bookingId, b.id));
+          }
+          await tx
+            .update(tripCommissions)
+            .set({ status: 'reversed', reversedPaise: sql`admin_commission_paise`, updatedAt: new Date() })
+            .where(and(eq(tripCommissions.rideId, rideId), inArray(tripCommissions.status, ['pending', 'rejected'])));
+          wallet = await recalculateDriverCommissionWallet(tx, saved.driverProfileId);
+        }
+
+        await writeAuditLog(
+          {
+            actorProfileId: req.authUser!.profileId,
+            actorEmail: req.authUser!.email,
+            actorRole: 'super_admin',
+            action: 'ADMIN_RIDE_UPDATED',
+            entityType: 'rides',
+            entityId: rideId,
+            details: {
+              originCity: saved.originCity,
+              destinationCity: saved.destinationCity,
+              status: saved.status,
+              pricePerSeatPaise: saved.pricePerSeatPaise,
+            },
+          },
+          tx
+        );
+
+        return { ride: saved, wallet };
+      });
+
+      res.json(result);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'RIDE_NOT_FOUND') return res.status(404).json({ error: 'Ride not found.' });
+      console.error('Admin ride update failed:', err);
+      res.status(500).json({ error: 'Failed to update ride details' });
+    }
+  });
+
+  app.delete('/api/admin/rides/:id', requireAuth, requireRole('super_admin'), async (req: AuthRequest, res) => {
+    try {
+      const rideId = req.params.id;
+      const result = await db.transaction(async (tx) => {
+        const [ride] = await tx.select().from(rides).where(eq(rides.id, rideId));
+        if (!ride) throw new Error('RIDE_NOT_FOUND');
+
+        const rideBookings = await tx.select().from(bookings).where(eq(bookings.rideId, rideId));
+        if (rideBookings.length > 0) {
+          const bIds = rideBookings.map((b) => b.id);
+          await tx.delete(refunds).where(inArray(refunds.bookingId, bIds));
+          await tx.delete(driverPayouts).where(inArray(driverPayouts.bookingId, bIds));
+          await tx.delete(tripCommissions).where(inArray(tripCommissions.bookingId, bIds));
+          await tx.delete(payments).where(inArray(payments.bookingId, bIds));
+          await tx.delete(bookingPassengers).where(inArray(bookingPassengers.bookingId, bIds));
+          await tx.delete(reviews).where(inArray(reviews.bookingId, bIds));
+          await tx.delete(messages).where(inArray(messages.bookingId, bIds));
+          await tx.delete(bookings).where(inArray(bookings.id, bIds));
+        }
+
+        await tx.delete(reviews).where(eq(reviews.rideId, rideId));
+        await tx.delete(messages).where(eq(messages.rideId, rideId));
+        await tx.delete(driverPayouts).where(eq(driverPayouts.rideId, rideId));
+        await tx.delete(tripCommissions).where(eq(tripCommissions.rideId, rideId));
+        await tx.delete(rideStops).where(eq(rideStops.rideId, rideId));
+        await tx.delete(rideSeats).where(eq(rideSeats.rideId, rideId));
+        await tx.delete(rides).where(eq(rides.id, rideId));
+
+        if (ride.status === 'completed') {
+          await tx
+            .update(driverProfiles)
+            .set({ totalTrips: sql`GREATEST(0, total_trips - 1)`, updatedAt: new Date() })
+            .where(eq(driverProfiles.id, ride.driverProfileId));
+        }
+        const wallet = await recalculateDriverCommissionWallet(tx, ride.driverProfileId);
+
+        await writeAuditLog(
+          {
+            actorProfileId: req.authUser!.profileId,
+            actorEmail: req.authUser!.email,
+            actorRole: 'super_admin',
+            action: 'ADMIN_RIDE_DELETED',
+            entityType: 'rides',
+            entityId: rideId,
+            details: { originCity: ride.originCity, destinationCity: ride.destinationCity },
+          },
+          tx
+        );
+
+        return { ok: true, wallet };
+      });
+
+      res.json(result);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'RIDE_NOT_FOUND') return res.status(404).json({ error: 'Ride not found.' });
+      console.error('Admin delete ride failed:', err);
+      res.status(500).json({ error: 'Failed to delete ride' });
+    }
+  });
+
+  app.patch('/api/admin/rides/:id/commission-override', requireAuth, requireRole('super_admin'), async (req: AuthRequest, res) => {
+    try {
+      const rideId = req.params.id;
+      const { overrideType, fixedInr, percentage } = req.body as {
+        overrideType: 'none' | 'fixed' | 'percentage';
+        fixedInr?: number;
+        percentage?: number;
+      };
+
+      let commissionOverrideType: string | null = null;
+      let commissionOverrideValue: number | null = null;
+
+      if (overrideType === 'fixed') {
+        commissionOverrideType = 'fixed';
+        commissionOverrideValue = Math.max(0, Math.round(Number(fixedInr || 0) * 100));
+      } else if (overrideType === 'percentage') {
+        commissionOverrideType = 'percentage';
+        commissionOverrideValue = Math.max(0, Math.min(5000, Math.round(Number(percentage || 0) * 100)));
+      }
+
+      const [updated] = await db
+        .update(rides)
+        .set({
+          commissionOverrideType,
+          commissionOverrideValue,
+          updatedAt: new Date(),
+        })
+        .where(eq(rides.id, rideId))
+        .returning();
+
+      if (!updated) return res.status(404).json({ error: 'Ride not found.' });
+
+      await writeAuditLog({
+        actorProfileId: req.authUser!.profileId,
+        actorEmail: req.authUser!.email,
+        actorRole: 'super_admin',
+        action: 'RIDE_COMMISSION_OVERRIDE_SET',
+        entityType: 'rides',
+        entityId: rideId,
+        details: { commissionOverrideType, commissionOverrideValue },
+      });
+
+      res.json({ ride: updated });
+    } catch (err) {
+      console.error('Override failed:', err);
+      res.status(500).json({ error: 'Failed to update ride commission override' });
+    }
+  });
+
+  app.get('/api/admin/bookings', requireAuth, requireRole('super_admin'), async (_req, res) => {
+    try {
+      const rows = await db
+        .select({
+          booking: bookings,
+          originCity: rides.originCity,
+          destinationCity: rides.destinationCity,
+          departureTime: rides.departureTime,
+          passengerName: profiles.fullName,
+          passengerPhone: profiles.phone,
+          passengerEmail: profiles.email,
+        })
+        .from(bookings)
+        .innerJoin(rides, eq(bookings.rideId, rides.id))
+        .innerJoin(passengerProfiles, eq(bookings.passengerProfileId, passengerProfiles.id))
+        .innerJoin(profiles, eq(passengerProfiles.profileId, profiles.id))
+        .orderBy(desc(bookings.createdAt));
+
+      res.json({
+        bookings: rows.map((r) => ({
+          ...r.booking,
+          originCity: r.originCity,
+          destinationCity: r.destinationCity,
+          departureTime: r.departureTime,
+          passengerName: r.passengerName,
+          passengerPhone: r.passengerPhone,
+          passengerEmail: r.passengerEmail,
+        })),
+      });
+    } catch (err) {
+      console.error('Admin bookings failed:', err);
+      res.status(500).json({ error: 'Failed to load bookings' });
+    }
+  });
+
+  app.get('/api/admin/bookings/:id', requireAuth, requireRole('super_admin'), async (req, res) => {
+    try {
+      const bookingId = req.params.id;
+      const [row] = await db
+        .select({
+          booking: bookings,
+          ride: rides,
+          passengerName: profiles.fullName,
+          passengerPhone: profiles.phone,
+          passengerEmail: profiles.email,
+        })
+        .from(bookings)
+        .innerJoin(rides, eq(bookings.rideId, rides.id))
+        .innerJoin(passengerProfiles, eq(bookings.passengerProfileId, passengerProfiles.id))
+        .innerJoin(profiles, eq(passengerProfiles.profileId, profiles.id))
+        .where(eq(bookings.id, bookingId));
+
+      if (!row) return res.status(404).json({ error: 'Booking not found.' });
+
+      const coPassengers = await db
+        .select()
+        .from(bookingPassengers)
+        .where(eq(bookingPassengers.bookingId, bookingId));
+      const [payment] = await db.select().from(payments).where(eq(payments.bookingId, bookingId));
+      const [commission] = await db.select().from(tripCommissions).where(eq(tripCommissions.bookingId, bookingId));
+      const [drvRow] = await db
+        .select({ name: profiles.fullName, phone: profiles.phone })
+        .from(driverProfiles)
+        .innerJoin(profiles, eq(driverProfiles.profileId, profiles.id))
+        .where(eq(driverProfiles.id, row.ride.driverProfileId));
+
+      res.json({
+        booking: {
+          ...row.booking,
+          originCity: row.ride.originCity,
+          destinationCity: row.ride.destinationCity,
+          departureTime: row.ride.departureTime,
+          pricePerSeatPaise: row.ride.pricePerSeatPaise,
+          passengerName: row.passengerName,
+          passengerPhone: row.passengerPhone,
+          passengerEmail: row.passengerEmail,
+          driverName: drvRow?.name || 'Driver',
+          driverPhone: drvRow?.phone || '',
+          coPassengers,
+          payment: payment || null,
+          commission: commission || null,
+        },
+      });
+    } catch (err) {
+      console.error('Admin booking detail failed:', err);
+      res.status(500).json({ error: 'Failed to load booking details' });
+    }
+  });
+
+  app.patch('/api/admin/bookings/:id', requireAuth, requireRole('super_admin'), async (req: AuthRequest, res) => {
+    try {
+      const bookingId = req.params.id;
+      const body = req.body as {
+        pickupStop?: string;
+        dropoffStop?: string;
+        seatsBooked?: number;
+        paymentMethod?: 'cash' | 'upi';
+        bookingStatus?: 'requested' | 'accepted' | 'confirmed' | 'completed' | 'rejected' | 'cancelled';
+        paymentStatus?: 'cash_pending' | 'cash_collected' | 'upi_pending' | 'upi_paid' | 'refunded' | 'failed';
+        cancellationReason?: string;
+      };
+
+      const result = await db.transaction(async (tx) => {
+        await tx.execute(sql`SELECT id FROM bookings WHERE id = ${bookingId} FOR UPDATE`);
+        const [existing] = await tx.select().from(bookings).where(eq(bookings.id, bookingId));
+        if (!existing) throw new Error('BOOKING_NOT_FOUND');
+
+        const [ride] = await tx.select().from(rides).where(eq(rides.id, existing.rideId));
+        if (!ride) throw new Error('RIDE_NOT_FOUND');
+
+        const nextSeats =
+          typeof body.seatsBooked === 'number' && body.seatsBooked >= 1
+            ? Math.min(ride.totalSeats, Math.max(1, Math.round(body.seatsBooked)))
+            : existing.seatsBooked;
+
+        const nextStatus =
+          body.bookingStatus &&
+          ['requested', 'accepted', 'confirmed', 'completed', 'rejected', 'cancelled'].includes(body.bookingStatus)
+            ? body.bookingStatus
+            : existing.bookingStatus;
+
+        const nextMethod = body.paymentMethod === 'upi' || body.paymentMethod === 'cash' ? body.paymentMethod : existing.paymentMethod;
+        const wasHoldingSeats = !['rejected', 'cancelled'].includes(existing.bookingStatus);
+        const willHoldSeats = !['rejected', 'cancelled'].includes(nextStatus);
+
+        let seatDelta = 0;
+        if (wasHoldingSeats && !willHoldSeats) seatDelta = existing.seatsBooked;
+        else if (!wasHoldingSeats && willHoldSeats) seatDelta = -nextSeats;
+        else if (wasHoldingSeats && willHoldSeats) seatDelta = existing.seatsBooked - nextSeats;
+
+        if (seatDelta !== 0) {
+          const updatedAvail = Math.max(0, Math.min(ride.totalSeats, ride.availableSeats + seatDelta));
+          await tx
+            .update(rides)
+            .set({ availableSeats: updatedAvail, updatedAt: new Date() })
+            .where(eq(rides.id, ride.id));
+        }
+
+        const subtotalPaise = ride.pricePerSeatPaise * nextSeats;
+        const rule = await resolveRuleForRide(ride, tx);
+        const calc = calculateTripCommission(subtotalPaise, rule);
+
+        let nextPayStatus = existing.paymentStatus;
+        if (
+          body.paymentStatus &&
+          ['cash_pending', 'cash_collected', 'upi_pending', 'upi_paid', 'refunded', 'failed'].includes(body.paymentStatus)
+        ) {
+          nextPayStatus = body.paymentStatus;
+        } else if (nextStatus === 'completed' && !['cash_collected', 'upi_paid'].includes(existing.paymentStatus)) {
+          nextPayStatus = nextMethod === 'cash' ? 'cash_collected' : 'upi_paid';
+        } else if ((nextStatus === 'cancelled' || nextStatus === 'rejected') && !body.paymentStatus) {
+          nextPayStatus = 'failed';
+        }
+
+        const isCancelledOrRejected = nextStatus === 'cancelled' || nextStatus === 'rejected';
+        const [updatedBooking] = await tx
+          .update(bookings)
+          .set({
+            pickupStop: typeof body.pickupStop === 'string' && body.pickupStop.trim() ? body.pickupStop.trim() : existing.pickupStop,
+            dropoffStop: typeof body.dropoffStop === 'string' && body.dropoffStop.trim() ? body.dropoffStop.trim() : existing.dropoffStop,
+            seatsBooked: nextSeats,
+            subtotalPaise: calc.commissionableAmountPaise,
+            adminCommissionPaise: isCancelledOrRejected ? 0 : calc.adminCommissionPaise,
+            driverNetPaise: isCancelledOrRejected ? 0 : calc.driverNetPaise,
+            totalPayablePaise: calc.commissionableAmountPaise,
+            paymentMethod: nextMethod,
+            bookingStatus: nextStatus,
+            paymentStatus: nextPayStatus,
+            cancellationReason:
+              typeof body.cancellationReason === 'string' ? body.cancellationReason.trim() : existing.cancellationReason,
+            cancelledBy: isCancelledOrRejected ? existing.cancelledBy || 'admin' : existing.cancelledBy,
+            updatedAt: new Date(),
+          })
+          .where(eq(bookings.id, bookingId))
+          .returning();
+
+        await tx
+          .update(payments)
+          .set({
+            paymentMethod: nextMethod,
+            amountPaise: calc.commissionableAmountPaise,
+            status: nextPayStatus,
+            collectedByDriver: nextPayStatus === 'cash_collected' || nextPayStatus === 'upi_paid',
+            updatedAt: new Date(),
+          })
+          .where(eq(payments.bookingId, bookingId));
+
+        if (nextStatus === 'completed') {
+          await tx
+            .insert(tripCommissions)
+            .values({
+              bookingId: updatedBooking.id,
+              rideId: ride.id,
+              driverProfileId: ride.driverProfileId,
+              passengerProfileId: updatedBooking.passengerProfileId,
+              commissionSettingId: rule.commissionSettingId || null,
+              appliedSource: calc.appliedSource,
+              commissionType: calc.commissionType,
+              commissionPercentage: Math.round(calc.effectivePercent),
+              commissionRateSnapshotBps: calc.commissionRateSnapshotBps,
+              commissionFixedSnapshotPaise: calc.commissionFixedSnapshotPaise,
+              commissionableAmountPaise: calc.commissionableAmountPaise,
+              adminCommissionPaise: calc.adminCommissionPaise,
+              driverNetPaise: calc.driverNetPaise,
+              paymentMethod: nextMethod,
+              status: 'pending',
+              isDemo: updatedBooking.isDemo,
+            })
+            .onConflictDoNothing();
+
+          await tx
+            .insert(driverPayouts)
+            .values({
+              driverProfileId: ride.driverProfileId,
+              bookingId: updatedBooking.id,
+              rideId: ride.id,
+              grossPaise: calc.commissionableAmountPaise,
+              commissionDeductedPaise: calc.adminCommissionPaise,
+              netPayoutPaise: calc.driverNetPaise,
+              payoutStatus: nextMethod === 'cash' ? 'collected_in_cash' : 'paid',
+              settledAt: new Date(),
+              isDemo: updatedBooking.isDemo,
+            })
+            .onConflictDoNothing();
+        } else if (isCancelledOrRejected) {
+          await tx
+            .update(tripCommissions)
+            .set({ status: 'reversed', reversedPaise: sql`admin_commission_paise`, updatedAt: new Date() })
+            .where(and(eq(tripCommissions.bookingId, bookingId), inArray(tripCommissions.status, ['pending', 'rejected'])));
+        }
+
+        const wallet = await recalculateDriverCommissionWallet(tx, ride.driverProfileId);
+
+        await writeAuditLog(
+          {
+            actorProfileId: req.authUser!.profileId,
+            actorEmail: req.authUser!.email,
+            actorRole: 'super_admin',
+            action: 'ADMIN_BOOKING_UPDATED',
+            entityType: 'bookings',
+            entityId: bookingId,
+            details: {
+              bookingStatus: updatedBooking.bookingStatus,
+              paymentStatus: updatedBooking.paymentStatus,
+              seatsBooked: updatedBooking.seatsBooked,
+            },
+          },
+          tx
+        );
+
+        return { booking: updatedBooking, wallet };
+      });
+
+      res.json(result);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'BOOKING_NOT_FOUND') return res.status(404).json({ error: 'Booking not found.' });
+      if (msg === 'RIDE_NOT_FOUND') return res.status(404).json({ error: 'Associated ride not found.' });
+      console.error('Admin booking update failed:', err);
+      res.status(500).json({ error: 'Failed to update booking' });
+    }
+  });
+
+  app.delete('/api/admin/bookings/:id', requireAuth, requireRole('super_admin'), async (req: AuthRequest, res) => {
+    try {
+      const bookingId = req.params.id;
+      const result = await db.transaction(async (tx) => {
+        const [booking] = await tx.select().from(bookings).where(eq(bookings.id, bookingId));
+        if (!booking) throw new Error('BOOKING_NOT_FOUND');
+
+        const [ride] = await tx.select().from(rides).where(eq(rides.id, booking.rideId));
+        if (ride && ['requested', 'accepted', 'confirmed'].includes(booking.bookingStatus)) {
+          await tx
+            .update(rides)
+            .set({
+              availableSeats: Math.min(ride.totalSeats, ride.availableSeats + booking.seatsBooked),
+              updatedAt: new Date(),
+            })
+            .where(eq(rides.id, ride.id));
+        }
+
+        await tx.delete(refunds).where(eq(refunds.bookingId, bookingId));
+        await tx.delete(driverPayouts).where(eq(driverPayouts.bookingId, bookingId));
+        await tx.delete(tripCommissions).where(eq(tripCommissions.bookingId, bookingId));
+        await tx.delete(payments).where(eq(payments.bookingId, bookingId));
+        await tx.delete(bookingPassengers).where(eq(bookingPassengers.bookingId, bookingId));
+        await tx.delete(reviews).where(eq(reviews.bookingId, bookingId));
+        await tx.delete(messages).where(eq(messages.bookingId, bookingId));
+        await tx.delete(bookings).where(eq(bookings.id, bookingId));
+
+        const wallet = ride ? await recalculateDriverCommissionWallet(tx, ride.driverProfileId) : null;
+
+        await writeAuditLog(
+          {
+            actorProfileId: req.authUser!.profileId,
+            actorEmail: req.authUser!.email,
+            actorRole: 'super_admin',
+            action: 'ADMIN_BOOKING_DELETED',
+            entityType: 'bookings',
+            entityId: bookingId,
+            details: { rideId: booking.rideId, seatsBooked: booking.seatsBooked },
+          },
+          tx
+        );
+
+        return { ok: true, wallet };
+      });
+
+      res.json(result);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'BOOKING_NOT_FOUND') return res.status(404).json({ error: 'Booking not found.' });
+      console.error('Admin delete booking failed:', err);
+      res.status(500).json({ error: 'Failed to delete booking' });
+    }
+  });
+
+  app.get('/api/admin/commissions', requireAuth, requireRole('super_admin'), async (_req, res) => {
+    try {
+      const settings = await db
+        .select()
+        .from(commissionSettings)
+        .orderBy(desc(commissionSettings.createdAt));
+      const ledger = await db
+        .select({
+          commission: tripCommissions,
+          originCity: rides.originCity,
+          destinationCity: rides.destinationCity,
+          driverName: profiles.fullName,
+        })
+        .from(tripCommissions)
+        .innerJoin(rides, eq(tripCommissions.rideId, rides.id))
+        .innerJoin(driverProfiles, eq(rides.driverProfileId, driverProfiles.id))
+        .innerJoin(profiles, eq(driverProfiles.profileId, profiles.id))
+        .orderBy(desc(tripCommissions.createdAt));
+
+      res.json({
+        settings,
+        tripCommissions: ledger.map((l) => ({
+          ...l.commission,
+          originCity: l.originCity,
+          destinationCity: l.destinationCity,
+          driverName: l.driverName,
+        })),
+      });
+    } catch (err) {
+      console.error('Admin commissions failed:', err);
+      res.status(500).json({ error: 'Failed to load commission settings' });
+    }
+  });
+
+  app.post('/api/admin/commissions', requireAuth, requireRole('super_admin'), async (req: AuthRequest, res) => {
+    try {
+      const {
+        name,
+        commissionType,
+        fixedInr,
+        percentage,
+        minCommissionInr,
+        maxCommissionInr,
+        setAsDefault,
+      } = req.body as {
+        name: string;
+        commissionType: 'fixed' | 'percentage';
+        fixedInr?: number;
+        percentage?: number;
+        minCommissionInr?: number;
+        maxCommissionInr?: number;
+        setAsDefault?: boolean;
+      };
+
+      if (!name?.trim() || (commissionType !== 'fixed' && commissionType !== 'percentage')) {
+        return res.status(400).json({ error: 'Valid rule name and commission type are required.' });
+      }
+
+      const fixedPaise = commissionType === 'fixed' ? Math.max(0, Math.round(Number(fixedInr || 0) * 100)) : 0;
+      const pctBps = commissionType === 'percentage' ? Math.max(0, Math.min(5000, Math.round(Number(percentage || 0) * 100))) : 0;
+      const minPaise = Math.max(0, Math.round(Number(minCommissionInr || 0) * 100));
+      const maxPaise = Math.max(0, Math.round(Number(maxCommissionInr || 0) * 100));
+
+      const created = await db.transaction(async (tx) => {
+        if (setAsDefault) {
+          await tx
+            .update(commissionSettings)
+            .set({ isDefault: false, updatedAt: new Date() })
+            .where(eq(commissionSettings.isDefault, true));
+        }
+
+        const [saved] = await tx
+          .insert(commissionSettings)
+          .values({
+            name: name.trim(),
+            commissionType,
+            fixedAmountPaise: fixedPaise,
+            percentageBps: pctBps,
+            minCommissionPaise: minPaise,
+            maxCommissionPaise: maxPaise,
+            isDefault: Boolean(setAsDefault),
+            isActive: true,
+            effectiveFrom: new Date(),
+            createdBy: req.authUser!.profileId,
+          })
+          .returning();
+
+        return saved;
+      });
+
+      await writeAuditLog({
+        actorProfileId: req.authUser!.profileId,
+        actorEmail: req.authUser!.email,
+        actorRole: 'super_admin',
+        action: 'COMMISSION_RULE_CREATED',
+        entityType: 'commission_settings',
+        entityId: created.id,
+        details: {
+          name: created.name,
+          commissionType: created.commissionType,
+          fixedAmountPaise: created.fixedAmountPaise,
+          percentageBps: created.percentageBps,
+          isDefault: created.isDefault,
+        },
+      });
+
+      res.status(201).json({ setting: created });
+    } catch (err) {
+      console.error('Create commission rule failed:', err);
+      res.status(500).json({ error: 'Failed to create commission setting' });
+    }
+  });
+
+  app.patch('/api/admin/commissions/:id', requireAuth, requireRole('super_admin'), async (req: AuthRequest, res) => {
+    try {
+      const settingId = req.params.id;
+      const { name, commissionType, fixedInr, percentage, minCommissionInr, maxCommissionInr, isActive } =
+        req.body as {
+          name?: string;
+          commissionType?: 'fixed' | 'percentage';
+          fixedInr?: number;
+          percentage?: number;
+          minCommissionInr?: number;
+          maxCommissionInr?: number;
+          isActive?: boolean;
+        };
+
+      const [existing] = await db.select().from(commissionSettings).where(eq(commissionSettings.id, settingId));
+      if (!existing) return res.status(404).json({ error: 'Commission rule not found.' });
+
+      const nextType = commissionType === 'fixed' || commissionType === 'percentage' ? commissionType : (existing.commissionType as 'fixed' | 'percentage');
+      const [updated] = await db
+        .update(commissionSettings)
+        .set({
+          name: typeof name === 'string' && name.trim() ? name.trim() : existing.name,
+          commissionType: nextType,
+          fixedAmountPaise:
+            nextType === 'fixed'
+              ? typeof fixedInr === 'number'
+                ? Math.max(0, Math.round(fixedInr * 100))
+                : existing.fixedAmountPaise
+              : 0,
+          percentageBps:
+            nextType === 'percentage'
+              ? typeof percentage === 'number'
+                ? Math.max(0, Math.min(5000, Math.round(percentage * 100)))
+                : existing.percentageBps
+              : 0,
+          minCommissionPaise:
+            typeof minCommissionInr === 'number' ? Math.max(0, Math.round(minCommissionInr * 100)) : existing.minCommissionPaise,
+          maxCommissionPaise:
+            typeof maxCommissionInr === 'number' ? Math.max(0, Math.round(maxCommissionInr * 100)) : existing.maxCommissionPaise,
+          isActive: typeof isActive === 'boolean' ? isActive : existing.isActive,
+          updatedAt: new Date(),
+        })
+        .where(eq(commissionSettings.id, settingId))
+        .returning();
+
+      await writeAuditLog({
+        actorProfileId: req.authUser!.profileId,
+        actorEmail: req.authUser!.email,
+        actorRole: 'super_admin',
+        action: 'COMMISSION_RULE_UPDATED',
+        entityType: 'commission_settings',
+        entityId: settingId,
+        details: { name: updated.name, commissionType: updated.commissionType },
+      });
+
+      res.json({ setting: updated });
+    } catch (err) {
+      console.error('Update commission rule failed:', err);
+      res.status(500).json({ error: 'Failed to update commission rule' });
+    }
+  });
+
+  app.delete('/api/admin/commissions/:id', requireAuth, requireRole('super_admin'), async (req: AuthRequest, res) => {
+    try {
+      const settingId = req.params.id;
+      const [existing] = await db.select().from(commissionSettings).where(eq(commissionSettings.id, settingId));
+      if (!existing) return res.status(404).json({ error: 'Commission rule not found.' });
+      if (existing.isDefault) {
+        return res.status(400).json({ error: 'Activate another global default plan before deleting this active default rule.' });
+      }
+      await db.delete(commissionSettings).where(eq(commissionSettings.id, settingId));
+      await writeAuditLog({
+        actorProfileId: req.authUser!.profileId,
+        actorEmail: req.authUser!.email,
+        actorRole: 'super_admin',
+        action: 'COMMISSION_RULE_DELETED',
+        entityType: 'commission_settings',
+        entityId: settingId,
+        details: { name: existing.name },
+      });
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Delete commission rule failed:', err);
+      res.status(500).json({ error: 'Failed to delete commission rule' });
+    }
+  });
+
+  app.patch('/api/admin/commissions/:id/activate', requireAuth, requireRole('super_admin'), async (req: AuthRequest, res) => {
+    try {
+      const settingId = req.params.id;
+      const updated = await db.transaction(async (tx) => {
+        await tx
+          .update(commissionSettings)
+          .set({ isDefault: false, updatedAt: new Date() })
+          .where(eq(commissionSettings.isDefault, true));
+
+        const [saved] = await tx
+          .update(commissionSettings)
+          .set({ isDefault: true, isActive: true, effectiveFrom: new Date(), updatedAt: new Date() })
+          .where(eq(commissionSettings.id, settingId))
+          .returning();
+        return saved;
+      });
+
+      if (!updated) return res.status(404).json({ error: 'Commission setting not found.' });
+
+      await writeAuditLog({
+        actorProfileId: req.authUser!.profileId,
+        actorEmail: req.authUser!.email,
+        actorRole: 'super_admin',
+        action: 'COMMISSION_DEFAULT_ACTIVATED',
+        entityType: 'commission_settings',
+        entityId: settingId,
+        details: { name: updated.name },
+      });
+
+      res.json({ setting: updated });
+    } catch (err) {
+      console.error('Activate commission rule failed:', err);
+      res.status(500).json({ error: 'Failed to activate commission rule' });
+    }
+  });
+
+  app.get('/api/admin/transactions', requireAuth, requireRole('super_admin'), async (_req, res) => {
+    try {
+      const allPayments = await db.select().from(payments).orderBy(desc(payments.createdAt));
+      const allPayouts = await db
+        .select({
+          payout: driverPayouts,
+          driverName: profiles.fullName,
+          originCity: rides.originCity,
+          destinationCity: rides.destinationCity,
+        })
+        .from(driverPayouts)
+        .innerJoin(driverProfiles, eq(driverPayouts.driverProfileId, driverProfiles.id))
+        .innerJoin(profiles, eq(driverProfiles.profileId, profiles.id))
+        .innerJoin(rides, eq(driverPayouts.rideId, rides.id))
+        .orderBy(desc(driverPayouts.createdAt));
+
+      const allRefunds = await db.select().from(refunds).orderBy(desc(refunds.createdAt));
+
+      res.json({
+        payments: allPayments,
+        payouts: allPayouts.map((p) => ({
+          ...p.payout,
+          driverName: p.driverName,
+          originCity: p.originCity,
+          destinationCity: p.destinationCity,
+        })),
+        refunds: allRefunds,
+      });
+    } catch (err) {
+      console.error('Admin transactions failed:', err);
+      res.status(500).json({ error: 'Failed to load transactions' });
+    }
+  });
+
+  app.get('/api/admin/reviews', requireAuth, requireRole('super_admin'), async (_req, res) => {
+    try {
+      const rows = await db
+        .select({
+          review: reviews,
+          reviewerName: profiles.fullName,
+          originCity: rides.originCity,
+          destinationCity: rides.destinationCity,
+        })
+        .from(reviews)
+        .innerJoin(profiles, eq(reviews.reviewerProfileId, profiles.id))
+        .innerJoin(rides, eq(reviews.rideId, rides.id))
+        .orderBy(desc(reviews.createdAt));
+
+      res.json({
+        reviews: rows.map((r) => ({
+          ...r.review,
+          reviewerName: r.reviewerName,
+          originCity: r.originCity,
+          destinationCity: r.destinationCity,
+        })),
+      });
+    } catch (err) {
+      console.error('Admin reviews failed:', err);
+      res.status(500).json({ error: 'Failed to load reviews' });
+    }
+  });
+
+  app.patch('/api/admin/reviews/:id', requireAuth, requireRole('super_admin'), async (req: AuthRequest, res) => {
+    try {
+      const reviewId = req.params.id;
+      const { rating, comment } = req.body as { rating?: number; comment?: string };
+      const result = await db.transaction(async (tx) => {
+        const [existing] = await tx.select().from(reviews).where(eq(reviews.id, reviewId));
+        if (!existing) throw new Error('REVIEW_NOT_FOUND');
+
+        const nextRating = typeof rating === 'number' ? Math.max(1, Math.min(5, Math.round(rating))) : existing.rating;
+        const [updated] = await tx
+          .update(reviews)
+          .set({
+            rating: nextRating,
+            comment: typeof comment === 'string' ? comment.trim().slice(0, 500) : existing.comment,
+          })
+          .where(eq(reviews.id, reviewId))
+          .returning();
+
+        const revieweeReviews = await tx
+          .select()
+          .from(reviews)
+          .where(eq(reviews.revieweeProfileId, existing.revieweeProfileId));
+        const count = revieweeReviews.length;
+        const avg = count > 0 ? Math.round((revieweeReviews.reduce((s, r) => s + r.rating, 0) / count) * 100) : 480;
+        await tx
+          .update(driverProfiles)
+          .set({ ratingCount: count, ratingAvg: avg, updatedAt: new Date() })
+          .where(eq(driverProfiles.profileId, existing.revieweeProfileId));
+
+        await writeAuditLog(
+          {
+            actorProfileId: req.authUser!.profileId,
+            actorEmail: req.authUser!.email,
+            actorRole: 'super_admin',
+            action: 'ADMIN_REVIEW_UPDATED',
+            entityType: 'reviews',
+            entityId: reviewId,
+            details: { rating: updated.rating },
+          },
+          tx
+        );
+        return updated;
+      });
+      res.json({ review: result });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'REVIEW_NOT_FOUND') return res.status(404).json({ error: 'Review not found.' });
+      console.error('Admin update review failed:', err);
+      res.status(500).json({ error: 'Failed to update review' });
+    }
+  });
+
+  app.delete('/api/admin/reviews/:id', requireAuth, requireRole('super_admin'), async (req: AuthRequest, res) => {
+    try {
+      const reviewId = req.params.id;
+      await db.transaction(async (tx) => {
+        const [existing] = await tx.select().from(reviews).where(eq(reviews.id, reviewId));
+        if (!existing) throw new Error('REVIEW_NOT_FOUND');
+        await tx.delete(reviews).where(eq(reviews.id, reviewId));
+
+        const revieweeReviews = await tx
+          .select()
+          .from(reviews)
+          .where(eq(reviews.revieweeProfileId, existing.revieweeProfileId));
+        const count = revieweeReviews.length;
+        const avg = count > 0 ? Math.round((revieweeReviews.reduce((s, r) => s + r.rating, 0) / count) * 100) : 480;
+        await tx
+          .update(driverProfiles)
+          .set({ ratingCount: count, ratingAvg: avg, updatedAt: new Date() })
+          .where(eq(driverProfiles.profileId, existing.revieweeProfileId));
+
+        await writeAuditLog(
+          {
+            actorProfileId: req.authUser!.profileId,
+            actorEmail: req.authUser!.email,
+            actorRole: 'super_admin',
+            action: 'ADMIN_REVIEW_DELETED',
+            entityType: 'reviews',
+            entityId: reviewId,
+            details: { revieweeProfileId: existing.revieweeProfileId },
+          },
+          tx
+        );
+      });
+      res.json({ ok: true });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'REVIEW_NOT_FOUND') return res.status(404).json({ error: 'Review not found.' });
+      console.error('Admin delete review failed:', err);
+      res.status(500).json({ error: 'Failed to delete review' });
+    }
+  });
+
+  app.get('/api/admin/support-tickets', requireAuth, requireRole('super_admin'), async (_req, res) => {
+    try {
+      const rows = await db
+        .select({
+          ticket: supportTickets,
+          userName: profiles.fullName,
+          userEmail: profiles.email,
+        })
+        .from(supportTickets)
+        .innerJoin(profiles, eq(supportTickets.profileId, profiles.id))
+        .orderBy(desc(supportTickets.createdAt));
+
+      res.json({
+        tickets: rows.map((r) => ({
+          ...r.ticket,
+          userName: r.userName,
+          userEmail: r.userEmail,
+        })),
+      });
+    } catch (err) {
+      console.error('Admin tickets failed:', err);
+      res.status(500).json({ error: 'Failed to load support tickets' });
+    }
+  });
+
+  app.patch('/api/admin/support-tickets/:id', requireAuth, requireRole('super_admin'), async (req: AuthRequest, res) => {
+    try {
+      const { status, priority, adminNotes } = req.body as {
+        status?: string;
+        priority?: string;
+        adminNotes?: string;
+      };
+      const [existing] = await db.select().from(supportTickets).where(eq(supportTickets.id, req.params.id));
+      if (!existing) return res.status(404).json({ error: 'Ticket not found.' });
+
+      const [updated] = await db
+        .update(supportTickets)
+        .set({
+          status: status || existing.status,
+          priority: priority || existing.priority,
+          adminNotes: typeof adminNotes === 'string' ? adminNotes.trim() : existing.adminNotes,
+          updatedAt: new Date(),
+        })
+        .where(eq(supportTickets.id, req.params.id))
+        .returning();
+
+      await writeAuditLog({
+        actorProfileId: req.authUser!.profileId,
+        actorEmail: req.authUser!.email,
+        actorRole: 'super_admin',
+        action: 'SUPPORT_TICKET_UPDATED',
+        entityType: 'support_tickets',
+        entityId: updated.id,
+        details: { status: updated.status, priority: updated.priority },
+      });
+
+      res.json({ ticket: updated });
+    } catch (err) {
+      console.error('Ticket update failed:', err);
+      res.status(500).json({ error: 'Failed to update ticket' });
+    }
+  });
+
+  app.delete('/api/admin/support-tickets/:id', requireAuth, requireRole('super_admin'), async (req: AuthRequest, res) => {
+    try {
+      const [deleted] = await db
+        .delete(supportTickets)
+        .where(eq(supportTickets.id, req.params.id))
+        .returning();
+      if (!deleted) return res.status(404).json({ error: 'Ticket not found.' });
+
+      await writeAuditLog({
+        actorProfileId: req.authUser!.profileId,
+        actorEmail: req.authUser!.email,
+        actorRole: 'super_admin',
+        action: 'ADMIN_SUPPORT_TICKET_DELETED',
+        entityType: 'support_tickets',
+        entityId: deleted.id,
+        details: { subject: deleted.subject },
+      });
+
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Delete support ticket failed:', err);
+      res.status(500).json({ error: 'Failed to delete support ticket' });
+    }
+  });
+
+  app.get('/api/admin/audit-logs', requireAuth, requireRole('super_admin'), async (_req, res) => {
+    try {
+      const rows = await db.select().from(auditLogs).orderBy(desc(auditLogs.createdAt)).limit(100);
+      res.json({ logs: rows });
+    } catch (err) {
+      console.error('Audit logs failed:', err);
+      res.status(500).json({ error: 'Failed to load audit logs' });
+    }
+  });
+
+  app.post('/api/admin/notifications/broadcast', requireAuth, requireRole('super_admin'), async (req: AuthRequest, res) => {
+    try {
+      const { title, body } = req.body as { title?: string; body?: string };
+      if (!title?.trim() || !body?.trim()) {
+        return res.status(400).json({ error: 'Title and message body are required.' });
+      }
+      const realProfiles = await db.select().from(profiles).where(eq(profiles.isDemo, false));
+      for (const p of realProfiles) {
+        await db.insert(notifications).values({
+          profileId: p.id,
+          title: title.trim(),
+          body: body.trim(),
+          category: 'system',
+        });
+      }
+      await writeAuditLog({
+        actorProfileId: req.authUser!.profileId,
+        actorEmail: req.authUser!.email,
+        actorRole: 'super_admin',
+        action: 'NOTIFICATION_BROADCAST',
+        entityType: 'notifications',
+        entityId: 'broadcast',
+        details: { recipientCount: realProfiles.length, title },
+      });
+      res.json({ sentCount: realProfiles.length });
+    } catch (err) {
+      console.error('Broadcast failed:', err);
+      res.status(500).json({ error: 'Failed to send broadcast notification' });
+    }
+  });
+
+  // Vite dev middleware or static dist serving
+  const isProd = process.env.NODE_ENV === 'production';
+  if (!isProd) {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(__dirname, 'dist');
+    app.use(express.static(distPath));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  }
+
+  const PORT = Number(process.env.PORT || 3000);
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`RideMitra server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start RideMitra server:', err);
+  process.exit(1);
+});

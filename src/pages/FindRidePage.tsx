@@ -1,0 +1,450 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { Car, Clock, Filter, Map as MapIcon, ShieldCheck, Star, Zap } from 'lucide-react';
+import { LocationInput } from '../components/LocationInput';
+import { MapsView } from '../components/MapsView';
+import { BookingModal } from '../components/BookingModal';
+import { formatINR } from '../lib/commission';
+import { RideListing } from '../types/ridemitra';
+
+interface FindRidePageProps {
+  initialParams: { from: string; to: string; date: string; seats: number };
+  mapsEnabled: boolean;
+  quotaExceeded: boolean;
+}
+
+export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded }: FindRidePageProps) {
+  const [from, setFrom] = useState(initialParams.from);
+  const [to, setTo] = useState(initialParams.to);
+  const [date, setDate] = useState(initialParams.date);
+  const [seats, setSeats] = useState(initialParams.seats || 1);
+  const [departureWindow, setDepartureWindow] = useState('all');
+  const [vehicleType, setVehicleType] = useState('all');
+  const [maxPriceInr, setMaxPriceInr] = useState(2500);
+  const [rides, setRides] = useState<RideListing[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [selectedRide, setSelectedRide] = useState<RideListing | null>(null);
+  const [bookingRide, setBookingRide] = useState<RideListing | null>(null);
+  const [showMapOnMobile, setShowMapOnMobile] = useState(false);
+
+  const fetchRides = useCallback(async () => {
+    setLoading(true);
+    try {
+      const qs = new URLSearchParams();
+      if (from.trim()) qs.set('from', from.trim());
+      if (to.trim()) qs.set('to', to.trim());
+      if (date) qs.set('date', date);
+      if (seats > 1) qs.set('seats', String(seats));
+      if (vehicleType !== 'all') qs.set('vehicleType', vehicleType);
+      if (departureWindow !== 'all') qs.set('departureWindow', departureWindow);
+      if (maxPriceInr < 2500) qs.set('maxPriceInr', String(maxPriceInr));
+
+      const res = await fetch(`/api/rides?${qs.toString()}`);
+      if (res.ok) {
+        const data = await res.json();
+        const list: RideListing[] = data.rides || [];
+        setRides(list);
+        if (list.length > 0) setSelectedRide(list[0]);
+        else setSelectedRide(null);
+      }
+    } catch (err) {
+      console.error('Failed to search rides:', err);
+    } finally {
+      setLoading(false);
+    }
+  }, [from, to, date, seats, vehicleType, departureWindow, maxPriceInr]);
+
+  useEffect(() => {
+    fetchRides();
+  }, [fetchRides]);
+
+  const handleSearchForm = (e: React.FormEvent) => {
+    e.preventDefault();
+    fetchRides();
+  };
+
+  return (
+    <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6 pb-20">
+      {/* Search Bar */}
+      <form
+        onSubmit={handleSearchForm}
+        className="bg-white rounded-2xl border border-slate-200 p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3 items-end"
+      >
+        <div className="lg:col-span-3">
+          <LocationInput
+            label="Leaving From"
+            placeholder="Any city (e.g. Hyderabad)"
+            value={from}
+            onChange={setFrom}
+            allowCurrentLocation
+            mapsEnabled={mapsEnabled}
+          />
+        </div>
+        <div className="lg:col-span-3">
+          <LocationInput
+            label="Going To"
+            placeholder="Any destination (e.g. Bengaluru)"
+            value={to}
+            onChange={setTo}
+            mapsEnabled={mapsEnabled}
+          />
+        </div>
+        <div className="lg:col-span-2">
+          <label className="block text-xs font-semibold text-slate-600 mb-1.5">Travel Date</label>
+          <input
+            type="date"
+            value={date}
+            onChange={(e) => setDate(e.target.value)}
+            className="w-full h-11 px-3 rounded-xl border border-slate-200 text-sm text-[#172033]"
+          />
+        </div>
+        <div className="lg:col-span-2">
+          <label className="block text-xs font-semibold text-slate-600 mb-1.5">Seats Needed</label>
+          <select
+            value={seats}
+            onChange={(e) => setSeats(Number(e.target.value))}
+            className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-white text-sm text-[#172033]"
+          >
+            {[1, 2, 3, 4].map((n) => (
+              <option key={n} value={n}>
+                {n} {n === 1 ? 'Seat' : 'Seats'}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="lg:col-span-2 flex gap-2">
+          <button
+            type="submit"
+            className="flex-1 h-11 rounded-xl bg-[#20A66A] hover:bg-[#1a8d59] text-white text-sm font-semibold cursor-pointer"
+          >
+            Search
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setFrom('');
+              setTo('');
+              setDate('');
+              setSeats(1);
+              setVehicleType('all');
+              setDepartureWindow('all');
+              setMaxPriceInr(2500);
+            }}
+            className="h-11 px-3 rounded-xl border border-slate-200 text-xs font-semibold text-slate-600 hover:bg-slate-50 cursor-pointer"
+          >
+            Reset
+          </button>
+        </div>
+      </form>
+
+      {/* Main Content Split: Filters + Results + Map */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        {/* Filter Sidebar */}
+        <aside className="lg:col-span-3 bg-white rounded-2xl border border-slate-200 p-5 space-y-5">
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-bold text-[#14213D] flex items-center gap-2">
+              <Filter className="w-4 h-4 text-[#20A66A]" />
+              <span>Filter Rides</span>
+            </h2>
+            <button
+              type="button"
+              onClick={() => setShowMapOnMobile((v) => !v)}
+              className="lg:hidden text-xs font-semibold text-[#20A66A] flex items-center gap-1"
+            >
+              <MapIcon className="w-3.5 h-3.5" />
+              <span>{showMapOnMobile ? 'Hide Map' : 'Map View'}</span>
+            </button>
+          </div>
+
+          <div className="space-y-2">
+            <label className="block text-xs font-semibold text-slate-600">Departure Time</label>
+            <div className="grid grid-cols-2 gap-1.5">
+              {[
+                { id: 'all', label: 'Anytime' },
+                { id: 'morning', label: 'Morning' },
+                { id: 'afternoon', label: 'Afternoon' },
+                { id: 'evening', label: 'Evening' },
+                { id: 'night', label: 'Night' },
+              ].map((w) => (
+                <button
+                  key={w.id}
+                  type="button"
+                  onClick={() => setDepartureWindow(w.id)}
+                  className={`py-2 px-2.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
+                    departureWindow === w.id
+                      ? 'border-[#20A66A] bg-[#20A66A]/10 text-[#14213D] font-semibold'
+                      : 'border-slate-200 text-slate-600 hover:bg-slate-50'
+                  }`}
+                >
+                  {w.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            <div className="flex justify-between text-xs font-semibold text-slate-600">
+              <span>Max Seat Price</span>
+              <span className="font-mono tabular-nums text-[#14213D]">₹{maxPriceInr}</span>
+            </div>
+            <input
+              type="range"
+              min={300}
+              max={2500}
+              step={50}
+              value={maxPriceInr}
+              onChange={(e) => setMaxPriceInr(Number(e.target.value))}
+              className="w-full accent-[#20A66A]"
+            />
+          </div>
+
+          <div className="space-y-2">
+            <label className="block text-xs font-semibold text-slate-600">Vehicle Type</label>
+            <div className="flex flex-wrap gap-1.5">
+              {['all', 'ev', 'sedan', 'suv', 'mpv', 'hatchback'].map((vt) => (
+                <button
+                  key={vt}
+                  type="button"
+                  onClick={() => setVehicleType(vt)}
+                  className={`py-1.5 px-3 rounded-lg text-xs font-medium border uppercase transition-colors cursor-pointer ${
+                    vehicleType === vt
+                      ? 'border-[#14213D] bg-[#14213D] text-white'
+                      : 'border-slate-200 text-slate-600 hover:bg-slate-50'
+                  }`}
+                >
+                  {vt === 'all' ? 'All' : vt}
+                </button>
+              ))}
+            </div>
+          </div>
+        </aside>
+
+        {/* Ride Listings */}
+        <div className="lg:col-span-5 space-y-4">
+          <div className="flex items-center justify-between text-xs text-slate-500">
+            <span className="font-semibold text-[#14213D]">
+              {loading ? 'Searching available rides...' : `${rides.length} shared ride(s) found`}
+            </span>
+            <span>All prices in INR (₹)</span>
+          </div>
+
+          {loading ? (
+            <div className="space-y-3">
+              {[1, 2, 3].map((sk) => (
+                <div key={sk} className="bg-white rounded-2xl border border-slate-200 p-5 animate-pulse space-y-3">
+                  <div className="h-4 bg-slate-200 rounded w-2/3" />
+                  <div className="h-3 bg-slate-100 rounded w-1/2" />
+                  <div className="h-10 bg-slate-100 rounded" />
+                </div>
+              ))}
+            </div>
+          ) : rides.length === 0 ? (
+            <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center space-y-3">
+              <Car className="w-10 h-10 text-slate-300 mx-auto" />
+              <h3 className="font-bold text-[#14213D]">No matching rides right now</h3>
+              <p className="text-xs text-slate-500 max-w-sm mx-auto">
+                Try clearing the date filter, expanding your max price, or searching popular corridors like Hyderabad to Bengaluru.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {rides.map((ride) => {
+                const dep = new Date(ride.departureTime);
+                const arr = new Date(ride.estimatedArrivalTime);
+                const isSelected = selectedRide?.id === ride.id;
+                return (
+                  <div
+                    key={ride.id}
+                    onClick={() => setSelectedRide(ride)}
+                    className={`bg-white rounded-2xl border p-5 transition-colors cursor-pointer space-y-4 ${
+                      isSelected ? 'border-[#20A66A]' : 'border-slate-200 hover:border-slate-300'
+                    }`}
+                  >
+                    {/* Top Row: Times, Route & Price */}
+                    <div className="flex items-start justify-between gap-4">
+                      <div className="space-y-1">
+                        <div className="text-base font-bold text-[#14213D]">
+                          {ride.originCity} to {ride.destinationCity}
+                        </div>
+                        <div className="text-xs text-slate-500 flex flex-wrap items-center gap-1.5 tabular-nums">
+                          <Clock className="w-3.5 h-3.5 text-[#20A66A]" />
+                          <span>
+                            {dep.toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })} ·{' '}
+                            {dep.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })} →{' '}
+                            {arr.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span>{ride.distanceKm} km</span>
+                        </div>
+                        <div className="text-xs text-slate-500 truncate max-w-xs">
+                          Pickup: {ride.originAddress}
+                        </div>
+                      </div>
+                      <div className="text-right shrink-0">
+                        <div className="text-xl font-extrabold font-mono tabular-nums text-[#20A66A]">
+                          {formatINR(ride.pricePerSeatPaise)}
+                        </div>
+                        <div className="text-[11px] text-slate-500 tabular-nums">
+                          {ride.availableSeats} of {ride.totalSeats} seats left
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Stops & Preferences (Clean unboxed metadata) */}
+                    <div className="text-xs text-slate-600 flex flex-wrap items-center gap-2 pt-1 border-t border-slate-100">
+                      <span className="font-medium text-[#14213D]">
+                        {ride.vehicle.makeModel} ({ride.vehicle.vehicleType.toUpperCase()})
+                      </span>
+                      {ride.stops.length > 0 && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span>Via {ride.stops.map((s) => s.city).join(', ')}</span>
+                        </>
+                      )}
+                      {ride.instantBook && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="text-[#20A66A] font-semibold inline-flex items-center gap-0.5">
+                            <Zap className="w-3 h-3" /> Instant Book
+                          </span>
+                        </>
+                      )}
+                    </div>
+
+                    {/* Driver Row & Action */}
+                    <div className="flex items-center justify-between gap-3 pt-1">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div className="w-9 h-9 rounded-full overflow-hidden bg-slate-200 shrink-0 flex items-center justify-center text-xs font-bold text-[#14213D]">
+                          {ride.driver.avatarUrl ? (
+                            <img
+                              src={ride.driver.avatarUrl}
+                              alt={ride.driver.fullName}
+                              referrerPolicy="no-referrer"
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            ride.driver.fullName.slice(0, 2).toUpperCase()
+                          )}
+                        </div>
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold text-[#172033] truncate flex items-center gap-1">
+                            <span>{ride.driver.fullName}</span>
+                            {ride.driver.licenseVerified && (
+                              <ShieldCheck className="w-3.5 h-3.5 text-[#20A66A] shrink-0" />
+                            )}
+                          </div>
+                          <div className="text-[11px] text-slate-500 flex items-center gap-1 tabular-nums">
+                            <Star className="w-3 h-3 text-[#FFB703] fill-[#FFB703]" />
+                            <span>{(ride.driver.ratingAvg / 100).toFixed(2)}</span>
+                            <span>({ride.driver.ratingCount})</span>
+                            <span aria-hidden="true">·</span>
+                            <span>{ride.driver.totalTrips} trips</span>
+                          </div>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setBookingRide(ride);
+                        }}
+                        className="px-4 py-2 rounded-xl bg-[#14213D] hover:bg-[#1e2f54] text-white text-xs font-semibold transition-colors cursor-pointer shrink-0"
+                      >
+                        Book Seat
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Interactive Route Map Column */}
+        <div className={`lg:col-span-4 lg:sticky lg:top-20 ${showMapOnMobile ? 'block' : 'hidden lg:block'}`}>
+          <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-3">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold text-[#14213D]">
+                {selectedRide
+                  ? `${selectedRide.originCity} → ${selectedRide.destinationCity}`
+                  : 'Route Discovery Map'}
+              </h3>
+              {selectedRide && (
+                <span className="text-xs font-mono tabular-nums text-[#20A66A] font-semibold">
+                  {formatINR(selectedRide.pricePerSeatPaise)}/seat
+                </span>
+              )}
+            </div>
+
+            <MapsView
+              origin={
+                selectedRide
+                  ? {
+                      lat: selectedRide.originLat,
+                      lng: selectedRide.originLng,
+                      label: selectedRide.originCity,
+                    }
+                  : { lat: 17.385, lng: 78.4867, label: 'Hyderabad' }
+              }
+              destination={
+                selectedRide
+                  ? {
+                      lat: selectedRide.destinationLat,
+                      lng: selectedRide.destinationLng,
+                      label: selectedRide.destinationCity,
+                    }
+                  : undefined
+              }
+              stops={
+                selectedRide
+                  ? selectedRide.stops.map((s) => ({ lat: s.lat, lng: s.lng, label: s.city }))
+                  : []
+              }
+              ridePins={
+                !selectedRide
+                  ? rides.map((r) => ({
+                      id: r.id,
+                      lat: r.originLat,
+                      lng: r.originLng,
+                      title: `${r.originCity} ₹${Math.round(r.pricePerSeatPaise / 100)}`,
+                      subtitle: r.destinationCity,
+                      onSelect: () => setSelectedRide(r),
+                    }))
+                  : []
+              }
+              heightClass="h-[360px]"
+              quotaExceeded={quotaExceeded}
+            />
+
+            {selectedRide && (
+              <div className="text-xs text-slate-600 space-y-1.5 pt-1">
+                <div>
+                  <span className="font-semibold text-[#14213D]">Pickup:</span> {selectedRide.originAddress}
+                </div>
+                <div>
+                  <span className="font-semibold text-[#14213D]">Drop-off:</span> {selectedRide.destinationAddress}
+                </div>
+                <div>
+                  <span className="font-semibold text-[#14213D]">Luggage:</span> {selectedRide.luggageAllowance}
+                </div>
+                {selectedRide.instructions && (
+                  <div className="text-slate-500 italic">"{selectedRide.instructions}"</div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {bookingRide && (
+        <BookingModal
+          ride={bookingRide}
+          onClose={() => setBookingRide(null)}
+          onSuccess={() => {
+            fetchRides();
+          }}
+        />
+      )}
+    </div>
+  );
+}

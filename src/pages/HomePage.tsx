@@ -1,0 +1,313 @@
+import React, { useState } from 'react';
+import { ArrowRight, Calendar, CheckCircle2, MapPin, Shield, Users } from 'lucide-react';
+import { LocationInput } from '../components/LocationInput';
+import { MapsView } from '../components/MapsView';
+import { findCityCoordinates, POPULAR_CORRIDORS } from '../lib/indianCities';
+import { AppPage } from '../types/ridemitra';
+
+interface HomePageProps {
+  mapsEnabled: boolean;
+  quotaExceeded: boolean;
+  onSearch: (params: { from: string; to: string; date: string; seats: number }) => void;
+  onNavigate: (page: AppPage) => void;
+}
+
+export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: HomePageProps) {
+  const [from, setFrom] = useState('Hyderabad');
+  const [to, setTo] = useState('Bengaluru');
+  const [date, setDate] = useState('');
+  const [seats, setSeats] = useState(1);
+  const [previewCorridor, setPreviewCorridor] = useState(POPULAR_CORRIDORS[0]);
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    onSearch({ from, to, date, seats });
+  };
+
+  const orig = findCityCoordinates(previewCorridor.from);
+  const dest = findCityCoordinates(previewCorridor.to);
+
+  return (
+    <div className="space-y-16 pb-20">
+      {/* Hero Section */}
+      <section className="bg-[#14213D] text-white">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-12 lg:py-16 grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
+          <div className="lg:col-span-7 flex flex-col justify-center space-y-6">
+            <p className="text-xs font-semibold tracking-wide text-[#FFB703]">
+              Launching in Hyderabad, Telangana · Expanding Across India
+            </p>
+            <h1
+              className="text-3xl sm:text-5xl font-extrabold tracking-tight leading-tight text-white"
+              style={{ textWrap: 'balance' }}
+            >
+              Your Next Journey Starts With a Shared Ride.
+            </h1>
+            <p className="text-base sm:text-lg text-slate-200 max-w-xl leading-relaxed">
+              Find people travelling your way. Share the journey. Save money.
+            </p>
+
+            {/* Primary Search Form */}
+            <form
+              onSubmit={handleSubmit}
+              className="bg-white text-[#172033] rounded-2xl p-4 sm:p-5 shadow-lg grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3 items-end"
+            >
+              <div className="lg:col-span-3">
+                <LocationInput
+                  label="Leaving From"
+                  placeholder="Hyderabad"
+                  value={from}
+                  onChange={setFrom}
+                  allowCurrentLocation
+                  mapsEnabled={mapsEnabled}
+                />
+              </div>
+              <div className="lg:col-span-3">
+                <LocationInput
+                  label="Going To"
+                  placeholder="Bengaluru"
+                  value={to}
+                  onChange={setTo}
+                  mapsEnabled={mapsEnabled}
+                />
+              </div>
+              <div className="lg:col-span-2">
+                <label className="block text-xs font-semibold text-slate-600 mb-1.5">
+                  Travel Date
+                </label>
+                <div className="relative flex items-center">
+                  <Calendar className="w-4 h-4 text-slate-400 absolute left-3 pointer-events-none" />
+                  <input
+                    type="date"
+                    value={date}
+                    onChange={(e) => setDate(e.target.value)}
+                    className="w-full h-11 pl-9 pr-2 rounded-xl border border-slate-200 bg-white text-sm text-[#172033]"
+                  />
+                </div>
+              </div>
+              <div className="lg:col-span-2">
+                <label className="block text-xs font-semibold text-slate-600 mb-1.5">
+                  Passengers
+                </label>
+                <div className="relative flex items-center">
+                  <Users className="w-4 h-4 text-slate-400 absolute left-3 pointer-events-none" />
+                  <select
+                    value={seats}
+                    onChange={(e) => setSeats(Number(e.target.value))}
+                    className="w-full h-11 pl-9 pr-2 rounded-xl border border-slate-200 bg-white text-sm font-medium text-[#172033]"
+                  >
+                    {[1, 2, 3, 4].map((n) => (
+                      <option key={n} value={n}>
+                        {n} {n === 1 ? 'Seat' : 'Seats'}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              <div className="sm:col-span-2 lg:col-span-2">
+                <button
+                  type="submit"
+                  className="w-full h-11 rounded-xl bg-[#20A66A] hover:bg-[#1a8d59] text-white font-semibold text-sm transition-colors cursor-pointer whitespace-nowrap px-4"
+                >
+                  Search Rides
+                </button>
+              </div>
+            </form>
+          </div>
+
+          {/* Right Hero Visual */}
+          <div className="lg:col-span-5 flex">
+            <div className="relative w-full min-h-[260px] lg:h-full rounded-2xl overflow-hidden bg-[#1b2b4e] border border-white/10">
+              <img
+                src="/src/assets/images/hero_indian_highway_1795674178190.jpg"
+                alt="Modern SUV travelling on an Indian expressway at golden hour"
+                referrerPolicy="no-referrer"
+                className="w-full h-full object-cover"
+                onError={(e) => {
+                  (e.currentTarget as HTMLImageElement).style.display = 'none';
+                }}
+              />
+              <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-[#14213D]/95 via-[#14213D]/60 to-transparent p-5">
+                <p className="text-xs font-medium text-slate-200">
+                  Verified Intercity & Daily Commutes · Transparent INR Pricing
+                </p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Popular Indian Corridors + Interactive Route Map Preview */}
+      <section className="max-w-7xl mx-auto px-4 sm:px-6 space-y-6">
+        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+          <div>
+            <h2 className="text-2xl sm:text-3xl font-bold text-[#14213D] tracking-tight">
+              Popular Indian Highway Corridors
+            </h2>
+            <p className="text-sm text-slate-600 mt-1">
+              Click a corridor to preview the route on the map or search active rides immediately.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('find')}
+            className="text-sm font-semibold text-[#20A66A] hover:text-[#14213D] flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+          >
+            <span>Browse all available rides</span>
+            <ArrowRight className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          <div className="lg:col-span-5 space-y-2.5">
+            {POPULAR_CORRIDORS.map((c) => {
+              const isSelected = previewCorridor.from === c.from && previewCorridor.to === c.to;
+              return (
+                <div
+                  key={`${c.from}-${c.to}`}
+                  className={`rounded-xl border p-4 transition-colors bg-white flex items-center justify-between gap-4 ${
+                    isSelected ? 'border-[#20A66A]' : 'border-slate-200 hover:border-slate-300'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => setPreviewCorridor(c)}
+                    className="text-left flex-1 cursor-pointer"
+                  >
+                    <div className="font-bold text-[#14213D] text-sm sm:text-base">
+                      {c.from} to {c.to}
+                    </div>
+                    <div className="text-xs text-slate-500 mt-0.5 tabular-nums">
+                      {c.distanceKm} km · {c.durationHours} · {c.corridor}
+                    </div>
+                  </button>
+                  <div className="flex items-center gap-3 shrink-0">
+                    <span className="font-mono tabular-nums font-bold text-sm text-[#20A66A]">
+                      ~₹{c.typicalPriceInr}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => onSearch({ from: c.from, to: c.to, date: '', seats: 1 })}
+                      className="px-3 py-1.5 rounded-lg bg-[#14213D] hover:bg-[#1e2f54] text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
+                    >
+                      Find
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="lg:col-span-7">
+            <MapsView
+              origin={{ lat: orig.lat, lng: orig.lng, label: orig.name }}
+              destination={{ lat: dest.lat, lng: dest.lng, label: dest.name }}
+              heightClass="h-[420px]"
+              quotaExceeded={quotaExceeded}
+            />
+          </div>
+        </div>
+      </section>
+
+      {/* Safety & Value Proposition */}
+      <section className="max-w-7xl mx-auto px-4 sm:px-6 grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
+        <div className="lg:col-span-6 rounded-2xl overflow-hidden border border-slate-200 bg-white">
+          <img
+            src="/src/assets/images/safety_verified_car_1795674179064.jpg"
+            alt="Clean Indian SUV cabin with live highway navigation"
+            referrerPolicy="no-referrer"
+            className="w-full h-72 sm:h-80 object-cover"
+            onError={(e) => {
+              (e.currentTarget as HTMLImageElement).style.display = 'none';
+            }}
+          />
+        </div>
+        <div className="lg:col-span-6 space-y-5">
+          <h2 className="text-2xl sm:text-3xl font-bold text-[#14213D] tracking-tight">
+            Built for Indian Highways & Daily Commutes
+          </h2>
+          <p className="text-slate-600 text-sm sm:text-base leading-relaxed">
+            Every RideMitra driver completes driving licence and vehicle registration verification before hosting seats.
+            Split fuel and toll costs fairly in INR while keeping your phone number private until booking confirmation.
+          </p>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2">
+            <div className="p-4 rounded-xl bg-white border border-slate-200 space-y-1">
+              <Shield className="w-5 h-5 text-[#20A66A]" />
+              <div className="font-semibold text-sm text-[#14213D]">Verified Drivers & Vehicles</div>
+              <p className="text-xs text-slate-500">
+                Licence, RC book, and emergency contact checks reviewed by RideMitra Trust & Safety.
+              </p>
+            </div>
+            <div className="p-4 rounded-xl bg-white border border-slate-200 space-y-1">
+              <CheckCircle2 className="w-5 h-5 text-[#20A66A]" />
+              <div className="font-semibold text-sm text-[#14213D]">Cash & Direct UPI Rides</div>
+              <p className="text-xs text-slate-500">
+                Pay your driver directly in Cash or UPI upon pickup with transparent 90/10 cost-sharing.
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap gap-3 pt-1">
+            <button
+              type="button"
+              onClick={() => onNavigate('offer')}
+              className="px-5 py-2.5 rounded-xl bg-[#14213D] text-white text-sm font-semibold hover:bg-[#1e2f54] transition-colors cursor-pointer"
+            >
+              Offer Empty Seats
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('safety')}
+              className="px-5 py-2.5 rounded-xl border border-slate-300 bg-white text-[#14213D] text-sm font-semibold hover:bg-slate-50 transition-colors cursor-pointer"
+            >
+              Safety Standards
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {/* Quiet Footer */}
+      <footer className="border-t border-slate-200 bg-white">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-10 grid grid-cols-2 sm:grid-cols-4 gap-8 text-sm">
+          <div className="col-span-2 sm:col-span-1 space-y-2">
+            <div className="font-extrabold text-lg text-[#14213D]">RideMitra</div>
+            <p className="text-xs text-slate-500">
+              Your Journey. Your People. Your Savings. Headquartered in Hyderabad, Telangana.
+            </p>
+          </div>
+          <div className="space-y-2">
+            <div className="font-semibold text-[#14213D] text-xs">Platform</div>
+            <ul className="space-y-1.5 text-xs text-slate-600">
+              <li><button type="button" onClick={() => onNavigate('find')} className="hover:text-[#14213D] cursor-pointer">Find a Ride</button></li>
+              <li><button type="button" onClick={() => onNavigate('offer')} className="hover:text-[#14213D] cursor-pointer">Offer a Ride</button></li>
+              <li><button type="button" onClick={() => onNavigate('how-it-works')} className="hover:text-[#14213D] cursor-pointer">How It Works</button></li>
+              <li><button type="button" onClick={() => onNavigate('safety')} className="hover:text-[#14213D] cursor-pointer">Safety</button></li>
+            </ul>
+          </div>
+          <div className="space-y-2">
+            <div className="font-semibold text-[#14213D] text-xs">Company</div>
+            <ul className="space-y-1.5 text-xs text-slate-600">
+              <li><button type="button" onClick={() => onNavigate('about')} className="hover:text-[#14213D] cursor-pointer">About Us</button></li>
+              <li><button type="button" onClick={() => onNavigate('contact')} className="hover:text-[#14213D] cursor-pointer">Contact Us</button></li>
+              <li><button type="button" onClick={() => onNavigate('login')} className="hover:text-[#14213D] cursor-pointer">Login</button></li>
+              <li><button type="button" onClick={() => onNavigate('register')} className="hover:text-[#14213D] cursor-pointer">Register</button></li>
+            </ul>
+          </div>
+          <div className="space-y-2">
+            <div className="font-semibold text-[#14213D] text-xs">Policies</div>
+            <ul className="space-y-1.5 text-xs text-slate-600">
+              <li><button type="button" onClick={() => onNavigate('terms')} className="hover:text-[#14213D] cursor-pointer">Terms & Conditions</button></li>
+              <li><button type="button" onClick={() => onNavigate('privacy')} className="hover:text-[#14213D] cursor-pointer">Privacy Policy</button></li>
+              <li><button type="button" onClick={() => onNavigate('refund-policy')} className="hover:text-[#14213D] cursor-pointer">Cancellation & Refund</button></li>
+            </ul>
+          </div>
+        </div>
+        <div className="border-t border-slate-100 py-4 px-4 sm:px-6 max-w-7xl mx-auto flex flex-col sm:flex-row justify-between items-center gap-2 text-xs text-slate-500">
+          <span>© {new Date().getFullYear()} RideMitra Mobility India. All prices in INR (₹).</span>
+          <span>
+            <MapPin className="w-3.5 h-3.5 inline mr-1 text-[#20A66A]" />
+            Hyderabad · Bengaluru · Chennai · Mumbai · Pune
+          </span>
+        </div>
+      </footer>
+    </div>
+  );
+}

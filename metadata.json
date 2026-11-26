@@ -1,0 +1,6 @@
+{
+  "name": "RideMitra",
+  "description": "India's Smart Carpooling Platform — Share intercity and daily rides across India with transparent INR pricing, verified drivers, live route maps, and configurable platform commissions.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

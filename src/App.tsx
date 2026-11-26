@@ -1,0 +1,274 @@
+import { useEffect, useState } from 'react';
+import { APIProvider } from '@vis.gl/react-google-maps';
+import { CheckCircle2, Info, ShieldAlert, X } from 'lucide-react';
+import { AuthProvider, useAuth } from './context/AuthContext';
+import { Navbar } from './components/Navbar';
+import { HomePage } from './pages/HomePage';
+import { FindRidePage } from './pages/FindRidePage';
+import { OfferRidePage } from './pages/OfferRidePage';
+import { PassengerDashboard } from './pages/PassengerDashboard';
+import { DriverDashboard } from './pages/DriverDashboard';
+import { AdminDashboard } from './pages/AdminDashboard';
+import { InfoPage } from './pages/InfoPages';
+import { AppPage } from './types/ridemitra';
+
+function AppShell({
+  mapsEnabled,
+  quotaExceeded,
+}: {
+  mapsEnabled: boolean;
+  quotaExceeded: boolean;
+}) {
+  const { roles, toasts, dismissToast } = useAuth();
+  const [currentPage, setCurrentPage] = useState<AppPage>('home');
+  const [searchParams, setSearchParams] = useState({
+    from: 'Hyderabad',
+    to: '',
+    date: '',
+    seats: 1,
+  });
+
+  const navigate = (page: AppPage) => {
+    setCurrentPage(page);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleHeroSearch = (params: { from: string; to: string; date: string; seats: number }) => {
+    setSearchParams(params);
+    navigate('find');
+  };
+
+  const isSuperAdmin = roles.includes('super_admin');
+
+  return (
+    <div className="min-h-screen flex flex-col bg-[#F8FAFC] text-[#172033]">
+      {quotaExceeded && (
+        <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
+          <span>
+            Google Maps Platform quota reached. If you are the app owner, visit{' '}
+            <a
+              href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline font-semibold text-amber-950 hover:text-amber-800"
+            >
+              maps developer site
+            </a>{' '}
+            for instructions to update your account.
+          </span>
+        </div>
+      )}
+
+      <Navbar currentPage={currentPage} onNavigate={navigate} />
+
+      <main className="flex-1">
+        {currentPage === 'home' && (
+          <HomePage
+            mapsEnabled={mapsEnabled}
+            quotaExceeded={quotaExceeded}
+            onSearch={handleHeroSearch}
+            onNavigate={navigate}
+          />
+        )}
+        {currentPage === 'find' && (
+          <FindRidePage
+            initialParams={searchParams}
+            mapsEnabled={mapsEnabled}
+            quotaExceeded={quotaExceeded}
+          />
+        )}
+        {currentPage === 'offer' && (
+          <OfferRidePage
+            mapsEnabled={mapsEnabled}
+            quotaExceeded={quotaExceeded}
+            onNavigate={navigate}
+          />
+        )}
+        {currentPage === 'passenger' && <PassengerDashboard onNavigate={navigate} />}
+        {currentPage === 'driver' && <DriverDashboard onNavigate={navigate} />}
+        {currentPage === 'admin' && <AdminDashboard onNavigate={navigate} />}
+        {[
+          'how-it-works',
+          'safety',
+          'about',
+          'contact',
+          'login',
+          'register',
+          'terms',
+          'privacy',
+          'refund-policy',
+        ].includes(currentPage) && <InfoPage page={currentPage} onNavigate={navigate} />}
+      </main>
+
+      <footer className="bg-[#14213D] text-slate-300 border-t border-slate-800 pb-20 md:pb-10">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-10 grid grid-cols-2 md:grid-cols-4 gap-8 text-xs">
+          <div className="col-span-2 md:col-span-1 space-y-2">
+            <div className="text-lg font-extrabold text-white tracking-tight">RideMitra</div>
+            <p className="text-slate-400 leading-relaxed">
+              Your Journey. Your People. Your Savings. Built for India from Hyderabad, Telangana.
+            </p>
+            <p className="text-[11px] text-slate-400">Currency: INR (₹) · India Intercity & Commute</p>
+          </div>
+
+          <div className="space-y-2">
+            <div className="text-white font-semibold uppercase tracking-wider text-[11px]">Explore</div>
+            <ul className="space-y-1.5">
+              <li>
+                <button type="button" onClick={() => navigate('find')} className="hover:text-white cursor-pointer">
+                  Find a Ride
+                </button>
+              </li>
+              <li>
+                <button type="button" onClick={() => navigate('offer')} className="hover:text-white cursor-pointer">
+                  Offer a Ride
+                </button>
+              </li>
+              <li>
+                <button
+                  type="button"
+                  onClick={() => navigate('how-it-works')}
+                  className="hover:text-white cursor-pointer"
+                >
+                  How It Works
+                </button>
+              </li>
+              <li>
+                <button type="button" onClick={() => navigate('safety')} className="hover:text-white cursor-pointer">
+                  Safety
+                </button>
+              </li>
+            </ul>
+          </div>
+
+          <div className="space-y-2">
+            <div className="text-white font-semibold uppercase tracking-wider text-[11px]">Company & Dashboards</div>
+            <ul className="space-y-1.5">
+              <li>
+                <button type="button" onClick={() => navigate('about')} className="hover:text-white cursor-pointer">
+                  About Us
+                </button>
+              </li>
+              <li>
+                <button type="button" onClick={() => navigate('contact')} className="hover:text-white cursor-pointer">
+                  Contact Us
+                </button>
+              </li>
+              <li>
+                <button type="button" onClick={() => navigate('passenger')} className="hover:text-white cursor-pointer">
+                  Passenger Dashboard
+                </button>
+              </li>
+              <li>
+                <button type="button" onClick={() => navigate('driver')} className="hover:text-white cursor-pointer">
+                  Driver Dashboard
+                </button>
+              </li>
+              {isSuperAdmin && (
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => navigate('admin')}
+                    className="text-[#FFB703] hover:text-white font-semibold cursor-pointer"
+                  >
+                    Super Admin Console
+                  </button>
+                </li>
+              )}
+            </ul>
+          </div>
+
+          <div className="space-y-2">
+            <div className="text-white font-semibold uppercase tracking-wider text-[11px]">Legal & Policies</div>
+            <ul className="space-y-1.5">
+              <li>
+                <button type="button" onClick={() => navigate('terms')} className="hover:text-white cursor-pointer">
+                  Terms and Conditions
+                </button>
+              </li>
+              <li>
+                <button type="button" onClick={() => navigate('privacy')} className="hover:text-white cursor-pointer">
+                  Privacy Policy
+                </button>
+              </li>
+              <li>
+                <button
+                  type="button"
+                  onClick={() => navigate('refund-policy')}
+                  className="hover:text-white cursor-pointer"
+                >
+                  Cancellation & Refund Policy
+                </button>
+              </li>
+            </ul>
+          </div>
+        </div>
+      </footer>
+
+      {/* Toast Notification Stack */}
+      {toasts.length > 0 && (
+        <div className="fixed bottom-16 md:bottom-6 right-4 z-50 space-y-2 max-w-sm w-[calc(100%-2rem)]">
+          {toasts.map((t) => (
+            <div
+              key={t.id}
+              className={`rounded-xl border px-4 py-3 shadow-lg text-xs font-medium flex items-start justify-between gap-3 ${
+                t.type === 'success'
+                  ? 'bg-emerald-950 text-white border-emerald-700'
+                  : t.type === 'error'
+                  ? 'bg-rose-950 text-white border-rose-700'
+                  : 'bg-[#14213D] text-white border-slate-700'
+              }`}
+            >
+              <div className="flex items-start gap-2">
+                {t.type === 'success' ? (
+                  <CheckCircle2 className="w-4 h-4 text-[#20A66A] shrink-0 mt-0.5" />
+                ) : t.type === 'error' ? (
+                  <ShieldAlert className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                ) : (
+                  <Info className="w-4 h-4 text-[#FFB703] shrink-0 mt-0.5" />
+                )}
+                <span>{t.message}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => dismissToast(t.id)}
+                className="text-slate-300 hover:text-white cursor-pointer shrink-0"
+                aria-label="Dismiss notification"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default function App() {
+  const [quotaExceeded, setQuotaExceeded] = useState(false);
+  const mapsApiKey = import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined;
+
+  useEffect(() => {
+    const onQuotaExceeded = () => setQuotaExceeded(true);
+    window.addEventListener('gmp-quota-exceeded', onQuotaExceeded);
+    return () => window.removeEventListener('gmp-quota-exceeded', onQuotaExceeded);
+  }, []);
+
+  const mapsEnabled = Boolean(mapsApiKey) && !quotaExceeded;
+
+  return (
+    <AuthProvider>
+      {mapsApiKey ? (
+        <APIProvider
+          apiKey={mapsApiKey}
+          language="en"
+          region="IN"
+        >
+          <AppShell mapsEnabled={mapsEnabled} quotaExceeded={quotaExceeded} />
+        </APIProvider>
+      ) : (
+        <AppShell mapsEnabled={false} quotaExceeded={quotaExceeded} />
+      )}
+    </AuthProvider>
+  );
+}

@@ -1,0 +1,4321 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Activity,
+  BarChart3,
+  Bell,
+  Car,
+  CheckCircle2,
+  ClipboardList,
+  Download,
+  Edit3,
+  Eye,
+  FileText,
+  LifeBuoy,
+  Menu,
+  Percent,
+  QrCode,
+  Search,
+  Settings,
+  ShieldAlert,
+  ShieldCheck,
+  Star,
+  Trash2,
+  UserCheck,
+  Users,
+  Wallet,
+  X,
+} from 'lucide-react';
+import { useAuth } from '../context/AuthContext';
+import { calculateTripCommission, CommissionType, formatINR } from '../lib/commission';
+import { AppPage } from '../types/ridemitra';
+
+type AdminTab =
+  | 'dashboard'
+  | 'verifications'
+  | 'commissions'
+  | 'upi-settings'
+  | 'users'
+  | 'drivers'
+  | 'passengers'
+  | 'rides'
+  | 'bookings'
+  | 'reports'
+  | 'reviews'
+  | 'tickets'
+  | 'notifications'
+  | 'settings'
+  | 'audit';
+
+interface AdminOverview {
+  scope: string;
+  stats: {
+    totalUsers: number;
+    activeDrivers: number;
+    restrictedDrivers: number;
+    pendingVerificationCount: number;
+    pendingDrivers: number;
+    totalPassengers: number;
+    totalRides: number;
+    completedTrips: number;
+    cancelledTrips: number;
+    totalBookingValuePaise: number;
+    totalAdminCommissionPaise: number;
+    collectedCommissionPaise: number;
+    pendingCommissionPaise: number;
+    openSupportTickets: number;
+    liveCommissionPaise: number;
+    demoCommissionPaise: number;
+  };
+  charts: {
+    daily: Array<{ label: string; grossPaise: number; commissionPaise: number }>;
+    weekly: Array<{ label: string; grossPaise: number; commissionPaise: number }>;
+    monthly: Array<{ label: string; grossPaise: number; commissionPaise: number }>;
+  };
+}
+
+interface CommissionManagementData {
+  summary: {
+    totalGeneratedPaise: number;
+    totalCollectedPaise: number;
+    totalPendingPaise: number;
+    cashPaidRidesCount: number;
+    pendingVerificationCount: number;
+    activeDriversCount: number;
+    pendingCommissionDriversCount: number;
+    restrictedDriversCount: number;
+  };
+  drivers: Array<{
+    id: string;
+    profileId: string;
+    fullName: string;
+    email: string;
+    phone: string;
+    city: string;
+    licenseNumber: string;
+    licenseStatus: string;
+    totalTrips: number;
+    accountStatus: string;
+    unpaidCompletedRidesCount: number;
+    pendingCommissionPaise: number;
+    paidCommissionPaise: number;
+    restrictionReason?: string | null;
+    lastPaymentVerifiedAt?: string | null;
+    isDemo: boolean;
+  }>;
+  settlements: Array<{
+    id: string;
+    driverProfileId: string;
+    driverName: string;
+    driverPhone: string;
+    driverEmail: string;
+    driverAccountStatus: string;
+    amountPaise: number;
+    utrNumber: string;
+    screenshotDataUrl: string;
+    rideCount: number;
+    status: string;
+    adminNotes?: string | null;
+    createdAt: string;
+    reviewedAt?: string | null;
+  }>;
+  ledger: Array<{
+    id: string;
+    rideId: string;
+    bookingId: string;
+    originCity: string;
+    destinationCity: string;
+    driverName: string;
+    driverPhone: string;
+    paymentMethod: string;
+    bookingPaymentStatus: string;
+    commissionableAmountPaise: number;
+    driverNetPaise: number;
+    adminCommissionPaise: number;
+    status: string;
+    paymentReference?: string | null;
+    isDemo: boolean;
+    createdAt: string;
+  }>;
+  cashRides: Array<{
+    id: string;
+    rideId: string;
+    originCity: string;
+    destinationCity: string;
+    driverName: string;
+    totalPayablePaise: number;
+    adminCommissionPaise: number;
+    driverNetPaise: number;
+    bookingStatus: string;
+    paymentStatus: string;
+    createdAt: string;
+  }>;
+}
+
+export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => void }) {
+  const { profile, roles, authFetch, showToast } = useAuth();
+  const [activeTab, setActiveTab] = useState<AdminTab>('dashboard');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [scope, setScope] = useState<'live_and_demo' | 'live' | 'demo'>('live_and_demo');
+  const [chartPeriod, setChartPeriod] = useState<'daily' | 'weekly' | 'monthly'>('daily');
+
+  const [overview, setOverview] = useState<AdminOverview | null>(null);
+  const [commMgmt, setCommMgmt] = useState<CommissionManagementData | null>(null);
+  const [users, setUsers] = useState<any[]>([]);
+  const [rides, setRides] = useState<any[]>([]);
+  const [bookings, setBookings] = useState<any[]>([]);
+  const [commSettings, setCommSettings] = useState<any[]>([]);
+  const [reviews, setReviews] = useState<any[]>([]);
+  const [tickets, setTickets] = useState<any[]>([]);
+  const [auditLogs, setAuditLogs] = useState<any[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  // Filters for Commission & Settlement Console
+  const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState('all');
+  const [fromDate, setFromDate] = useState('');
+  const [toDate, setToDate] = useState('');
+
+  // Platform UPI & Bank Settings
+  const [upiId, setUpiId] = useState('');
+  const [accountHolderName, setAccountHolderName] = useState('');
+  const [bankName, setBankName] = useState('');
+  const [bankAccountNumber, setBankAccountNumber] = useState('');
+  const [bankIfsc, setBankIfsc] = useState('');
+  const [paymentInstructions, setPaymentInstructions] = useState('');
+  const [qrPreviewUrl, setQrPreviewUrl] = useState('');
+  const [savingUpi, setSavingUpi] = useState(false);
+
+  // Settlement inspection / review modal
+  const [inspectSettlement, setInspectSettlement] = useState<
+    CommissionManagementData['settlements'][number] | null
+  >(null);
+  const [reviewNotes, setReviewNotes] = useState('');
+  const [reviewingId, setReviewingId] = useState<string | null>(null);
+
+  // Driver ledger modal
+  const [driverLedgerModal, setDriverLedgerModal] = useState<{
+    driver: any;
+    commissions: any[];
+    settlements: any[];
+  } | null>(null);
+
+  // Manual Commission Ledger Status Override modal
+  const [ledgerOverrideItem, setLedgerOverrideItem] = useState<
+    CommissionManagementData['ledger'][number] | null
+  >(null);
+  const [ledgerNewStatus, setLedgerNewStatus] = useState<'pending' | 'paid' | 'reversed'>('paid');
+  const [ledgerRefInput, setLedgerRefInput] = useState('');
+  const [ledgerReason, setLedgerReason] = useState('');
+
+  // Instant Commission Calculator State (10% default)
+  const [calcTripInr, setCalcTripInr] = useState(1000);
+  const [calcType, setCalcType] = useState<CommissionType>('percentage');
+  const [calcFixedInr, setCalcFixedInr] = useState(50);
+  const [calcPercent, setCalcPercent] = useState(10);
+  const [calcMinInr, setCalcMinInr] = useState(0);
+  const [calcMaxInr, setCalcMaxInr] = useState(0);
+
+  // New Commission Rule Form State
+  const [ruleName, setRuleName] = useState('');
+  const [ruleType, setRuleType] = useState<CommissionType>('percentage');
+  const [ruleFixedInr, setRuleFixedInr] = useState(50);
+  const [rulePercent, setRulePercent] = useState(10);
+  const [ruleMinInr, setRuleMinInr] = useState(0);
+  const [ruleMaxInr, setRuleMaxInr] = useState(0);
+  const [ruleDefault, setRuleDefault] = useState(true);
+
+  // Ride Commission Override Modal State
+  const [overrideRide, setOverrideRide] = useState<any | null>(null);
+  const [ovType, setOvType] = useState<'none' | 'fixed' | 'percentage'>('percentage');
+  const [ovFixedInr, setOvFixedInr] = useState(50);
+  const [ovPct, setOvPct] = useState(10);
+
+  // Broadcast notification
+  const [bcTitle, setBcTitle] = useState('');
+  const [bcBody, setBcBody] = useState('');
+
+  // Tab search & filters for Users, Drivers, Rides, Bookings
+  const [userSearch, setUserSearch] = useState('');
+  const [userRoleFilter, setUserRoleFilter] = useState('all');
+  const [driverSearch, setDriverSearch] = useState('');
+  const [driverStatusFilter, setDriverStatusFilter] = useState('all');
+  const [rideSearch, setRideSearch] = useState('');
+  const [rideStatusFilter, setRideStatusFilter] = useState('all');
+  const [bookingSearch, setBookingSearch] = useState('');
+  const [bookingStatusFilter, setBookingStatusFilter] = useState('all');
+
+  // View / Edit / Delete Modals State
+  const [viewUserDetail, setViewUserDetail] = useState<any | null>(null);
+  const [editUserModal, setEditUserModal] = useState<any | null>(null);
+  const [savingUser, setSavingUser] = useState(false);
+
+  const [editDriverModal, setEditDriverModal] = useState<any | null>(null);
+  const [savingDriver, setSavingDriver] = useState(false);
+
+  const [viewRideDetail, setViewRideDetail] = useState<any | null>(null);
+  const [editRideModal, setEditRideModal] = useState<any | null>(null);
+  const [savingRide, setSavingRide] = useState(false);
+
+  const [viewBookingDetail, setViewBookingDetail] = useState<any | null>(null);
+  const [editBookingModal, setEditBookingModal] = useState<any | null>(null);
+  const [savingBooking, setSavingBooking] = useState(false);
+
+  const [editRuleModal, setEditRuleModal] = useState<any | null>(null);
+  const [editReviewModal, setEditReviewModal] = useState<any | null>(null);
+  const [editTicketModal, setEditTicketModal] = useState<any | null>(null);
+
+  const [confirmDelete, setConfirmDelete] = useState<{
+    title: string;
+    message: string;
+    endpoint: string;
+  } | null>(null);
+  const [deleting, setDeleting] = useState(false);
+
+  const isSuperAdmin = roles.includes('super_admin');
+
+  const calcResult = useMemo(() => {
+    return calculateTripCommission(Math.round(calcTripInr * 100), {
+      commissionType: calcType,
+      fixedAmountPaise: Math.round(calcFixedInr * 100),
+      percentageBps: Math.round(calcPercent * 100),
+      minCommissionPaise: calcType === 'percentage' ? Math.round(calcMinInr * 100) : 0,
+      maxCommissionPaise: calcType === 'percentage' ? Math.round(calcMaxInr * 100) : 0,
+    });
+  }, [calcTripInr, calcType, calcFixedInr, calcPercent, calcMinInr, calcMaxInr]);
+
+  const loadAll = useCallback(async () => {
+    if (!profile || !isSuperAdmin) return;
+    setLoading(true);
+    try {
+      const qs = new URLSearchParams({
+        scope,
+        q: searchQuery.trim(),
+        paymentStatus: statusFilter,
+        fromDate,
+        toDate,
+      }).toString();
+
+      const [ovRes, cmRes, paySetRes, uRes, rRes, bRes, cRes, revRes, tRes, aRes] =
+        await Promise.all([
+          authFetch(`/api/admin/overview?scope=${scope}`),
+          authFetch(`/api/admin/commission-management?${qs}`),
+          authFetch('/api/admin/payment-settings'),
+          authFetch('/api/admin/users'),
+          authFetch('/api/admin/rides'),
+          authFetch('/api/admin/bookings'),
+          authFetch('/api/admin/commissions'),
+          authFetch('/api/admin/reviews'),
+          authFetch('/api/admin/support-tickets'),
+          authFetch('/api/admin/audit-logs'),
+        ]);
+
+      if (ovRes.ok) setOverview(await ovRes.json());
+      if (cmRes.ok) setCommMgmt(await cmRes.json());
+      if (paySetRes.ok) {
+        const ps = (await paySetRes.json()).settings;
+        if (ps) {
+          setUpiId(ps.upiId || '');
+          setAccountHolderName(ps.accountHolderName || '');
+          setBankName(ps.bankName || '');
+          setBankAccountNumber(ps.bankAccountNumber || '');
+          setBankIfsc(ps.bankIfsc || '');
+          setPaymentInstructions(ps.paymentInstructions || '');
+          setQrPreviewUrl(ps.qrCodeDataUrl || '');
+        }
+      }
+      if (uRes.ok) setUsers((await uRes.json()).users || []);
+      if (rRes.ok) setRides((await rRes.json()).rides || []);
+      if (bRes.ok) setBookings((await bRes.json()).bookings || []);
+      if (cRes.ok) setCommSettings((await cRes.json()).settings || []);
+      if (revRes.ok) setReviews((await revRes.json()).reviews || []);
+      if (tRes.ok) setTickets((await tRes.json()).tickets || []);
+      if (aRes.ok) setAuditLogs((await aRes.json()).logs || []);
+    } catch (err) {
+      console.error('Admin load error:', err);
+    } finally {
+      setLoading(false);
+    }
+  }, [authFetch, fromDate, isSuperAdmin, profile, scope, searchQuery, statusFilter, toDate]);
+
+  useEffect(() => {
+    loadAll();
+  }, [loadAll]);
+
+  if (!profile || !isSuperAdmin) {
+    return (
+      <div className="max-w-xl mx-auto px-4 py-16 text-center">
+        <div className="bg-white rounded-2xl border border-slate-200 p-8 space-y-4">
+          <ShieldCheck className="w-10 h-10 text-[#14213D] mx-auto" />
+          <h1 className="text-xl font-bold text-[#14213D]">Super Admin Access Restricted</h1>
+          <p className="text-sm text-slate-600">
+            Admin permissions are strictly restricted to authorized RideMitra administrators.
+          </p>
+          <button
+            type="button"
+            onClick={() => onNavigate('home')}
+            className="px-5 py-2.5 rounded-xl bg-[#14213D] text-white text-sm font-semibold cursor-pointer"
+          >
+            Return Home
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const pendingSettlementsCount = (commMgmt?.settlements || []).filter(
+    (s) => s.status === 'payment_verification'
+  ).length;
+
+  const sidebarItems: Array<{
+    id: AdminTab;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+  }> = [
+    { id: 'dashboard', label: 'Dashboard', icon: BarChart3 },
+    {
+      id: 'verifications',
+      label: pendingSettlementsCount > 0 ? `Payment Verification (${pendingSettlementsCount})` : 'Payment Verification',
+      icon: CheckCircle2,
+    },
+    { id: 'commissions', label: 'Commission & Wallet', icon: Wallet },
+    { id: 'upi-settings', label: 'Platform UPI & QR', icon: QrCode },
+    { id: 'drivers', label: 'Drivers & Verification', icon: UserCheck },
+    { id: 'rides', label: 'Ride Management', icon: Car },
+    { id: 'bookings', label: 'Bookings & Cash Rides', icon: ClipboardList },
+    { id: 'reports', label: 'Revenue Reports', icon: FileText },
+    { id: 'users', label: 'Users', icon: Users },
+    { id: 'passengers', label: 'Passengers', icon: Users },
+    { id: 'reviews', label: 'Reviews', icon: Star },
+    { id: 'tickets', label: 'Support Tickets', icon: LifeBuoy },
+    { id: 'notifications', label: 'Notifications', icon: Bell },
+    { id: 'settings', label: 'System Safeguards', icon: Settings },
+    { id: 'audit', label: 'Audit Logs', icon: Activity },
+  ];
+
+  const handleReviewSettlement = async (settlementId: string, action: 'approve' | 'reject') => {
+    setReviewingId(settlementId);
+    try {
+      const res = await authFetch(`/api/admin/settlements/${settlementId}/review`, {
+        method: 'POST',
+        body: JSON.stringify({ action, adminNotes: reviewNotes.trim() }),
+      });
+      const d = await res.json();
+      if (!res.ok) {
+        showToast(d.error || 'Could not process settlement review.', 'error');
+        return;
+      }
+      showToast(
+        action === 'approve'
+          ? 'UPI payment verified! Commission cleared & driver access restored.'
+          : 'Settlement proof rejected. Driver remains notified to resubmit valid proof.',
+        'success'
+      );
+      setInspectSettlement(null);
+      setReviewNotes('');
+      await loadAll();
+    } catch {
+      showToast('Network error reviewing settlement.', 'error');
+    } finally {
+      setReviewingId(null);
+    }
+  };
+
+  const handleDriverAccess = async (driverProfileId: string, action: 'restrict' | 'restore') => {
+    const res = await authFetch(`/api/admin/drivers/${driverProfileId}/access`, {
+      method: 'POST',
+      body: JSON.stringify({
+        action,
+        reason:
+          action === 'restrict'
+            ? 'Suspended from Admin Commission Console'
+            : 'Restored from Admin Commission Console',
+      }),
+    });
+    const d = await res.json();
+    if (res.ok) {
+      showToast(
+        action === 'restrict' ? 'Driver temporarily restricted.' : 'Driver eligibility restored.',
+        'success'
+      );
+      await loadAll();
+    } else {
+      showToast(d.error || 'Failed to update driver access.', 'error');
+    }
+  };
+
+  const handleOpenDriverLedger = async (driverProfileId: string) => {
+    const res = await authFetch(`/api/admin/drivers/${driverProfileId}/ledger`);
+    if (res.ok) {
+      setDriverLedgerModal(await res.json());
+    } else {
+      showToast('Could not load driver commission ledger.', 'error');
+    }
+  };
+
+  const handleSaveLedgerOverride = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!ledgerOverrideItem) return;
+    const res = await authFetch(`/api/admin/commissions/ledger/${ledgerOverrideItem.id}/status`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        status: ledgerNewStatus,
+        paymentReference: ledgerRefInput.trim(),
+        reason: ledgerReason.trim(),
+      }),
+    });
+    const d = await res.json();
+    if (res.ok) {
+      showToast('Commission ledger status updated with audit log.', 'success');
+      setLedgerOverrideItem(null);
+      setLedgerReason('');
+      setLedgerRefInput('');
+      await loadAll();
+    } else {
+      showToast(d.error || 'Failed to update ledger status.', 'error');
+    }
+  };
+
+  const handleSavePlatformUpi = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingUpi(true);
+    try {
+      const res = await authFetch('/api/admin/payment-settings', {
+        method: 'PUT',
+        body: JSON.stringify({
+          upiId,
+          accountHolderName,
+          bankName,
+          bankAccountNumber,
+          bankIfsc,
+          paymentInstructions,
+        }),
+      });
+      const d = await res.json();
+      if (!res.ok) {
+        showToast(d.error || 'Could not save UPI settings.', 'error');
+        return;
+      }
+      setQrPreviewUrl(d.settings.qrCodeDataUrl || '');
+      showToast('Platform UPI ID, QR code & bank details updated.', 'success');
+    } catch {
+      showToast('Network error saving platform UPI settings.', 'error');
+    } finally {
+      setSavingUpi(false);
+    }
+  };
+
+  const handleDownloadAdminCsv = async () => {
+    const qs = new URLSearchParams({
+      scope,
+      q: searchQuery.trim(),
+      paymentStatus: statusFilter,
+      fromDate,
+      toDate,
+    }).toString();
+    const res = await authFetch(`/api/admin/commission-management/export.csv?${qs}`);
+    if (!res.ok) {
+      showToast('Failed to export commission report CSV.', 'error');
+      return;
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'ridemitra-admin-commission-report.csv';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    showToast('Excel-ready CSV report downloaded.', 'success');
+  };
+
+  const handleVerifyDriver = async (driverProfileId: string, status: 'verified' | 'rejected') => {
+    const res = await authFetch(`/api/admin/drivers/${driverProfileId}/verify`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status }),
+    });
+    if (res.ok) {
+      showToast(`Driver verification status updated to ${status}.`, 'success');
+      loadAll();
+    } else {
+      showToast('Failed to update driver verification.', 'error');
+    }
+  };
+
+  const handleCreateRule = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const res = await authFetch('/api/admin/commissions', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: ruleName,
+        commissionType: ruleType,
+        fixedInr: ruleFixedInr,
+        percentage: rulePercent,
+        minCommissionInr: ruleMinInr,
+        maxCommissionInr: ruleMaxInr,
+        setAsDefault: ruleDefault,
+      }),
+    });
+    if (res.ok) {
+      setRuleName('');
+      showToast('Commission rule saved. Existing historical transactions remain unchanged.', 'success');
+      loadAll();
+    } else {
+      const d = await res.json();
+      showToast(d.error || 'Could not save rule.', 'error');
+    }
+  };
+
+  const handleActivateRule = async (id: string) => {
+    const res = await authFetch(`/api/admin/commissions/${id}/activate`, { method: 'PATCH' });
+    if (res.ok) {
+      showToast('Global default commission updated for future bookings.', 'success');
+      loadAll();
+    }
+  };
+
+  const handleSaveOverride = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!overrideRide) return;
+    const res = await authFetch(`/api/admin/rides/${overrideRide.id}/commission-override`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        overrideType: ovType,
+        fixedInr: ovFixedInr,
+        percentage: ovPct,
+      }),
+    });
+    if (res.ok) {
+      showToast('Ride commission override updated.', 'success');
+      setOverrideRide(null);
+      loadAll();
+    } else {
+      showToast('Failed to save override.', 'error');
+    }
+  };
+
+  const handleUpdateTicket = async (ticketId: string, status: string) => {
+    const res = await authFetch(`/api/admin/support-tickets/${ticketId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status }),
+    });
+    if (res.ok) {
+      showToast('Support ticket updated.', 'success');
+      loadAll();
+    }
+  };
+
+  const handleBroadcast = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const res = await authFetch('/api/admin/notifications/broadcast', {
+      method: 'POST',
+      body: JSON.stringify({ title: bcTitle, body: bcBody }),
+    });
+    if (res.ok) {
+      const d = await res.json();
+      setBcTitle('');
+      setBcBody('');
+      showToast(`Broadcast sent to ${d.sentCount} live user(s).`, 'success');
+    }
+  };
+
+  // -------- Admin View / Edit / Approve / Delete Handlers --------
+  const toDatetimeLocal = (iso?: string) => {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    const offsetMs = d.getTimezoneOffset() * 60000;
+    return new Date(d.getTime() - offsetMs).toISOString().slice(0, 16);
+  };
+
+  const handleOpenViewUser = async (profileId: string) => {
+    const res = await authFetch(`/api/admin/users/${profileId}`);
+    if (res.ok) {
+      const d = await res.json();
+      setViewUserDetail(d.user);
+    } else {
+      showToast('Could not load user details.', 'error');
+    }
+  };
+
+  const handleOpenEditUser = (u: any) => {
+    const primaryVeh = u.vehicles?.[0] || null;
+    setEditUserModal({
+      id: u.id,
+      fullName: u.fullName || '',
+      email: u.email || '',
+      phone: u.phone || '',
+      city: u.city || 'Hyderabad',
+      state: u.state || 'Telangana',
+      bio: u.bio || '',
+      emergencyContactName: u.emergencyContactName || '',
+      emergencyContactPhone: u.emergencyContactPhone || '',
+      mobileVerified: Boolean(u.mobileVerified),
+      emailVerified: Boolean(u.emailVerified),
+      isDemo: Boolean(u.isDemo),
+      roles: Array.isArray(u.roles) ? [...u.roles] : ['passenger'],
+      hasDriver: Boolean(u.driverProfile),
+      licenseNumber: u.driverProfile?.licenseNumber || '',
+      licenseStatus: u.driverProfile?.licenseStatus || 'pending',
+      aadhaarLast4: u.driverProfile?.aadhaarLast4 || '',
+      accountStatus: u.driverProfile?.accountStatus || 'active',
+      restrictionReason: u.driverProfile?.restrictionReason || '',
+      vehicleId: primaryVeh?.id || '',
+      makeModel: primaryVeh?.makeModel || '',
+      registrationNumber: primaryVeh?.registrationNumber || '',
+      vehicleType: primaryVeh?.vehicleType || 'sedan',
+      color: primaryVeh?.color || '',
+      seatCapacity: primaryVeh?.seatCapacity || 4,
+      acAvailable: primaryVeh?.acAvailable !== false,
+      verificationStatus: primaryVeh?.verificationStatus || 'pending',
+    });
+  };
+
+  const handleSaveUserEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editUserModal) return;
+    setSavingUser(true);
+    try {
+      const payload: Record<string, unknown> = {
+        fullName: editUserModal.fullName,
+        phone: editUserModal.phone,
+        city: editUserModal.city,
+        state: editUserModal.state,
+        bio: editUserModal.bio,
+        emergencyContactName: editUserModal.emergencyContactName,
+        emergencyContactPhone: editUserModal.emergencyContactPhone,
+        mobileVerified: editUserModal.mobileVerified,
+        emailVerified: editUserModal.emailVerified,
+        isDemo: editUserModal.isDemo,
+        roles: editUserModal.roles,
+      };
+      if (editUserModal.hasDriver || editUserModal.roles.includes('driver')) {
+        payload.driverUpdates = {
+          licenseNumber: editUserModal.licenseNumber,
+          licenseStatus: editUserModal.licenseStatus,
+          aadhaarLast4: editUserModal.aadhaarLast4,
+          accountStatus: editUserModal.accountStatus,
+          restrictionReason: editUserModal.restrictionReason,
+        };
+      }
+      if (editUserModal.vehicleId) {
+        payload.vehicleUpdates = {
+          id: editUserModal.vehicleId,
+          makeModel: editUserModal.makeModel,
+          registrationNumber: editUserModal.registrationNumber,
+          vehicleType: editUserModal.vehicleType,
+          color: editUserModal.color,
+          seatCapacity: Number(editUserModal.seatCapacity),
+          acAvailable: editUserModal.acAvailable,
+          verificationStatus: editUserModal.verificationStatus,
+        };
+      }
+      const res = await authFetch(`/api/admin/users/${editUserModal.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      });
+      const d = await res.json();
+      if (!res.ok) {
+        showToast(d.error || 'Failed to update user.', 'error');
+        return;
+      }
+      showToast('User details updated successfully.', 'success');
+      setEditUserModal(null);
+      await loadAll();
+    } catch {
+      showToast('Network error updating user.', 'error');
+    } finally {
+      setSavingUser(false);
+    }
+  };
+
+  const handleQuickApproveUser = async (u: any) => {
+    const res = await authFetch(`/api/admin/users/${u.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        mobileVerified: true,
+        emailVerified: true,
+        ...(u.driverProfile ? { driverUpdates: { licenseStatus: 'verified' } } : {}),
+        ...(u.vehicles?.[0] ? { vehicleUpdates: { id: u.vehicles[0].id, verificationStatus: 'verified' } } : {}),
+      }),
+    });
+    if (res.ok) {
+      showToast(`${u.fullName} approved & verified.`, 'success');
+      await loadAll();
+    } else {
+      const d = await res.json();
+      showToast(d.error || 'Could not approve user.', 'error');
+    }
+  };
+
+  const handleOpenEditDriver = (u: any) => {
+    const veh = u.vehicles?.[0] || null;
+    setEditDriverModal({
+      driverProfileId: u.driverProfile.id,
+      fullName: u.fullName || '',
+      phone: u.phone || '',
+      city: u.city || 'Hyderabad',
+      licenseNumber: u.driverProfile.licenseNumber || '',
+      licenseStatus: u.driverProfile.licenseStatus || 'pending',
+      aadhaarLast4: u.driverProfile.aadhaarLast4 || '',
+      accountStatus: u.driverProfile.accountStatus || 'active',
+      restrictionReason: u.driverProfile.restrictionReason || '',
+      instantBookDefault: Boolean(u.driverProfile.instantBookDefault),
+      vehicleId: veh?.id || '',
+      makeModel: veh?.makeModel || '',
+      registrationNumber: veh?.registrationNumber || '',
+      vehicleType: veh?.vehicleType || 'sedan',
+      color: veh?.color || '',
+      seatCapacity: veh?.seatCapacity || 4,
+      acAvailable: veh?.acAvailable !== false,
+      verificationStatus: veh?.verificationStatus || 'pending',
+    });
+  };
+
+  const handleSaveDriverEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editDriverModal) return;
+    setSavingDriver(true);
+    try {
+      const res = await authFetch(`/api/admin/drivers/${editDriverModal.driverProfileId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          fullName: editDriverModal.fullName,
+          phone: editDriverModal.phone,
+          city: editDriverModal.city,
+          licenseNumber: editDriverModal.licenseNumber,
+          licenseStatus: editDriverModal.licenseStatus,
+          aadhaarLast4: editDriverModal.aadhaarLast4,
+          accountStatus: editDriverModal.accountStatus,
+          restrictionReason: editDriverModal.restrictionReason,
+          instantBookDefault: editDriverModal.instantBookDefault,
+          vehicle: editDriverModal.vehicleId
+            ? {
+                id: editDriverModal.vehicleId,
+                makeModel: editDriverModal.makeModel,
+                registrationNumber: editDriverModal.registrationNumber,
+                vehicleType: editDriverModal.vehicleType,
+                color: editDriverModal.color,
+                seatCapacity: Number(editDriverModal.seatCapacity),
+                acAvailable: editDriverModal.acAvailable,
+                verificationStatus: editDriverModal.verificationStatus,
+              }
+            : undefined,
+        }),
+      });
+      const d = await res.json();
+      if (!res.ok) {
+        showToast(d.error || 'Failed to update driver.', 'error');
+        return;
+      }
+      showToast('Driver & vehicle details updated.', 'success');
+      setEditDriverModal(null);
+      await loadAll();
+    } catch {
+      showToast('Network error updating driver.', 'error');
+    } finally {
+      setSavingDriver(false);
+    }
+  };
+
+  const handleOpenViewRide = async (rideId: string) => {
+    const res = await authFetch(`/api/admin/rides/${rideId}`);
+    if (res.ok) {
+      const d = await res.json();
+      setViewRideDetail(d.ride);
+    } else {
+      showToast('Could not load trip details.', 'error');
+    }
+  };
+
+  const handleOpenEditRide = (r: any) => {
+    setEditRideModal({
+      id: r.id,
+      originCity: r.originCity || '',
+      originAddress: r.originAddress || '',
+      destinationCity: r.destinationCity || '',
+      destinationAddress: r.destinationAddress || '',
+      departureTime: toDatetimeLocal(r.departureTime),
+      estimatedArrivalTime: toDatetimeLocal(r.estimatedArrivalTime),
+      distanceKm: r.distanceKm || 0,
+      durationMinutes: r.durationMinutes || 0,
+      totalSeats: r.totalSeats || 4,
+      availableSeats: r.availableSeats ?? 3,
+      pricePerSeatInr: Math.round((r.pricePerSeatPaise || 0) / 100),
+      luggageAllowance: r.luggageAllowance || '',
+      musicPreference: r.musicPreference || '',
+      smokingAllowed: Boolean(r.smokingAllowed),
+      petsAllowed: Boolean(r.petsAllowed),
+      womenOnly: Boolean(r.womenOnly),
+      instantBook: Boolean(r.instantBook),
+      instructions: r.instructions || '',
+      status: r.status || 'scheduled',
+      commissionOverrideType: r.commissionOverrideType || 'none',
+      commissionOverrideFixedInr: r.commissionOverrideType === 'fixed' ? Math.round((r.commissionOverrideValue || 0) / 100) : 50,
+      commissionOverridePct: r.commissionOverrideType === 'percentage' ? (r.commissionOverrideValue || 1000) / 100 : 10,
+    });
+  };
+
+  const handleSaveRideEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editRideModal) return;
+    setSavingRide(true);
+    try {
+      const res = await authFetch(`/api/admin/rides/${editRideModal.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          originCity: editRideModal.originCity,
+          originAddress: editRideModal.originAddress,
+          destinationCity: editRideModal.destinationCity,
+          destinationAddress: editRideModal.destinationAddress,
+          departureTime: editRideModal.departureTime ? new Date(editRideModal.departureTime).toISOString() : undefined,
+          estimatedArrivalTime: editRideModal.estimatedArrivalTime
+            ? new Date(editRideModal.estimatedArrivalTime).toISOString()
+            : undefined,
+          distanceKm: Number(editRideModal.distanceKm),
+          durationMinutes: Number(editRideModal.durationMinutes),
+          totalSeats: Number(editRideModal.totalSeats),
+          availableSeats: Number(editRideModal.availableSeats),
+          pricePerSeatInr: Number(editRideModal.pricePerSeatInr),
+          luggageAllowance: editRideModal.luggageAllowance,
+          musicPreference: editRideModal.musicPreference,
+          smokingAllowed: editRideModal.smokingAllowed,
+          petsAllowed: editRideModal.petsAllowed,
+          womenOnly: editRideModal.womenOnly,
+          instantBook: editRideModal.instantBook,
+          instructions: editRideModal.instructions,
+          status: editRideModal.status,
+          commissionOverrideType: editRideModal.commissionOverrideType,
+          commissionOverrideFixedInr: Number(editRideModal.commissionOverrideFixedInr),
+          commissionOverridePct: Number(editRideModal.commissionOverridePct),
+        }),
+      });
+      const d = await res.json();
+      if (!res.ok) {
+        showToast(d.error || 'Failed to update trip.', 'error');
+        return;
+      }
+      showToast('Trip details updated.', 'success');
+      setEditRideModal(null);
+      await loadAll();
+    } catch {
+      showToast('Network error updating trip.', 'error');
+    } finally {
+      setSavingRide(false);
+    }
+  };
+
+  const handleQuickRideStatus = async (rideId: string, status: 'active' | 'completed' | 'cancelled') => {
+    const res = await authFetch(`/api/admin/rides/${rideId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status }),
+    });
+    const d = await res.json();
+    if (res.ok) {
+      showToast(`Trip marked as ${status}.`, 'success');
+      await loadAll();
+    } else {
+      showToast(d.error || 'Failed to update trip status.', 'error');
+    }
+  };
+
+  const handleOpenViewBooking = async (bookingId: string) => {
+    const res = await authFetch(`/api/admin/bookings/${bookingId}`);
+    if (res.ok) {
+      const d = await res.json();
+      setViewBookingDetail(d.booking);
+    } else {
+      showToast('Could not load booking details.', 'error');
+    }
+  };
+
+  const handleOpenEditBooking = (b: any) => {
+    setEditBookingModal({
+      id: b.id,
+      passengerName: b.passengerName || '',
+      originCity: b.originCity || '',
+      destinationCity: b.destinationCity || '',
+      pickupStop: b.pickupStop || '',
+      dropoffStop: b.dropoffStop || '',
+      seatsBooked: b.seatsBooked || 1,
+      paymentMethod: b.paymentMethod || 'cash',
+      bookingStatus: b.bookingStatus || 'requested',
+      paymentStatus: b.paymentStatus || 'cash_pending',
+      cancellationReason: b.cancellationReason || '',
+    });
+  };
+
+  const handleSaveBookingEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editBookingModal) return;
+    setSavingBooking(true);
+    try {
+      const res = await authFetch(`/api/admin/bookings/${editBookingModal.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          pickupStop: editBookingModal.pickupStop,
+          dropoffStop: editBookingModal.dropoffStop,
+          seatsBooked: Number(editBookingModal.seatsBooked),
+          paymentMethod: editBookingModal.paymentMethod,
+          bookingStatus: editBookingModal.bookingStatus,
+          paymentStatus: editBookingModal.paymentStatus,
+          cancellationReason: editBookingModal.cancellationReason,
+        }),
+      });
+      const d = await res.json();
+      if (!res.ok) {
+        showToast(d.error || 'Failed to update booking.', 'error');
+        return;
+      }
+      showToast('Booking updated successfully.', 'success');
+      setEditBookingModal(null);
+      await loadAll();
+    } catch {
+      showToast('Network error updating booking.', 'error');
+    } finally {
+      setSavingBooking(false);
+    }
+  };
+
+  const handleQuickBookingStatus = async (
+    bookingId: string,
+    bookingStatus: 'confirmed' | 'rejected' | 'completed'
+  ) => {
+    const res = await authFetch(`/api/admin/bookings/${bookingId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ bookingStatus }),
+    });
+    const d = await res.json();
+    if (res.ok) {
+      showToast(`Booking ${bookingStatus}.`, 'success');
+      await loadAll();
+    } else {
+      showToast(d.error || 'Failed to update booking.', 'error');
+    }
+  };
+
+  const handleSaveRuleEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editRuleModal) return;
+    const res = await authFetch(`/api/admin/commissions/${editRuleModal.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        name: editRuleModal.name,
+        commissionType: editRuleModal.commissionType,
+        fixedInr: Number(editRuleModal.fixedInr),
+        percentage: Number(editRuleModal.percentage),
+        minCommissionInr: Number(editRuleModal.minInr),
+        maxCommissionInr: Number(editRuleModal.maxInr),
+      }),
+    });
+    const d = await res.json();
+    if (res.ok) {
+      showToast('Commission rule updated.', 'success');
+      setEditRuleModal(null);
+      await loadAll();
+    } else {
+      showToast(d.error || 'Failed to update rule.', 'error');
+    }
+  };
+
+  const handleSaveReviewEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editReviewModal) return;
+    const res = await authFetch(`/api/admin/reviews/${editReviewModal.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        rating: Number(editReviewModal.rating),
+        comment: editReviewModal.comment,
+      }),
+    });
+    const d = await res.json();
+    if (res.ok) {
+      showToast('Review updated & driver rating recalculated.', 'success');
+      setEditReviewModal(null);
+      await loadAll();
+    } else {
+      showToast(d.error || 'Failed to update review.', 'error');
+    }
+  };
+
+  const handleSaveTicketEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editTicketModal) return;
+    const res = await authFetch(`/api/admin/support-tickets/${editTicketModal.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        status: editTicketModal.status,
+        priority: editTicketModal.priority,
+        adminNotes: editTicketModal.adminNotes,
+      }),
+    });
+    const d = await res.json();
+    if (res.ok) {
+      showToast('Support ticket saved.', 'success');
+      setEditTicketModal(null);
+      await loadAll();
+    } else {
+      showToast(d.error || 'Failed to update ticket.', 'error');
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!confirmDelete) return;
+    setDeleting(true);
+    try {
+      const res = await authFetch(confirmDelete.endpoint, { method: 'DELETE' });
+      const d = await res.json();
+      if (!res.ok) {
+        showToast(d.error || 'Delete operation failed.', 'error');
+        return;
+      }
+      showToast('Record deleted permanently.', 'success');
+      setConfirmDelete(null);
+      await loadAll();
+    } catch {
+      showToast('Network error deleting record.', 'error');
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const activeChartSeries = overview?.charts[chartPeriod] || [];
+  const maxGross = Math.max(10000, ...activeChartSeries.map((c) => c.grossPaise));
+  const driversList = users.filter((u) => u.driverProfile);
+  const passengersList = users.filter((u) => u.roles.includes('passenger'));
+
+  const matchesScopeFilter = (isDemo: boolean) => {
+    if (scope === 'live') return !isDemo;
+    if (scope === 'demo') return isDemo;
+    return true;
+  };
+
+  const filteredUsers = (activeTab === 'users' ? users : passengersList).filter((u) => {
+    if (!matchesScopeFilter(Boolean(u.isDemo))) return false;
+    if (userRoleFilter !== 'all' && !u.roles.includes(userRoleFilter)) return false;
+    if (userSearch.trim()) {
+      const q = userSearch.trim().toLowerCase();
+      const hay = `${u.fullName} ${u.email} ${u.phone || ''} ${u.city || ''}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  const filteredDrivers = driversList.filter((u) => {
+    if (!matchesScopeFilter(Boolean(u.isDemo))) return false;
+    if (driverStatusFilter !== 'all') {
+      if (driverStatusFilter === 'temporarily_restricted') {
+        if (u.driverProfile?.accountStatus !== 'temporarily_restricted') return false;
+      } else if (u.driverProfile?.licenseStatus !== driverStatusFilter) {
+        return false;
+      }
+    }
+    if (driverSearch.trim()) {
+      const q = driverSearch.trim().toLowerCase();
+      const veh = u.vehicles?.[0];
+      const hay = `${u.fullName} ${u.email} ${u.phone || ''} ${u.driverProfile?.licenseNumber || ''} ${veh?.makeModel || ''} ${veh?.registrationNumber || ''}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  const filteredRides = rides.filter((r) => {
+    if (!matchesScopeFilter(Boolean(r.isDemo))) return false;
+    if (rideStatusFilter !== 'all' && r.status !== rideStatusFilter) return false;
+    if (rideSearch.trim()) {
+      const q = rideSearch.trim().toLowerCase();
+      const hay = `${r.originCity} ${r.destinationCity} ${r.driverName} ${r.vehicleModel} ${r.regNumber}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  const filteredBookings = bookings.filter((b) => {
+    if (!matchesScopeFilter(Boolean(b.isDemo))) return false;
+    if (bookingStatusFilter !== 'all' && b.bookingStatus !== bookingStatusFilter) return false;
+    if (bookingSearch.trim()) {
+      const q = bookingSearch.trim().toLowerCase();
+      const hay = `${b.passengerName} ${b.originCity} ${b.destinationCity} ${b.bookingStatus} ${b.paymentStatus} ${b.id}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  return (
+    <div className="min-h-[calc(100vh-4rem)] flex bg-[#F8FAFC] pb-20 md:pb-0">
+      {/* Desktop Sidebar */}
+      <aside className="hidden lg:flex flex-col w-64 bg-[#14213D] text-white shrink-0 p-4 space-y-1">
+        <div className="px-3 py-2 text-xs font-semibold text-slate-400">Super Admin Console</div>
+        {sidebarItems.map((item) => {
+          const Icon = item.icon;
+          const active = activeTab === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setActiveTab(item.id)}
+              className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-xs font-semibold transition-colors cursor-pointer text-left ${
+                active
+                  ? 'bg-[#20A66A] text-white'
+                  : 'text-slate-300 hover:bg-white/10 hover:text-white'
+              }`}
+            >
+              <Icon className="w-4 h-4 shrink-0" />
+              <span className="truncate">{item.label}</span>
+            </button>
+          );
+        })}
+      </aside>
+
+      {/* Mobile Drawer */}
+      {mobileMenuOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 lg:hidden flex">
+          <div className="w-64 bg-[#14213D] text-white p-4 space-y-1 overflow-y-auto">
+            <div className="flex items-center justify-between px-2 pb-3">
+              <span className="font-bold text-sm">Admin Menu</span>
+              <button type="button" onClick={() => setMobileMenuOpen(false)} className="p-1">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            {sidebarItems.map((item) => {
+              const Icon = item.icon;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => {
+                    setActiveTab(item.id);
+                    setMobileMenuOpen(false);
+                  }}
+                  className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-xs font-semibold text-left ${
+                    activeTab === item.id ? 'bg-[#20A66A] text-white' : 'text-slate-300'
+                  }`}
+                >
+                  <Icon className="w-4 h-4 shrink-0" />
+                  <span>{item.label}</span>
+                </button>
+              );
+            })}
+          </div>
+          <div className="flex-1" onClick={() => setMobileMenuOpen(false)} />
+        </div>
+      )}
+
+      {/* Main Content */}
+      <main className="flex-1 min-w-0 p-4 sm:p-6 lg:p-8 space-y-6">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              className="lg:hidden p-2 rounded-xl bg-white border border-slate-200 text-[#14213D]"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <div>
+              <h1 className="text-xl sm:text-2xl font-bold text-[#14213D]">
+                {sidebarItems.find((i) => i.id === activeTab)?.label}
+              </h1>
+              <p className="text-xs text-slate-500">
+                RideMitra Revenue-Sharing, Cash Compliance & Manual UPI Verification · INR (₹)
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1 p-1 bg-white border border-slate-200 rounded-xl text-xs self-start">
+            {[
+              { id: 'live_and_demo', label: 'All (Separated)' },
+              { id: 'live', label: 'Live Only' },
+              { id: 'demo', label: 'Demo Only' },
+            ].map((sc) => (
+              <button
+                key={sc.id}
+                type="button"
+                onClick={() => setScope(sc.id as typeof scope)}
+                className={`px-3 py-1.5 rounded-lg font-semibold cursor-pointer ${
+                  scope === sc.id ? 'bg-[#14213D] text-white' : 'text-slate-600 hover:bg-slate-50'
+                }`}
+              >
+                {sc.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Financial Isolation Strip */}
+        {overview && (
+          <div className="bg-white rounded-xl border border-slate-200 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <span className="text-slate-600">
+              Financial Isolation Active: Demo records are flagged (`isDemo=true`) separately from live revenue totals.
+            </span>
+            <div className="flex items-center gap-4 font-mono tabular-nums">
+              <span className="text-[#20A66A] font-semibold">
+                Live Commission: {formatINR(overview.stats.liveCommissionPaise)}
+              </span>
+              <span className="text-slate-500">
+                Demo Commission: {formatINR(overview.stats.demoCommissionPaise)}
+              </span>
+            </div>
+          </div>
+        )}
+
+        {/* TAB: DASHBOARD */}
+        {activeTab === 'dashboard' && overview && (
+          <div className="space-y-6">
+            <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-5 gap-4">
+              {[
+                { label: 'Commission Generated', value: formatINR(overview.stats.totalAdminCommissionPaise), mono: true, highlight: true },
+                { label: 'Commission Collected', value: formatINR(overview.stats.collectedCommissionPaise), mono: true },
+                { label: 'Pending Commission', value: formatINR(overview.stats.pendingCommissionPaise), mono: true },
+                { label: 'Pending Verifications', value: overview.stats.pendingVerificationCount },
+                { label: 'Restricted Drivers', value: overview.stats.restrictedDrivers },
+                { label: 'Active Drivers', value: overview.stats.activeDrivers },
+                { label: 'Completed Trips', value: overview.stats.completedTrips },
+                { label: 'Cancelled Trips', value: overview.stats.cancelledTrips },
+                { label: 'Total Trip Value', value: formatINR(overview.stats.totalBookingValuePaise), mono: true },
+                { label: 'Open Support Tickets', value: overview.stats.openSupportTickets },
+              ].map((stat) => (
+                <div key={stat.label} className="bg-white rounded-2xl border border-slate-200 p-4">
+                  <div className="text-xs font-medium text-slate-500">{stat.label}</div>
+                  <div
+                    className={`text-xl font-extrabold mt-1 tabular-nums ${
+                      stat.mono ? 'font-mono' : ''
+                    } ${stat.highlight ? 'text-[#20A66A]' : 'text-[#14213D]'}`}
+                  >
+                    {stat.value}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {pendingSettlementsCount > 0 && (
+              <div className="rounded-2xl border border-sky-200 bg-sky-50 p-4 flex flex-wrap items-center justify-between gap-3">
+                <div className="text-xs sm:text-sm text-sky-950 font-semibold">
+                  {pendingSettlementsCount} driver UPI commission settlement proof(s) awaiting manual verification.
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('verifications')}
+                  className="px-4 py-2 rounded-xl bg-[#14213D] text-white text-xs font-semibold cursor-pointer"
+                >
+                  Open Verification Queue
+                </button>
+              </div>
+            )}
+
+            {/* Revenue Chart */}
+            <div className="bg-white rounded-2xl border border-slate-200 p-6 space-y-5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-base font-bold text-[#14213D]">Completed Trip Value vs 10% Platform Commission</h2>
+                  <p className="text-xs text-slate-500">Ledger across {scope.replace('_', ' ')}</p>
+                </div>
+                <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg text-xs">
+                  {(['daily', 'weekly', 'monthly'] as const).map((p) => (
+                    <button
+                      key={p}
+                      type="button"
+                      onClick={() => setChartPeriod(p)}
+                      className={`px-3 py-1.5 rounded-md font-semibold capitalize cursor-pointer ${
+                        chartPeriod === p ? 'bg-white text-[#14213D] shadow-sm' : 'text-slate-600'
+                      }`}
+                    >
+                      {p}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-7 gap-3 items-end h-52 pt-4">
+                {activeChartSeries.map((item) => {
+                  const grossH = Math.max(4, Math.round((item.grossPaise / maxGross) * 140));
+                  const commH = Math.max(2, Math.round((item.commissionPaise / maxGross) * 140));
+                  return (
+                    <div key={item.label} className="flex flex-col items-center justify-end h-full gap-1.5">
+                      <div className="text-[10px] font-mono tabular-nums text-slate-500">
+                        {formatINR(item.commissionPaise)}
+                      </div>
+                      <div className="flex items-end gap-1 h-36">
+                        <div
+                          style={{ height: `${grossH}px` }}
+                          title={`Gross: ${formatINR(item.grossPaise)}`}
+                          className="w-3 sm:w-5 rounded-t bg-[#14213D] transition-all"
+                        />
+                        <div
+                          style={{ height: `${commH}px` }}
+                          title={`Commission: ${formatINR(item.commissionPaise)}`}
+                          className="w-3 sm:w-5 rounded-t bg-[#20A66A] transition-all"
+                        />
+                      </div>
+                      <div className="text-[11px] font-medium text-slate-600 truncate max-w-full">
+                        {item.label}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="flex items-center gap-6 text-xs text-slate-600 pt-2 border-t border-slate-100">
+                <span className="inline-flex items-center gap-2">
+                  <span className="w-3 h-3 rounded bg-[#14213D]" /> Completed Trip Gross Value (₹)
+                </span>
+                <span className="inline-flex items-center gap-2">
+                  <span className="w-3 h-3 rounded bg-[#20A66A]" /> 10% Admin Commission (₹)
+                </span>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* TAB: PAYMENT VERIFICATION */}
+        {activeTab === 'verifications' && (() => {
+          const allSettlements = commMgmt?.settlements || [];
+          const pendingPayments = allSettlements.filter((s) => s.status === 'payment_verification');
+          const reviewedPayments = allSettlements.filter((s) => s.status !== 'payment_verification');
+
+          return (
+            <div className="space-y-6">
+              {/* Pending Driver Payments Queue */}
+              <div className="bg-white rounded-2xl border border-slate-200 p-5 sm:p-6 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 className="text-base font-bold text-[#14213D]">
+                      Pending Driver Payments ({pendingPayments.length})
+                    </h2>
+                    <p className="text-xs text-slate-500">
+                      Review each driver&apos;s uploaded UPI payment screenshot and UTR number, then Approve or Reject with a single click.
+                    </p>
+                  </div>
+                </div>
+
+                {pendingPayments.length === 0 ? (
+                  <div className="rounded-xl border border-slate-200 bg-[#F8FAFC] p-6 text-center text-xs text-slate-500">
+                    All pending driver commission payments have been verified.
+                  </div>
+                ) : (
+                  <div className="space-y-4">
+                    {pendingPayments.map((s) => (
+                      <div
+                        key={s.id}
+                        className="rounded-2xl border border-slate-200 bg-[#F8FAFC] p-4 sm:p-5 flex flex-col md:flex-row md:items-center justify-between gap-4"
+                      >
+                        <div className="flex flex-col sm:flex-row items-start gap-4">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setInspectSettlement(s);
+                              setReviewNotes(s.adminNotes || '');
+                            }}
+                            title="Click to enlarge uploaded screenshot"
+                            className="shrink-0 rounded-xl border border-slate-200 bg-white p-1 hover:border-[#20A66A] transition-colors cursor-pointer"
+                          >
+                            <img
+                              src={s.screenshotDataUrl}
+                              alt={`Payment screenshot for UTR ${s.utrNumber}`}
+                              className="w-24 h-24 sm:w-28 sm:h-28 object-cover rounded-lg"
+                            />
+                          </button>
+
+                          <div className="space-y-1.5 text-xs">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-sm font-bold text-[#14213D]">{s.driverName}</span>
+                              <span className="text-slate-500">{s.driverPhone || s.driverEmail}</span>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                              <span>
+                                UTR Number:{' '}
+                                <span className="font-mono font-bold text-[#14213D]">{s.utrNumber}</span>
+                              </span>
+                              <span>
+                                Amount:{' '}
+                                <span className="font-mono tabular-nums font-extrabold text-[#20A66A] text-sm">
+                                  {formatINR(s.amountPaise)}
+                                </span>
+                              </span>
+                              <span>
+                                Unpaid Rides Covered:{' '}
+                                <span className="font-mono font-semibold text-[#14213D]">{s.rideCount}</span>
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-slate-500 tabular-nums">
+                              Submitted:{' '}
+                              {new Date(s.createdAt).toLocaleString('en-IN', {
+                                dateStyle: 'medium',
+                                timeStyle: 'short',
+                              })}{' '}
+                              · Account: <span className="capitalize font-semibold">{s.driverAccountStatus.replace('_', ' ')}</span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setInspectSettlement(s);
+                                setReviewNotes(s.adminNotes || '');
+                              }}
+                              className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#14213D] underline cursor-pointer pt-0.5"
+                            >
+                              <Eye className="w-3.5 h-3.5 text-[#20A66A]" />
+                              Enlarge Screenshot &amp; Add Note
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            disabled={reviewingId === s.id}
+                            onClick={() => handleReviewSettlement(s.id, 'approve')}
+                            className="px-4 py-2.5 rounded-xl bg-[#20A66A] hover:bg-[#1a8d59] disabled:opacity-60 text-white text-xs font-bold cursor-pointer"
+                          >
+                            {reviewingId === s.id ? 'Processing...' : 'Approve'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={reviewingId === s.id}
+                            onClick={() => handleReviewSettlement(s.id, 'reject')}
+                            className="px-4 py-2.5 rounded-xl border border-red-200 bg-white hover:bg-red-50 disabled:opacity-60 text-red-700 text-xs font-bold cursor-pointer"
+                          >
+                            Reject
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Reviewed History */}
+              <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3">
+                <h3 className="text-sm font-bold text-[#14213D]">
+                  Verification History ({reviewedPayments.length})
+                </h3>
+                {reviewedPayments.length === 0 ? (
+                  <p className="text-xs text-slate-500">No reviewed commission settlements yet.</p>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-xs text-left">
+                      <thead>
+                        <tr className="border-b border-slate-200 text-slate-500">
+                          <th className="py-2 pr-4">Driver</th>
+                          <th className="py-2 pr-4">UTR Number</th>
+                          <th className="py-2 pr-4 text-right">Amount</th>
+                          <th className="py-2 pr-4">Screenshot</th>
+                          <th className="py-2 pr-4">Decision</th>
+                          <th className="py-2 pr-4">Admin Notes</th>
+                          <th className="py-2 text-right">Actions</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {reviewedPayments.map((s) => (
+                          <tr key={s.id}>
+                            <td className="py-2.5 pr-4">
+                              <div className="font-semibold text-[#14213D]">{s.driverName}</div>
+                              <div className="text-slate-500">{s.driverPhone || s.driverEmail}</div>
+                            </td>
+                            <td className="py-2.5 pr-4 font-mono font-semibold text-[#14213D]">{s.utrNumber}</td>
+                            <td className="py-2.5 pr-4 text-right font-mono tabular-nums font-bold">
+                              {formatINR(s.amountPaise)}
+                            </td>
+                            <td className="py-2.5 pr-4">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setInspectSettlement(s);
+                                  setReviewNotes(s.adminNotes || '');
+                                }}
+                                className="inline-flex items-center gap-1.5 text-[#14213D] font-semibold underline cursor-pointer"
+                              >
+                                <Eye className="w-3.5 h-3.5 text-[#20A66A]" />
+                                View Screenshot
+                              </button>
+                            </td>
+                            <td className="py-2.5 pr-4 font-semibold capitalize">
+                              <span className={s.status === 'approved' ? 'text-[#20A66A]' : 'text-red-700'}>
+                                {s.status}
+                              </span>
+                            </td>
+                            <td className="py-2.5 pr-4 text-slate-600">{s.adminNotes || '—'}</td>
+                            <td className="py-2.5 text-right">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setConfirmDelete({
+                                    title: 'Delete Settlement Record',
+                                    message: `Delete settlement submission UTR ${s.utrNumber} (${formatINR(s.amountPaise)})?`,
+                                    endpoint: `/api/admin/settlements/${s.id}`,
+                                  })
+                                }
+                                className="px-2 py-1 rounded-lg border border-red-200 text-red-700 font-semibold cursor-pointer inline-flex items-center gap-1"
+                              >
+                                <Trash2 className="w-3 h-3" /> Delete
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        })()}
+
+        {/* TAB: COMMISSION & DRIVER WALLET MANAGEMENT */}
+        {activeTab === 'commissions' && (
+          <div className="space-y-6">
+            {/* Search & Filters + CSV Export */}
+            <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <h2 className="text-base font-bold text-[#14213D]">
+                  Commission Ledger & Driver Compliance Console
+                </h2>
+                <button
+                  type="button"
+                  onClick={handleDownloadAdminCsv}
+                  className="px-4 py-2 rounded-xl bg-[#14213D] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Export Excel CSV
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+                <div className="lg:col-span-2 relative">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-3" />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Search driver name, phone, ride ID, or UTR..."
+                    className="w-full h-10 pl-9 pr-3 rounded-xl border border-slate-200 text-xs"
+                  />
+                </div>
+                <select
+                  value={statusFilter}
+                  onChange={(e) => setStatusFilter(e.target.value)}
+                  className="h-10 px-3 rounded-xl border border-slate-200 bg-white text-xs font-medium"
+                >
+                  <option value="all">All Statuses</option>
+                  <option value="pending">Commission Pending</option>
+                  <option value="payment_verification">Awaiting Verification</option>
+                  <option value="paid">Commission Paid</option>
+                  <option value="temporarily_restricted">Restricted Drivers</option>
+                  <option value="reversed">Reversed / Cancelled</option>
+                </select>
+                <input
+                  type="date"
+                  value={fromDate}
+                  onChange={(e) => setFromDate(e.target.value)}
+                  aria-label="From date"
+                  className="h-10 px-3 rounded-xl border border-slate-200 text-xs"
+                />
+                <input
+                  type="date"
+                  value={toDate}
+                  onChange={(e) => setToDate(e.target.value)}
+                  aria-label="To date"
+                  className="h-10 px-3 rounded-xl border border-slate-200 text-xs"
+                />
+              </div>
+
+              {commMgmt && (
+                <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-3 pt-1">
+                  {[
+                    { label: 'Generated', val: formatINR(commMgmt.summary.totalGeneratedPaise), mono: true },
+                    { label: 'Collected', val: formatINR(commMgmt.summary.totalCollectedPaise), mono: true },
+                    { label: 'Pending Dues', val: formatINR(commMgmt.summary.totalPendingPaise), mono: true },
+                    { label: 'Cash Paid Rides', val: commMgmt.summary.cashPaidRidesCount },
+                    { label: 'Verify Queue', val: commMgmt.summary.pendingVerificationCount },
+                    { label: 'Active Drivers', val: commMgmt.summary.activeDriversCount },
+                    { label: 'With Pending Dues', val: commMgmt.summary.pendingCommissionDriversCount },
+                    { label: 'Restricted Drivers', val: commMgmt.summary.restrictedDriversCount },
+                  ].map((m) => (
+                    <div key={m.label} className="rounded-xl bg-[#F8FAFC] border border-slate-200 p-3">
+                      <div className="text-[11px] text-slate-500 font-medium">{m.label}</div>
+                      <div className={`text-sm font-extrabold text-[#14213D] mt-0.5 ${m.mono ? 'font-mono tabular-nums' : ''}`}>
+                        {m.val}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Driver Compliance & Wallet Table */}
+            {commMgmt && (
+              <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3 overflow-x-auto">
+                <h3 className="text-sm font-bold text-[#14213D]">
+                  Driver Commission Compliance ({commMgmt.drivers.length})
+                </h3>
+                <table className="w-full text-xs text-left">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-slate-500">
+                      <th className="py-2 pr-4">Driver</th>
+                      <th className="py-2 pr-4">Unpaid Rides</th>
+                      <th className="py-2 pr-4 text-right">Pending Due</th>
+                      <th className="py-2 pr-4 text-right">Paid Total</th>
+                      <th className="py-2 pr-4">Account Status</th>
+                      <th className="py-2 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {commMgmt.drivers.map((d) => (
+                      <tr key={d.id}>
+                        <td className="py-2.5 pr-4">
+                          <div className="font-semibold text-[#14213D]">
+                            {d.fullName} {d.isDemo ? '(Demo)' : ''}
+                          </div>
+                          <div className="text-slate-500">{d.phone || d.email} · {d.city}</div>
+                        </td>
+                        <td className="py-2.5 pr-4 font-mono tabular-nums font-bold">
+                          {d.unpaidCompletedRidesCount} / 2
+                        </td>
+                        <td className="py-2.5 pr-4 text-right font-mono tabular-nums font-semibold text-amber-700">
+                          {formatINR(d.pendingCommissionPaise)}
+                        </td>
+                        <td className="py-2.5 pr-4 text-right font-mono tabular-nums text-[#20A66A] font-semibold">
+                          {formatINR(d.paidCommissionPaise)}
+                        </td>
+                        <td className="py-2.5 pr-4 font-semibold capitalize">
+                          <span
+                            className={
+                              d.accountStatus === 'temporarily_restricted'
+                                ? 'text-red-700'
+                                : d.accountStatus === 'payment_verification'
+                                ? 'text-sky-700'
+                                : d.accountStatus === 'payment_pending'
+                                ? 'text-amber-700'
+                                : 'text-[#20A66A]'
+                            }
+                          >
+                            {d.accountStatus.replace('_', ' ')}
+                          </span>
+                        </td>
+                        <td className="py-2.5 text-right whitespace-nowrap space-x-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handleOpenDriverLedger(d.id)}
+                            className="px-2.5 py-1 rounded-lg border border-slate-200 text-[#14213D] font-semibold cursor-pointer"
+                          >
+                            Ledger
+                          </button>
+                          {d.accountStatus !== 'temporarily_restricted' ? (
+                            <button
+                              type="button"
+                              onClick={() => handleDriverAccess(d.id, 'restrict')}
+                              className="px-2.5 py-1 rounded-lg border border-red-200 text-red-700 font-semibold cursor-pointer"
+                            >
+                              Restrict
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => handleDriverAccess(d.id, 'restore')}
+                              className="px-2.5 py-1 rounded-lg bg-[#20A66A] text-white font-semibold cursor-pointer"
+                            >
+                              Restore
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {/* Detailed Per-Ride Commission Ledger */}
+            {commMgmt && (
+              <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3 overflow-x-auto">
+                <h3 className="text-sm font-bold text-[#14213D]">
+                  Per-Ride Commission Ledger ({commMgmt.ledger.length})
+                </h3>
+                <table className="w-full text-xs text-left">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-slate-500">
+                      <th className="py-2 pr-4">Driver</th>
+                      <th className="py-2 pr-4">Corridor & Ride ID</th>
+                      <th className="py-2 pr-4">Passenger Payment</th>
+                      <th className="py-2 pr-4 text-right">Trip Value</th>
+                      <th className="py-2 pr-4 text-right">Driver (90%)</th>
+                      <th className="py-2 pr-4 text-right">Commission (10%)</th>
+                      <th className="py-2 pr-4">Status / UTR</th>
+                      <th className="py-2 text-right">Override</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {commMgmt.ledger.map((c) => (
+                      <tr key={c.id}>
+                        <td className="py-2.5 pr-4">
+                          <div className="font-semibold text-[#14213D]">{c.driverName}</div>
+                          <div className="text-slate-500">{c.driverPhone}</div>
+                        </td>
+                        <td className="py-2.5 pr-4">
+                          <div>
+                            {c.originCity} → {c.destinationCity} {c.isDemo ? '(Demo)' : ''}
+                          </div>
+                          <div className="font-mono text-[10px] text-slate-400">{c.rideId.slice(0, 8)}</div>
+                        </td>
+                        <td className="py-2.5 pr-4 capitalize">
+                          {c.paymentMethod} ({c.bookingPaymentStatus.replace('_', ' ')})
+                        </td>
+                        <td className="py-2.5 pr-4 text-right font-mono tabular-nums">
+                          {formatINR(c.commissionableAmountPaise)}
+                        </td>
+                        <td className="py-2.5 pr-4 text-right font-mono tabular-nums">
+                          {formatINR(c.driverNetPaise)}
+                        </td>
+                        <td className="py-2.5 pr-4 text-right font-mono tabular-nums font-bold text-[#20A66A]">
+                          {formatINR(c.adminCommissionPaise)}
+                        </td>
+                        <td className="py-2.5 pr-4">
+                          <div className="capitalize font-semibold">{c.status.replace('_', ' ')}</div>
+                          {c.paymentReference && (
+                            <div className="font-mono text-[10px] text-slate-500">{c.paymentReference}</div>
+                          )}
+                        </td>
+                        <td className="py-2.5 text-right">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setLedgerOverrideItem(c);
+                              setLedgerNewStatus(
+                                c.status === 'paid' ? 'paid' : c.status === 'reversed' ? 'reversed' : 'paid'
+                              );
+                              setLedgerRefInput(c.paymentReference || '');
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-[#14213D] text-white font-semibold cursor-pointer"
+                          >
+                            Modify Status
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {/* Instant Commission Calculator + Global Rule Editor */}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+              <div className="lg:col-span-5 bg-white rounded-2xl border border-slate-200 p-6 space-y-4">
+                <h2 className="text-base font-bold text-[#14213D]">Instant Commission Simulator</h2>
+                <p className="text-xs text-slate-500">
+                  Preview INR splits for completed rides (standard plan is 10% platform commission / 90% driver earnings).
+                </p>
+
+                <div className="space-y-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1">
+                      Completed Trip Fare (₹)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={calcTripInr}
+                      onChange={(e) => setCalcTripInr(Number(e.target.value))}
+                      className="w-full h-11 px-3 rounded-xl border border-slate-200 font-mono tabular-nums text-sm"
+                    />
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setCalcType('percentage')}
+                      className={`py-2 rounded-xl border text-xs font-semibold cursor-pointer ${
+                        calcType === 'percentage' ? 'border-[#20A66A] bg-[#20A66A]/10 text-[#14213D]' : 'border-slate-200'
+                      }`}
+                    >
+                      Percentage (%)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCalcType('fixed')}
+                      className={`py-2 rounded-xl border text-xs font-semibold cursor-pointer ${
+                        calcType === 'fixed' ? 'border-[#20A66A] bg-[#20A66A]/10 text-[#14213D]' : 'border-slate-200'
+                      }`}
+                    >
+                      Fixed Fee (₹)
+                    </button>
+                  </div>
+
+                  {calcType === 'fixed' ? (
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-600 mb-1">Fixed Commission (₹)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={calcFixedInr}
+                        onChange={(e) => setCalcFixedInr(Number(e.target.value))}
+                        className="w-full h-11 px-3 rounded-xl border border-slate-200 font-mono tabular-nums text-sm"
+                      />
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-3 gap-2">
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-600 mb-1">Rate (%)</label>
+                        <input
+                          type="number"
+                          min={0}
+                          max={50}
+                          step={0.5}
+                          value={calcPercent}
+                          onChange={(e) => setCalcPercent(Number(e.target.value))}
+                          className="w-full h-10 px-2.5 rounded-xl border border-slate-200 font-mono tabular-nums text-sm"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-600 mb-1">Min (₹)</label>
+                        <input
+                          type="number"
+                          min={0}
+                          value={calcMinInr}
+                          onChange={(e) => setCalcMinInr(Number(e.target.value))}
+                          className="w-full h-10 px-2.5 rounded-xl border border-slate-200 font-mono tabular-nums text-sm"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-600 mb-1">Max (₹)</label>
+                        <input
+                          type="number"
+                          min={0}
+                          value={calcMaxInr}
+                          onChange={(e) => setCalcMaxInr(Number(e.target.value))}
+                          className="w-full h-10 px-2.5 rounded-xl border border-slate-200 font-mono tabular-nums text-sm"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <div className="rounded-xl bg-[#14213D] text-white p-4 space-y-2 text-sm">
+                  <div className="flex justify-between">
+                    <span className="text-slate-300">Total Trip Amount</span>
+                    <span className="font-mono tabular-nums font-bold">
+                      {formatINR(calcResult.commissionableAmountPaise)}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-300">Platform Commission ({calcResult.effectivePercent}%)</span>
+                    <span className="font-mono tabular-nums font-bold text-[#FFB703]">
+                      {formatINR(calcResult.adminCommissionPaise)}
+                    </span>
+                  </div>
+                  <div className="flex justify-between pt-2 border-t border-white/15">
+                    <span className="text-slate-200 font-semibold">Driver Earnings</span>
+                    <span className="font-mono tabular-nums font-bold text-[#20A66A]">
+                      {formatINR(calcResult.driverNetPaise)}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <form
+                onSubmit={handleCreateRule}
+                className="lg:col-span-7 bg-white rounded-2xl border border-slate-200 p-6 space-y-4"
+              >
+                <h2 className="text-base font-bold text-[#14213D]">Global Commission Plans</h2>
+                <p className="text-xs text-slate-500">
+                  Saved historical trip commission entries remain immutable when activating a new plan.
+                </p>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1">Plan Name</label>
+                    <input
+                      type="text"
+                      required
+                      value={ruleName}
+                      onChange={(e) => setRuleName(e.target.value)}
+                      placeholder="e.g. Standard 10% Commission Plan"
+                      className="w-full h-11 px-3 rounded-xl border border-slate-200 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1">Type</label>
+                    <select
+                      value={ruleType}
+                      onChange={(e) => setRuleType(e.target.value as CommissionType)}
+                      className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-white text-sm"
+                    >
+                      <option value="percentage">Percentage (%)</option>
+                      <option value="fixed">Fixed Amount (₹)</option>
+                    </select>
+                  </div>
+                  {ruleType === 'fixed' ? (
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-600 mb-1">Fixed Fee (₹)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={ruleFixedInr}
+                        onChange={(e) => setRuleFixedInr(Number(e.target.value))}
+                        className="w-full h-11 px-3 rounded-xl border border-slate-200 font-mono text-sm"
+                      />
+                    </div>
+                  ) : (
+                    <>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-600 mb-1">Percentage (%)</label>
+                        <input
+                          type="number"
+                          min={0}
+                          max={50}
+                          step={0.5}
+                          value={rulePercent}
+                          onChange={(e) => setRulePercent(Number(e.target.value))}
+                          className="w-full h-11 px-3 rounded-xl border border-slate-200 font-mono text-sm"
+                        />
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-600 mb-1">Min (₹)</label>
+                          <input
+                            type="number"
+                            min={0}
+                            value={ruleMinInr}
+                            onChange={(e) => setRuleMinInr(Number(e.target.value))}
+                            className="w-full h-11 px-3 rounded-xl border border-slate-200 font-mono text-sm"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-600 mb-1">Max (₹)</label>
+                          <input
+                            type="number"
+                            min={0}
+                            value={ruleMaxInr}
+                            onChange={(e) => setRuleMaxInr(Number(e.target.value))}
+                            className="w-full h-11 px-3 rounded-xl border border-slate-200 font-mono text-sm"
+                          />
+                        </div>
+                      </div>
+                    </>
+                  )}
+                </div>
+
+                <label className="flex items-center gap-2 text-xs font-semibold text-[#14213D] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={ruleDefault}
+                    onChange={(e) => setRuleDefault(e.target.checked)}
+                    className="accent-[#20A66A] w-4 h-4"
+                  />
+                  <span>Activate immediately as Global Default</span>
+                </label>
+
+                <button
+                  type="submit"
+                  className="px-5 py-2.5 rounded-xl bg-[#20A66A] hover:bg-[#1a8d59] text-white text-sm font-semibold cursor-pointer"
+                >
+                  Save Commission Rule
+                </button>
+
+                <div className="pt-3 border-t border-slate-100 space-y-2">
+                  {commSettings.map((cs) => (
+                    <div key={cs.id} className="flex flex-wrap items-center justify-between gap-2 text-xs py-1">
+                      <div>
+                        <span className="font-semibold text-[#14213D]">{cs.name}</span> ·{' '}
+                        <span className="font-mono">
+                          {cs.commissionType === 'fixed'
+                            ? formatINR(cs.fixedAmountPaise)
+                            : `${(cs.percentageBps / 100).toFixed(1)}%`}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        {cs.isDefault ? (
+                          <span className="text-[#20A66A] font-semibold mr-1">Active Default</span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => handleActivateRule(cs.id)}
+                            className="px-2.5 py-1 rounded-lg bg-[#14213D] text-white font-semibold cursor-pointer"
+                          >
+                            Activate
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setEditRuleModal({
+                              id: cs.id,
+                              name: cs.name,
+                              commissionType: cs.commissionType,
+                              fixedInr: Math.round((cs.fixedAmountPaise || 0) / 100),
+                              percentage: (cs.percentageBps || 0) / 100,
+                              minInr: Math.round((cs.minCommissionPaise || 0) / 100),
+                              maxInr: Math.round((cs.maxCommissionPaise || 0) / 100),
+                            })
+                          }
+                          className="px-2 py-1 rounded-lg border border-slate-200 text-[#14213D] font-semibold cursor-pointer"
+                        >
+                          Edit
+                        </button>
+                        {!cs.isDefault && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setConfirmDelete({
+                                title: 'Delete Commission Rule',
+                                message: `Delete commission plan "${cs.name}"?`,
+                                endpoint: `/api/admin/commissions/${cs.id}`,
+                              })
+                            }
+                            className="px-2 py-1 rounded-lg border border-red-200 text-red-700 font-semibold cursor-pointer"
+                          >
+                            Delete
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </form>
+            </div>
+          </div>
+        )}
+
+        {/* TAB: PLATFORM UPI & QR SETTINGS */}
+        {activeTab === 'upi-settings' && (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+            <form
+              onSubmit={handleSavePlatformUpi}
+              className="lg:col-span-7 bg-white rounded-2xl border border-slate-200 p-6 space-y-4"
+            >
+              <h2 className="text-base font-bold text-[#14213D]">Platform Commission UPI & Bank Configuration</h2>
+              <p className="text-xs text-slate-500">
+                Drivers use this UPI ID, QR code, and bank fallback inside their Commission Wallet modal when settling pending dues.
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">Platform UPI ID *</label>
+                  <input
+                    type="text"
+                    required
+                    value={upiId}
+                    onChange={(e) => setUpiId(e.target.value)}
+                    placeholder="ridemitra@upi"
+                    className="w-full h-11 px-3 rounded-xl border border-slate-200 font-mono text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">Account Holder Name *</label>
+                  <input
+                    type="text"
+                    required
+                    value={accountHolderName}
+                    onChange={(e) => setAccountHolderName(e.target.value)}
+                    className="w-full h-11 px-3 rounded-xl border border-slate-200 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">Bank Name (Optional)</label>
+                  <input
+                    type="text"
+                    value={bankName}
+                    onChange={(e) => setBankName(e.target.value)}
+                    className="w-full h-11 px-3 rounded-xl border border-slate-200 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">Bank Account Number</label>
+                  <input
+                    type="text"
+                    value={bankAccountNumber}
+                    onChange={(e) => setBankAccountNumber(e.target.value)}
+                    className="w-full h-11 px-3 rounded-xl border border-slate-200 font-mono text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">Bank IFSC</label>
+                  <input
+                    type="text"
+                    value={bankIfsc}
+                    onChange={(e) => setBankIfsc(e.target.value.toUpperCase())}
+                    className="w-full h-11 px-3 rounded-xl border border-slate-200 font-mono text-sm"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">Driver Payment Instructions</label>
+                <textarea
+                  rows={3}
+                  value={paymentInstructions}
+                  onChange={(e) => setPaymentInstructions(e.target.value)}
+                  className="w-full p-3 rounded-xl border border-slate-200 text-sm"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={savingUpi}
+                className="px-5 py-2.5 rounded-xl bg-[#20A66A] hover:bg-[#1a8d59] disabled:opacity-60 text-white text-sm font-semibold cursor-pointer"
+              >
+                {savingUpi ? 'Updating UPI QR...' : 'Save UPI & Regenerate QR'}
+              </button>
+            </form>
+
+            <div className="lg:col-span-5 bg-white rounded-2xl border border-slate-200 p-6 flex flex-col items-center justify-center text-center space-y-3">
+              <div className="text-sm font-bold text-[#14213D]">Live Platform UPI QR Preview</div>
+              {qrPreviewUrl ? (
+                <img
+                  src={qrPreviewUrl}
+                  alt="Platform UPI QR Code"
+                  className="w-52 h-52 rounded-xl border border-slate-200 p-2 bg-white"
+                />
+              ) : (
+                <div className="w-52 h-52 rounded-xl border border-dashed border-slate-300 flex items-center justify-center text-xs text-slate-400">
+                  Save UPI ID to generate QR
+                </div>
+              )}
+              <div className="font-mono font-bold text-sm text-[#14213D]">{upiId}</div>
+              <div className="text-xs text-slate-500">{accountHolderName}</div>
+            </div>
+          </div>
+        )}
+
+        {/* TAB: DRIVERS VERIFICATION & MANAGEMENT */}
+        {activeTab === 'drivers' && (
+          <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <h2 className="text-base font-bold text-[#14213D]">
+                Drivers &amp; Vehicles ({filteredDrivers.length})
+              </h2>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-3" />
+                  <input
+                    type="text"
+                    value={driverSearch}
+                    onChange={(e) => setDriverSearch(e.target.value)}
+                    placeholder="Search driver, licence, plate..."
+                    className="h-9 pl-8 pr-3 rounded-xl border border-slate-200 text-xs w-56"
+                  />
+                </div>
+                <select
+                  value={driverStatusFilter}
+                  onChange={(e) => setDriverStatusFilter(e.target.value)}
+                  className="h-9 px-3 rounded-xl border border-slate-200 bg-white text-xs font-medium"
+                >
+                  <option value="all">All Statuses</option>
+                  <option value="pending">Pending Verification</option>
+                  <option value="verified">Verified</option>
+                  <option value="rejected">Rejected</option>
+                  <option value="temporarily_restricted">Restricted</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs text-left">
+                <thead>
+                  <tr className="border-b border-slate-200 text-slate-500">
+                    <th className="py-2 pr-4">Driver</th>
+                    <th className="py-2 pr-4">Licence</th>
+                    <th className="py-2 pr-4">Vehicle</th>
+                    <th className="py-2 pr-4">Trips / Rating</th>
+                    <th className="py-2 pr-4">Verification</th>
+                    <th className="py-2 pr-4">Wallet Status</th>
+                    <th className="py-2 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {filteredDrivers.map((u) => (
+                    <tr key={u.id}>
+                      <td className="py-3 pr-4">
+                        <div className="font-semibold text-[#14213D]">{u.fullName}</div>
+                        <div className="text-slate-500">{u.city} · {u.phone || u.email}</div>
+                      </td>
+                      <td className="py-3 pr-4 font-mono">{u.driverProfile?.licenseNumber}</td>
+                      <td className="py-3 pr-4">
+                        {u.vehicles?.[0] ? `${u.vehicles[0].makeModel} (${u.vehicles[0].registrationNumber})` : '—'}
+                      </td>
+                      <td className="py-3 pr-4 font-mono tabular-nums">
+                        {u.driverProfile?.totalTrips} trips · {(u.driverProfile?.ratingAvg / 100).toFixed(2)}★
+                      </td>
+                      <td className="py-3 pr-4 capitalize font-semibold">
+                        <span
+                          className={
+                            u.driverProfile?.licenseStatus === 'verified'
+                              ? 'text-[#20A66A]'
+                              : u.driverProfile?.licenseStatus === 'rejected'
+                              ? 'text-red-600'
+                              : 'text-amber-600'
+                          }
+                        >
+                          {u.driverProfile?.licenseStatus}
+                        </span>
+                      </td>
+                      <td className="py-3 pr-4 capitalize font-semibold">
+                        {(u.driverProfile?.accountStatus || 'active').replace('_', ' ')}
+                      </td>
+                      <td className="py-3 text-right space-x-1.5 whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => handleOpenDriverLedger(u.driverProfile.id)}
+                          className="px-2.5 py-1 rounded-lg border border-slate-200 text-[#14213D] font-semibold cursor-pointer inline-flex items-center gap-1"
+                        >
+                          <Eye className="w-3 h-3" /> View
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleOpenEditDriver(u)}
+                          className="px-2.5 py-1 rounded-lg border border-slate-200 text-[#14213D] font-semibold cursor-pointer inline-flex items-center gap-1"
+                        >
+                          <Edit3 className="w-3 h-3" /> Edit
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleVerifyDriver(u.driverProfile.id, 'verified')}
+                          className="px-2.5 py-1 rounded-lg bg-[#20A66A] text-white font-semibold cursor-pointer"
+                        >
+                          Approve
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleVerifyDriver(u.driverProfile.id, 'rejected')}
+                          className="px-2.5 py-1 rounded-lg border border-amber-200 text-amber-800 font-semibold cursor-pointer"
+                        >
+                          Reject
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setConfirmDelete({
+                              title: 'Delete Driver Profile',
+                              message: `Remove driver profile, vehicles, and published rides for ${u.fullName}? Their passenger account will remain.`,
+                              endpoint: `/api/admin/drivers/${u.driverProfile.id}`,
+                            })
+                          }
+                          className="px-2.5 py-1 rounded-lg border border-red-200 text-red-700 font-semibold cursor-pointer inline-flex items-center gap-1"
+                        >
+                          <Trash2 className="w-3 h-3" /> Delete
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                  {filteredDrivers.length === 0 && (
+                    <tr>
+                      <td colSpan={7} className="py-6 text-center text-slate-500">
+                        No drivers match the current filter.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {/* TAB: RIDE MANAGEMENT (VIEW, EDIT, APPROVE/COMPLETE/CANCEL, DELETE) */}
+        {activeTab === 'rides' && (
+          <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <h2 className="text-base font-bold text-[#14213D]">
+                Trips &amp; Ride Management ({filteredRides.length})
+              </h2>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-3" />
+                  <input
+                    type="text"
+                    value={rideSearch}
+                    onChange={(e) => setRideSearch(e.target.value)}
+                    placeholder="Search corridor, driver, plate..."
+                    className="h-9 pl-8 pr-3 rounded-xl border border-slate-200 text-xs w-56"
+                  />
+                </div>
+                <select
+                  value={rideStatusFilter}
+                  onChange={(e) => setRideStatusFilter(e.target.value)}
+                  className="h-9 px-3 rounded-xl border border-slate-200 bg-white text-xs font-medium"
+                >
+                  <option value="all">All Statuses</option>
+                  <option value="scheduled">Scheduled</option>
+                  <option value="active">Active</option>
+                  <option value="completed">Completed</option>
+                  <option value="cancelled">Cancelled</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs text-left">
+                <thead>
+                  <tr className="border-b border-slate-200 text-slate-500">
+                    <th className="py-2 pr-4">Route &amp; Departure</th>
+                    <th className="py-2 pr-4">Driver &amp; Vehicle</th>
+                    <th className="py-2 pr-4">Seats</th>
+                    <th className="py-2 pr-4">Seat Price</th>
+                    <th className="py-2 pr-4">Commission Rule</th>
+                    <th className="py-2 pr-4">Status</th>
+                    <th className="py-2 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {filteredRides.map((r) => (
+                    <tr key={r.id}>
+                      <td className="py-3 pr-4">
+                        <div className="font-semibold text-[#14213D]">
+                          {r.originCity} → {r.destinationCity}
+                        </div>
+                        <div className="text-[11px] text-slate-500 tabular-nums">
+                          {new Date(r.departureTime).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })}
+                        </div>
+                      </td>
+                      <td className="py-3 pr-4">
+                        <div className="font-medium text-[#14213D]">{r.driverName}</div>
+                        <div className="text-slate-500">{r.vehicleModel} ({r.regNumber})</div>
+                      </td>
+                      <td className="py-3 pr-4 font-mono tabular-nums">
+                        {r.availableSeats}/{r.totalSeats}
+                      </td>
+                      <td className="py-3 pr-4 font-mono tabular-nums font-semibold">{formatINR(r.pricePerSeatPaise)}</td>
+                      <td className="py-3 pr-4 font-mono tabular-nums">
+                        {r.commissionOverrideType
+                          ? r.commissionOverrideType === 'fixed'
+                            ? `Override: ${formatINR(r.commissionOverrideValue)} fixed`
+                            : `Override: ${(r.commissionOverrideValue / 100).toFixed(1)}%`
+                          : 'Global (10%)'}
+                      </td>
+                      <td className="py-3 pr-4 capitalize font-semibold">
+                        <span
+                          className={
+                            r.status === 'completed'
+                              ? 'text-[#20A66A]'
+                              : r.status === 'cancelled'
+                              ? 'text-red-600'
+                              : r.status === 'active'
+                              ? 'text-sky-700'
+                              : 'text-[#14213D]'
+                          }
+                        >
+                          {r.status}
+                        </span>
+                      </td>
+                      <td className="py-3 text-right space-x-1.5 whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => handleOpenViewRide(r.id)}
+                          className="px-2.5 py-1 rounded-lg border border-slate-200 text-[#14213D] font-semibold cursor-pointer inline-flex items-center gap-1"
+                        >
+                          <Eye className="w-3 h-3" /> View
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleOpenEditRide(r)}
+                          className="px-2.5 py-1 rounded-lg bg-[#14213D] text-white font-semibold cursor-pointer inline-flex items-center gap-1"
+                        >
+                          <Edit3 className="w-3 h-3" /> Edit
+                        </button>
+                        {r.status === 'scheduled' && (
+                          <button
+                            type="button"
+                            onClick={() => handleQuickRideStatus(r.id, 'active')}
+                            className="px-2.5 py-1 rounded-lg bg-[#20A66A] text-white font-semibold cursor-pointer"
+                          >
+                            Approve/Activate
+                          </button>
+                        )}
+                        {(r.status === 'scheduled' || r.status === 'active') && (
+                          <button
+                            type="button"
+                            onClick={() => handleQuickRideStatus(r.id, 'completed')}
+                            className="px-2.5 py-1 rounded-lg border border-[#20A66A] text-[#20A66A] font-semibold cursor-pointer"
+                          >
+                            Complete
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setConfirmDelete({
+                              title: 'Delete Trip',
+                              message: `Permanently delete trip ${r.originCity} → ${r.destinationCity} and its associated bookings/commissions?`,
+                              endpoint: `/api/admin/rides/${r.id}`,
+                            })
+                          }
+                          className="px-2.5 py-1 rounded-lg border border-red-200 text-red-700 font-semibold cursor-pointer inline-flex items-center gap-1"
+                        >
+                          <Trash2 className="w-3 h-3" /> Delete
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                  {filteredRides.length === 0 && (
+                    <tr>
+                      <td colSpan={7} className="py-6 text-center text-slate-500">
+                        No trips match the current filter.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {/* TAB: BOOKINGS & CASH RIDES */}
+        {(activeTab === 'bookings' || activeTab === 'reports') && (
+          <div className="space-y-6">
+            {activeTab === 'reports' && commMgmt && (
+              <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3 overflow-x-auto">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-sm font-bold text-[#14213D]">
+                    Cash Payment Rides ({commMgmt.cashRides.length})
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={handleDownloadAdminCsv}
+                    className="px-3.5 py-1.5 rounded-lg bg-[#14213D] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" /> Export Report CSV
+                  </button>
+                </div>
+                <table className="w-full text-xs text-left">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-slate-500">
+                      <th className="py-2 pr-4">Corridor</th>
+                      <th className="py-2 pr-4">Driver</th>
+                      <th className="py-2 pr-4 text-right">Cash Paid</th>
+                      <th className="py-2 pr-4 text-right">Driver Net (90%)</th>
+                      <th className="py-2 pr-4 text-right">Platform Fee (10%)</th>
+                      <th className="py-2">Payment Status</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {commMgmt.cashRides.map((cr) => (
+                      <tr key={cr.id}>
+                        <td className="py-2.5 pr-4 font-semibold text-[#14213D]">
+                          {cr.originCity} → {cr.destinationCity}
+                        </td>
+                        <td className="py-2.5 pr-4">{cr.driverName}</td>
+                        <td className="py-2.5 pr-4 text-right font-mono tabular-nums">
+                          {formatINR(cr.totalPayablePaise)}
+                        </td>
+                        <td className="py-2.5 pr-4 text-right font-mono tabular-nums text-[#20A66A]">
+                          {formatINR(cr.driverNetPaise)}
+                        </td>
+                        <td className="py-2.5 pr-4 text-right font-mono tabular-nums font-bold">
+                          {formatINR(cr.adminCommissionPaise)}
+                        </td>
+                        <td className="py-2.5 capitalize font-semibold">
+                          {cr.paymentStatus.replace('_', ' ')} ({cr.bookingStatus})
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <h3 className="text-sm font-bold text-[#14213D]">
+                  All Bookings ({filteredBookings.length})
+                </h3>
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-3" />
+                    <input
+                      type="text"
+                      value={bookingSearch}
+                      onChange={(e) => setBookingSearch(e.target.value)}
+                      placeholder="Search passenger, corridor..."
+                      className="h-9 pl-8 pr-3 rounded-xl border border-slate-200 text-xs w-52"
+                    />
+                  </div>
+                  <select
+                    value={bookingStatusFilter}
+                    onChange={(e) => setBookingStatusFilter(e.target.value)}
+                    className="h-9 px-3 rounded-xl border border-slate-200 bg-white text-xs font-medium"
+                  >
+                    <option value="all">All Statuses</option>
+                    <option value="requested">Requested</option>
+                    <option value="confirmed">Confirmed</option>
+                    <option value="completed">Completed</option>
+                    <option value="rejected">Rejected</option>
+                    <option value="cancelled">Cancelled</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs text-left">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-slate-500">
+                      <th className="py-2 pr-4">Passenger</th>
+                      <th className="py-2 pr-4">Corridor</th>
+                      <th className="py-2 pr-4">Seats</th>
+                      <th className="py-2 pr-4 text-right">Total</th>
+                      <th className="py-2 pr-4 text-right">Commission</th>
+                      <th className="py-2 pr-4 text-right">Driver Net</th>
+                      <th className="py-2 pr-4">Status</th>
+                      <th className="py-2 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {filteredBookings.map((b) => (
+                      <tr key={b.id}>
+                        <td className="py-2.5 pr-4">
+                          <div className="font-semibold text-[#14213D]">{b.passengerName}</div>
+                          <div className="text-[11px] text-slate-500">{b.passengerPhone || b.passengerEmail}</div>
+                        </td>
+                        <td className="py-2.5 pr-4">
+                          {b.originCity} → {b.destinationCity}
+                        </td>
+                        <td className="py-2.5 pr-4 font-mono tabular-nums">{b.seatsBooked}</td>
+                        <td className="py-2.5 pr-4 text-right font-mono tabular-nums">{formatINR(b.totalPayablePaise)}</td>
+                        <td className="py-2.5 pr-4 text-right font-mono tabular-nums text-[#20A66A] font-semibold">
+                          {formatINR(b.adminCommissionPaise)}
+                        </td>
+                        <td className="py-2.5 pr-4 text-right font-mono tabular-nums">{formatINR(b.driverNetPaise)}</td>
+                        <td className="py-2.5 pr-4 capitalize">
+                          <span className="font-semibold">{b.bookingStatus}</span> · {(b.paymentStatus || '').replace('_', ' ')}
+                        </td>
+                        <td className="py-2.5 text-right space-x-1.5 whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={() => handleOpenViewBooking(b.id)}
+                            className="px-2 py-1 rounded-lg border border-slate-200 text-[#14213D] font-semibold cursor-pointer inline-flex items-center gap-1"
+                          >
+                            <Eye className="w-3 h-3" /> View
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleOpenEditBooking(b)}
+                            className="px-2 py-1 rounded-lg bg-[#14213D] text-white font-semibold cursor-pointer inline-flex items-center gap-1"
+                          >
+                            <Edit3 className="w-3 h-3" /> Edit
+                          </button>
+                          {b.bookingStatus === 'requested' && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => handleQuickBookingStatus(b.id, 'confirmed')}
+                                className="px-2 py-1 rounded-lg bg-[#20A66A] text-white font-semibold cursor-pointer"
+                              >
+                                Approve
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleQuickBookingStatus(b.id, 'rejected')}
+                                className="px-2 py-1 rounded-lg border border-amber-200 text-amber-800 font-semibold cursor-pointer"
+                              >
+                                Reject
+                              </button>
+                            </>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setConfirmDelete({
+                                title: 'Delete Booking',
+                                message: `Permanently delete ${b.passengerName}'s booking on ${b.originCity} → ${b.destinationCity}?`,
+                                endpoint: `/api/admin/bookings/${b.id}`,
+                              })
+                            }
+                            className="px-2 py-1 rounded-lg border border-red-200 text-red-700 font-semibold cursor-pointer inline-flex items-center gap-1"
+                          >
+                            <Trash2 className="w-3 h-3" /> Delete
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* TAB: USERS / PASSENGERS (VIEW, EDIT, APPROVE, DELETE) */}
+        {(activeTab === 'users' || activeTab === 'passengers') && (
+          <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <h2 className="text-base font-bold text-[#14213D]">
+                {activeTab === 'users' ? 'All Platform Users' : 'Passengers'} ({filteredUsers.length})
+              </h2>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-3" />
+                  <input
+                    type="text"
+                    value={userSearch}
+                    onChange={(e) => setUserSearch(e.target.value)}
+                    placeholder="Search name, email, phone, city..."
+                    className="h-9 pl-8 pr-3 rounded-xl border border-slate-200 text-xs w-56"
+                  />
+                </div>
+                {activeTab === 'users' && (
+                  <select
+                    value={userRoleFilter}
+                    onChange={(e) => setUserRoleFilter(e.target.value)}
+                    className="h-9 px-3 rounded-xl border border-slate-200 bg-white text-xs font-medium"
+                  >
+                    <option value="all">All Roles</option>
+                    <option value="passenger">Passengers</option>
+                    <option value="driver">Drivers</option>
+                    <option value="super_admin">Super Admins</option>
+                  </select>
+                )}
+              </div>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs text-left">
+                <thead>
+                  <tr className="border-b border-slate-200 text-slate-500">
+                    <th className="py-2 pr-4">Name &amp; Phone</th>
+                    <th className="py-2 pr-4">Email</th>
+                    <th className="py-2 pr-4">City</th>
+                    <th className="py-2 pr-4">Roles</th>
+                    <th className="py-2 pr-4">Verification</th>
+                    <th className="py-2 pr-4">Record Type</th>
+                    <th className="py-2 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {filteredUsers.map((u) => {
+                    const isSelf = u.id === profile?.id;
+                    const fullyVerified = u.mobileVerified && u.emailVerified && (!u.driverProfile || u.driverProfile.licenseStatus === 'verified');
+                    return (
+                      <tr key={u.id}>
+                        <td className="py-2.5 pr-4">
+                          <div className="font-semibold text-[#14213D]">
+                            {u.fullName} {isSelf ? '(You)' : ''}
+                          </div>
+                          <div className="text-[11px] text-slate-500">{u.phone || 'No phone'}</div>
+                        </td>
+                        <td className="py-2.5 pr-4 text-slate-600">{u.email}</td>
+                        <td className="py-2.5 pr-4">{u.city}</td>
+                        <td className="py-2.5 pr-4 capitalize">{u.roles.join(', ')}</td>
+                        <td className="py-2.5 pr-4">
+                          <span className={fullyVerified ? 'text-[#20A66A] font-semibold' : 'text-amber-700 font-semibold'}>
+                            {fullyVerified ? 'Approved' : 'Pending'}
+                          </span>
+                        </td>
+                        <td className="py-2.5 pr-4">{u.isDemo ? 'Demo Account' : 'Live Account'}</td>
+                        <td className="py-2.5 text-right space-x-1.5 whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={() => handleOpenViewUser(u.id)}
+                            className="px-2.5 py-1 rounded-lg border border-slate-200 text-[#14213D] font-semibold cursor-pointer inline-flex items-center gap-1"
+                          >
+                            <Eye className="w-3 h-3" /> View
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleOpenEditUser(u)}
+                            className="px-2.5 py-1 rounded-lg bg-[#14213D] text-white font-semibold cursor-pointer inline-flex items-center gap-1"
+                          >
+                            <Edit3 className="w-3 h-3" /> Edit
+                          </button>
+                          {!fullyVerified && (
+                            <button
+                              type="button"
+                              onClick={() => handleQuickApproveUser(u)}
+                              className="px-2.5 py-1 rounded-lg bg-[#20A66A] text-white font-semibold cursor-pointer"
+                            >
+                              Approve
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={isSelf}
+                            onClick={() =>
+                              setConfirmDelete({
+                                title: 'Delete User Account',
+                                message: `Permanently delete ${u.fullName} (${u.email}) and all associated rides, bookings, and credentials?`,
+                                endpoint: `/api/admin/users/${u.id}`,
+                              })
+                            }
+                            className="px-2.5 py-1 rounded-lg border border-red-200 disabled:opacity-40 text-red-700 font-semibold cursor-pointer inline-flex items-center gap-1"
+                          >
+                            <Trash2 className="w-3 h-3" /> Delete
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                  {filteredUsers.length === 0 && (
+                    <tr>
+                      <td colSpan={7} className="py-6 text-center text-slate-500">
+                        No users match the current filter.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {/* TAB: REVIEWS */}
+        {activeTab === 'reviews' && (
+          <div className="bg-white rounded-2xl border border-slate-200 p-5 divide-y divide-slate-100">
+            {reviews.length === 0 && <div className="py-6 text-center text-xs text-slate-500">No reviews recorded yet.</div>}
+            {reviews.map((rv) => (
+              <div key={rv.id} className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-4 text-xs">
+                <div>
+                  <div className="font-semibold text-[#14213D]">
+                    {rv.reviewerName} · {rv.originCity} → {rv.destinationCity}
+                  </div>
+                  <p className="text-slate-600 mt-1">{rv.comment || 'No comment text'}</p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <span className="font-mono font-bold text-[#FFB703] mr-1">{rv.rating}/5 ★</span>
+                  <button
+                    type="button"
+                    onClick={() => setEditReviewModal({ id: rv.id, rating: rv.rating, comment: rv.comment || '' })}
+                    className="px-2.5 py-1 rounded-lg border border-slate-200 text-[#14213D] font-semibold cursor-pointer"
+                  >
+                    Edit
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setConfirmDelete({
+                        title: 'Delete Review',
+                        message: `Delete this ${rv.rating}-star review by ${rv.reviewerName}?`,
+                        endpoint: `/api/admin/reviews/${rv.id}`,
+                      })
+                    }
+                    className="px-2.5 py-1 rounded-lg border border-red-200 text-red-700 font-semibold cursor-pointer"
+                  >
+                    Delete
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* TAB: SUPPORT TICKETS */}
+        {activeTab === 'tickets' && (
+          <div className="bg-white rounded-2xl border border-slate-200 p-5 divide-y divide-slate-100">
+            {tickets.length === 0 && <div className="py-6 text-center text-xs text-slate-500">No support tickets found.</div>}
+            {tickets.map((t) => (
+              <div key={t.id} className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+                <div>
+                  <div className="font-bold text-[#14213D]">{t.subject}</div>
+                  <div className="text-slate-500">
+                    {t.userName} ({t.userEmail}) · Category: {t.category} · Priority: {t.priority}
+                  </div>
+                  <p className="text-slate-600 mt-1">{t.description}</p>
+                  {t.adminNotes && (
+                    <p className="text-[11px] text-[#20A66A] font-semibold mt-1">Admin Note: {t.adminNotes}</p>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <select
+                    value={t.status}
+                    onChange={(e) => handleUpdateTicket(t.id, e.target.value)}
+                    className="h-9 px-2.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold"
+                  >
+                    <option value="open">Open</option>
+                    <option value="in_review">In Review</option>
+                    <option value="resolved">Resolved</option>
+                    <option value="closed">Closed</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEditTicketModal({
+                        id: t.id,
+                        subject: t.subject,
+                        status: t.status,
+                        priority: t.priority,
+                        adminNotes: t.adminNotes || '',
+                      })
+                    }
+                    className="px-2.5 py-1.5 rounded-lg border border-slate-200 text-[#14213D] font-semibold cursor-pointer"
+                  >
+                    Edit
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setConfirmDelete({
+                        title: 'Delete Support Ticket',
+                        message: `Delete support ticket "${t.subject}"?`,
+                        endpoint: `/api/admin/support-tickets/${t.id}`,
+                      })
+                    }
+                    className="px-2.5 py-1.5 rounded-lg border border-red-200 text-red-700 font-semibold cursor-pointer"
+                  >
+                    Delete
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* TAB: NOTIFICATIONS BROADCAST */}
+        {activeTab === 'notifications' && (
+          <form onSubmit={handleBroadcast} className="bg-white rounded-2xl border border-slate-200 p-6 max-w-xl space-y-4">
+            <h2 className="text-base font-bold text-[#14213D]">Broadcast Announcement to Users</h2>
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">Notification Title</label>
+              <input
+                type="text"
+                required
+                value={bcTitle}
+                onChange={(e) => setBcTitle(e.target.value)}
+                placeholder="e.g. Weekend Hyderabad–Bengaluru Corridor Advisory"
+                className="w-full h-11 px-3 rounded-xl border border-slate-200 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">Message Body</label>
+              <textarea
+                rows={3}
+                required
+                value={bcBody}
+                onChange={(e) => setBcBody(e.target.value)}
+                className="w-full p-3 rounded-xl border border-slate-200 text-sm"
+              />
+            </div>
+            <button
+              type="submit"
+              className="px-5 py-2.5 rounded-xl bg-[#14213D] text-white text-sm font-semibold cursor-pointer"
+            >
+              Send Notification
+            </button>
+          </form>
+        )}
+
+        {/* TAB: SYSTEM SAFEGUARDS */}
+        {activeTab === 'settings' && (
+          <div className="bg-white rounded-2xl border border-slate-200 p-6 max-w-2xl space-y-4 text-sm">
+            <h2 className="text-base font-bold text-[#14213D]">Platform Configuration & Safeguards</h2>
+            <div className="divide-y divide-slate-100 text-xs">
+              <div className="py-3 flex justify-between">
+                <span className="text-slate-600">Default Country & Launch Hub</span>
+                <span className="font-semibold text-[#14213D]">India · Hyderabad, Telangana</span>
+              </div>
+              <div className="py-3 flex justify-between">
+                <span className="text-slate-600">Currency & Monetary Precision</span>
+                <span className="font-mono font-semibold text-[#14213D]">INR (₹) — Integer Paise</span>
+              </div>
+              <div className="py-3 flex justify-between">
+                <span className="text-slate-600">Standard Commission Policy</span>
+                <span className="font-semibold text-[#20A66A]">10% on Completed Rides (₹0 on Cancelled)</span>
+              </div>
+              <div className="py-3 flex justify-between">
+                <span className="text-slate-600">Compliance Auto-Restriction Threshold</span>
+                <span className="font-semibold text-[#14213D]">2 Unpaid Completed Rides</span>
+              </div>
+              <div className="py-3 flex justify-between">
+                <span className="text-slate-600">Settlement Approval Mode</span>
+                <span className="font-semibold text-[#20A66A]">Manual Super Admin UTR & Screenshot Review</span>
+              </div>
+              <div className="py-3 flex justify-between">
+                <span className="text-slate-600">PostgreSQL Overbooking & Settlement Lock</span>
+                <span className="font-semibold text-[#20A66A]">Transactional FOR UPDATE Active</span>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* TAB: AUDIT LOGS */}
+        {activeTab === 'audit' && (
+          <div className="bg-white rounded-2xl border border-slate-200 p-5 overflow-x-auto">
+            <table className="w-full text-xs text-left">
+              <thead>
+                <tr className="border-b border-slate-200 text-slate-500">
+                  <th className="py-2 pr-4">Timestamp</th>
+                  <th className="py-2 pr-4">Actor</th>
+                  <th className="py-2 pr-4">Action</th>
+                  <th className="py-2 pr-4">Entity</th>
+                  <th className="py-2">Details</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {auditLogs.map((log) => (
+                  <tr key={log.id}>
+                    <td className="py-2.5 pr-4 font-mono text-slate-500 whitespace-nowrap">
+                      {new Date(log.createdAt).toLocaleString('en-IN')}
+                    </td>
+                    <td className="py-2.5 pr-4">{log.actorEmail} ({log.actorRole})</td>
+                    <td className="py-2.5 pr-4 font-mono font-semibold text-[#14213D]">{log.action}</td>
+                    <td className="py-2.5 pr-4">{log.entityType}</td>
+                    <td className="py-2.5 font-mono text-slate-600 max-w-xs truncate">
+                      {JSON.stringify(log.details)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        {loading && !overview && (
+          <div className="text-xs text-slate-500">Loading Super Admin console metrics...</div>
+        )}
+      </main>
+
+      {/* Settlement Screenshot Inspection & Review Modal */}
+      {inspectSettlement && (
+        <div className="fixed inset-0 z-50 bg-slate-950/70 flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl border border-slate-200 w-full max-w-xl p-6 space-y-4 my-8">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-bold text-[#14213D]">
+                  UPI Settlement Proof — {inspectSettlement.driverName}
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5 font-mono">
+                  UTR: {inspectSettlement.utrNumber} · Amount: {formatINR(inspectSettlement.amountPaise)} ·{' '}
+                  {inspectSettlement.rideCount} ride(s)
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setInspectSettlement(null)}
+                className="p-1 rounded-lg hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 flex items-center justify-center">
+              <img
+                src={inspectSettlement.screenshotDataUrl}
+                alt={`UPI payment proof ${inspectSettlement.utrNumber}`}
+                className="max-h-80 rounded-lg object-contain"
+              />
+            </div>
+
+            {inspectSettlement.status === 'payment_verification' ? (
+              <div className="space-y-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">
+                    Admin Verification Notes (required on rejection)
+                  </label>
+                  <input
+                    type="text"
+                    value={reviewNotes}
+                    onChange={(e) => setReviewNotes(e.target.value)}
+                    placeholder="e.g. Verified against SBI bank statement or invalid UTR"
+                    className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs"
+                  />
+                </div>
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    disabled={reviewingId === inspectSettlement.id}
+                    onClick={() => handleReviewSettlement(inspectSettlement.id, 'reject')}
+                    className="px-4 py-2 rounded-xl border border-red-200 text-red-700 text-xs font-semibold cursor-pointer"
+                  >
+                    Reject Proof
+                  </button>
+                  <button
+                    type="button"
+                    disabled={reviewingId === inspectSettlement.id}
+                    onClick={() => handleReviewSettlement(inspectSettlement.id, 'approve')}
+                    className="px-4 py-2 rounded-xl bg-[#20A66A] text-white text-xs font-bold cursor-pointer"
+                  >
+                    Approve & Restore Driver
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="text-xs text-slate-600 bg-slate-50 rounded-xl p-3">
+                Status: <strong className="capitalize">{inspectSettlement.status}</strong> ·{' '}
+                {inspectSettlement.adminNotes || 'Reviewed'}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Driver Full Commission Ledger Modal */}
+      {driverLedgerModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl border border-slate-200 w-full max-w-3xl p-6 space-y-4 my-8">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-bold text-[#14213D]">
+                  Driver Commission Ledger — {driverLedgerModal.driver.fullName}
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Status: {(driverLedgerModal.driver.accountStatus || 'active').replace('_', ' ')} · Unpaid Rides:{' '}
+                  {driverLedgerModal.driver.unpaidCompletedRidesCount} · Pending:{' '}
+                  {formatINR(driverLedgerModal.driver.pendingCommissionPaise)}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDriverLedgerModal(null)}
+                className="p-1 rounded-lg hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="overflow-x-auto max-h-96">
+              <table className="w-full text-xs text-left">
+                <thead>
+                  <tr className="border-b border-slate-200 text-slate-500">
+                    <th className="py-2 pr-4">Corridor</th>
+                    <th className="py-2 pr-4">Passenger Pay</th>
+                    <th className="py-2 pr-4 text-right">Trip Value</th>
+                    <th className="py-2 pr-4 text-right">Commission</th>
+                    <th className="py-2 pr-4">Status</th>
+                    <th className="py-2">UTR</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {driverLedgerModal.commissions.map((c) => (
+                    <tr key={c.id}>
+                      <td className="py-2 pr-4">{c.originCity} → {c.destinationCity}</td>
+                      <td className="py-2 pr-4 capitalize">{(c.bookingPaymentStatus || '').replace('_', ' ')}</td>
+                      <td className="py-2 pr-4 text-right font-mono tabular-nums">{formatINR(c.commissionableAmountPaise)}</td>
+                      <td className="py-2 pr-4 text-right font-mono tabular-nums font-bold">{formatINR(c.adminCommissionPaise)}</td>
+                      <td className="py-2 pr-4 capitalize font-semibold">{c.status}</td>
+                      <td className="py-2 font-mono">{c.paymentReference || '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Manual Ledger Status Override Modal */}
+      {ledgerOverrideItem && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleSaveLedgerOverride}
+            className="bg-white rounded-2xl border border-slate-200 p-6 w-full max-w-md space-y-4"
+          >
+            <h3 className="text-base font-bold text-[#14213D]">
+              Modify Commission Entry ({ledgerOverrideItem.originCity} → {ledgerOverrideItem.destinationCity})
+            </h3>
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">New Commission Status</label>
+              <select
+                value={ledgerNewStatus}
+                onChange={(e) => setLedgerNewStatus(e.target.value as 'pending' | 'paid' | 'reversed')}
+                className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-sm"
+              >
+                <option value="paid">Paid</option>
+                <option value="pending">Pending</option>
+                <option value="reversed">Reversed</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">UTR / Reference (Optional)</label>
+              <input
+                type="text"
+                value={ledgerRefInput}
+                onChange={(e) => setLedgerRefInput(e.target.value.toUpperCase())}
+                placeholder="UTR / Reference ID"
+                className="w-full h-10 px-3 rounded-xl border border-slate-200 font-mono text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">Mandatory Audit Reason *</label>
+              <input
+                type="text"
+                required
+                value={ledgerReason}
+                onChange={(e) => setLedgerReason(e.target.value)}
+                placeholder="Reason for manual financial override"
+                className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setLedgerOverrideItem(null)}
+                className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-semibold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="px-4 py-2 rounded-xl bg-[#20A66A] text-white text-xs font-semibold cursor-pointer"
+              >
+                Apply & Log Audit
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Ride Commission Override Modal */}
+      {overrideRide && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleSaveOverride}
+            className="bg-white rounded-2xl border border-slate-200 p-6 w-full max-w-md space-y-4"
+          >
+            <h3 className="text-base font-bold text-[#14213D]">
+              Ride Commission Override: {overrideRide.originCity} → {overrideRide.destinationCity}
+            </h3>
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">Override Mode</label>
+              <select
+                value={ovType}
+                onChange={(e) => setOvType(e.target.value as 'none' | 'fixed' | 'percentage')}
+                className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-white text-sm"
+              >
+                <option value="none">Use Global Default</option>
+                <option value="fixed">Fixed ₹ Amount</option>
+                <option value="percentage">Percentage %</option>
+              </select>
+            </div>
+            {ovType === 'fixed' && (
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">Fixed Commission (₹)</label>
+                <input
+                  type="number"
+                  min={0}
+                  value={ovFixedInr}
+                  onChange={(e) => setOvFixedInr(Number(e.target.value))}
+                  className="w-full h-11 px-3 rounded-xl border border-slate-200 font-mono text-sm"
+                />
+              </div>
+            )}
+            {ovType === 'percentage' && (
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">Percentage (%)</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={50}
+                  step={0.5}
+                  value={ovPct}
+                  onChange={(e) => setOvPct(Number(e.target.value))}
+                  className="w-full h-11 px-3 rounded-xl border border-slate-200 font-mono text-sm"
+                />
+              </div>
+            )}
+              <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setOverrideRide(null)}
+                className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-semibold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="px-4 py-2 rounded-xl bg-[#20A66A] text-white text-xs font-semibold cursor-pointer"
+              >
+                Apply Override
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* VIEW USER DETAILS MODAL */}
+      {viewUserDetail && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl border border-slate-200 w-full max-w-2xl p-6 space-y-4 my-8">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-bold text-[#14213D]">{viewUserDetail.fullName}</h3>
+                <p className="text-xs text-slate-500">
+                  {viewUserDetail.email} · {viewUserDetail.phone || 'No phone'} · {viewUserDetail.city}, {viewUserDetail.state}
+                </p>
+              </div>
+              <button type="button" onClick={() => setViewUserDetail(null)} className="p-1 rounded-lg hover:bg-slate-100 cursor-pointer">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+              <div className="rounded-xl bg-[#F8FAFC] border border-slate-200 p-3">
+                <div className="text-slate-500">Roles</div>
+                <div className="font-semibold text-[#14213D] capitalize mt-0.5">{(viewUserDetail.roles || []).join(', ')}</div>
+              </div>
+              <div className="rounded-xl bg-[#F8FAFC] border border-slate-200 p-3">
+                <div className="text-slate-500">Mobile / Email</div>
+                <div className="font-semibold text-[#14213D] mt-0.5">
+                  {viewUserDetail.mobileVerified ? 'Mobile OK' : 'Mobile Pending'} · {viewUserDetail.emailVerified ? 'Email OK' : 'Pending'}
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#F8FAFC] border border-slate-200 p-3">
+                <div className="text-slate-500">Account Type</div>
+                <div className="font-semibold text-[#14213D] mt-0.5">{viewUserDetail.isDemo ? 'Demo' : 'Live'}</div>
+              </div>
+              <div className="rounded-xl bg-[#F8FAFC] border border-slate-200 p-3">
+                <div className="text-slate-500">Emergency Contact</div>
+                <div className="font-semibold text-[#14213D] mt-0.5 truncate">
+                  {viewUserDetail.emergencyContactName || '—'} ({viewUserDetail.emergencyContactPhone || '—'})
+                </div>
+              </div>
+            </div>
+
+            {viewUserDetail.driverProfile && (
+              <div className="rounded-xl border border-slate-200 p-4 space-y-2 text-xs">
+                <div className="font-bold text-[#14213D]">Driver &amp; Vehicle Profile</div>
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                  <div>Licence: <span className="font-mono font-semibold">{viewUserDetail.driverProfile.licenseNumber}</span></div>
+                  <div>Status: <span className="capitalize font-semibold">{viewUserDetail.driverProfile.licenseStatus}</span></div>
+                  <div>Wallet: <span className="capitalize font-semibold">{viewUserDetail.driverProfile.accountStatus.replace('_', ' ')}</span></div>
+                  <div>Pending Commission: <span className="font-mono font-bold text-amber-700">{formatINR(viewUserDetail.driverProfile.pendingCommissionPaise)}</span></div>
+                  <div>Paid Commission: <span className="font-mono font-bold text-[#20A66A]">{formatINR(viewUserDetail.driverProfile.paidCommissionPaise)}</span></div>
+                  <div>Unpaid Rides: <span className="font-mono font-semibold">{viewUserDetail.driverProfile.unpaidCompletedRidesCount} / 2</span></div>
+                </div>
+                {viewUserDetail.vehicles?.map((v: any) => (
+                  <div key={v.id} className="pt-2 border-t border-slate-100 text-slate-600">
+                    Vehicle: <strong className="text-[#14213D]">{v.makeModel}</strong> · Plate: <span className="font-mono">{v.registrationNumber}</span> · {v.seatCapacity} seats · {v.verificationStatus}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+              <div className="rounded-xl border border-slate-200 p-3 space-y-1.5">
+                <div className="font-bold text-[#14213D]">Recent Published Rides ({viewUserDetail.rides?.length || 0})</div>
+                {(viewUserDetail.rides || []).slice(0, 5).map((r: any) => (
+                  <div key={r.id} className="flex justify-between py-1 border-b border-slate-100 last:border-0">
+                    <span>{r.originCity} → {r.destinationCity}</span>
+                    <span className="capitalize font-semibold">{r.status}</span>
+                  </div>
+                ))}
+                {(viewUserDetail.rides || []).length === 0 && <div className="text-slate-400">None</div>}
+              </div>
+              <div className="rounded-xl border border-slate-200 p-3 space-y-1.5">
+                <div className="font-bold text-[#14213D]">Recent Bookings ({viewUserDetail.bookings?.length || 0})</div>
+                {(viewUserDetail.bookings || []).slice(0, 5).map((b: any) => (
+                  <div key={b.id} className="flex justify-between py-1 border-b border-slate-100 last:border-0">
+                    <span>{b.originCity} → {b.destinationCity}</span>
+                    <span className="capitalize font-semibold">{b.bookingStatus}</span>
+                  </div>
+                ))}
+                {(viewUserDetail.bookings || []).length === 0 && <div className="text-slate-400">None</div>}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* EDIT USER MODAL */}
+      {editUserModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4 overflow-y-auto">
+          <form onSubmit={handleSaveUserEdit} className="bg-white rounded-2xl border border-slate-200 w-full max-w-2xl p-6 space-y-4 my-8">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-bold text-[#14213D]">Edit User: {editUserModal.fullName}</h3>
+                <p className="text-xs text-slate-500">{editUserModal.email}</p>
+              </div>
+              <button type="button" onClick={() => setEditUserModal(null)} className="p-1 rounded-lg hover:bg-slate-100 cursor-pointer">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Full Name *</label>
+                <input
+                  type="text"
+                  required
+                  value={editUserModal.fullName}
+                  onChange={(e) => setEditUserModal({ ...editUserModal, fullName: e.target.value })}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Phone</label>
+                <input
+                  type="text"
+                  value={editUserModal.phone}
+                  onChange={(e) => setEditUserModal({ ...editUserModal, phone: e.target.value })}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">City</label>
+                <input
+                  type="text"
+                  value={editUserModal.city}
+                  onChange={(e) => setEditUserModal({ ...editUserModal, city: e.target.value })}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">State</label>
+                <input
+                  type="text"
+                  value={editUserModal.state}
+                  onChange={(e) => setEditUserModal({ ...editUserModal, state: e.target.value })}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Emergency Contact Name</label>
+                <input
+                  type="text"
+                  value={editUserModal.emergencyContactName}
+                  onChange={(e) => setEditUserModal({ ...editUserModal, emergencyContactName: e.target.value })}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Emergency Contact Phone</label>
+                <input
+                  type="text"
+                  value={editUserModal.emergencyContactPhone}
+                  onChange={(e) => setEditUserModal({ ...editUserModal, emergencyContactPhone: e.target.value })}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm"
+                />
+              </div>
+            </div>
+
+            <div className="text-xs">
+              <label className="block font-semibold text-slate-600 mb-1">Bio / Notes</label>
+              <textarea
+                rows={2}
+                value={editUserModal.bio}
+                onChange={(e) => setEditUserModal({ ...editUserModal, bio: e.target.value })}
+                className="w-full p-2.5 rounded-xl border border-slate-200 text-sm"
+              />
+            </div>
+
+            <div className="flex flex-wrap gap-4 text-xs font-semibold text-[#14213D]">
+              <label className="inline-flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={editUserModal.mobileVerified}
+                  onChange={(e) => setEditUserModal({ ...editUserModal, mobileVerified: e.target.checked })}
+                  className="accent-[#20A66A] w-4 h-4"
+                />
+                Mobile Verified
+              </label>
+              <label className="inline-flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={editUserModal.emailVerified}
+                  onChange={(e) => setEditUserModal({ ...editUserModal, emailVerified: e.target.checked })}
+                  className="accent-[#20A66A] w-4 h-4"
+                />
+                Email Verified
+              </label>
+              <label className="inline-flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={editUserModal.isDemo}
+                  onChange={(e) => setEditUserModal({ ...editUserModal, isDemo: e.target.checked })}
+                  className="accent-[#20A66A] w-4 h-4"
+                />
+                Demo Account Flag
+              </label>
+            </div>
+
+            <div className="rounded-xl bg-[#F8FAFC] border border-slate-200 p-3 space-y-2 text-xs">
+              <div className="font-bold text-[#14213D]">User Roles</div>
+              <div className="flex flex-wrap gap-4">
+                {(['passenger', 'driver', 'super_admin'] as const).map((role) => {
+                  const checked = editUserModal.roles.includes(role);
+                  return (
+                    <label key={role} className="inline-flex items-center gap-2 capitalize cursor-pointer font-medium">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={(e) => {
+                          const next = e.target.checked
+                            ? Array.from(new Set([...editUserModal.roles, role]))
+                            : editUserModal.roles.filter((r: string) => r !== role);
+                          setEditUserModal({ ...editUserModal, roles: next });
+                        }}
+                        className="accent-[#20A66A] w-4 h-4"
+                      />
+                      {role.replace('_', ' ')}
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+
+            {(editUserModal.hasDriver || editUserModal.roles.includes('driver')) && (
+              <div className="rounded-xl border border-slate-200 p-3 space-y-3 text-xs">
+                <div className="font-bold text-[#14213D]">Driver &amp; Vehicle Details</div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <div>
+                    <label className="block font-semibold text-slate-600 mb-1">Licence Number</label>
+                    <input
+                      type="text"
+                      value={editUserModal.licenseNumber}
+                      onChange={(e) => setEditUserModal({ ...editUserModal, licenseNumber: e.target.value.toUpperCase() })}
+                      className="w-full h-9 px-2.5 rounded-lg border border-slate-200 font-mono text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-slate-600 mb-1">Licence Status</label>
+                    <select
+                      value={editUserModal.licenseStatus}
+                      onChange={(e) => setEditUserModal({ ...editUserModal, licenseStatus: e.target.value })}
+                      className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white text-xs"
+                    >
+                      <option value="pending">Pending</option>
+                      <option value="verified">Verified</option>
+                      <option value="rejected">Rejected</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-slate-600 mb-1">Account Status</label>
+                    <select
+                      value={editUserModal.accountStatus}
+                      onChange={(e) => setEditUserModal({ ...editUserModal, accountStatus: e.target.value })}
+                      className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white text-xs"
+                    >
+                      <option value="active">Active</option>
+                      <option value="payment_pending">Payment Pending</option>
+                      <option value="temporarily_restricted">Temporarily Restricted</option>
+                      <option value="payment_verification">Payment Verification</option>
+                    </select>
+                  </div>
+                </div>
+                {editUserModal.vehicleId && (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-2 border-t border-slate-100">
+                    <div>
+                      <label className="block font-semibold text-slate-600 mb-1">Vehicle Model</label>
+                      <input
+                        type="text"
+                        value={editUserModal.makeModel}
+                        onChange={(e) => setEditUserModal({ ...editUserModal, makeModel: e.target.value })}
+                        className="w-full h-9 px-2.5 rounded-lg border border-slate-200 text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-slate-600 mb-1">Registration Plate</label>
+                      <input
+                        type="text"
+                        value={editUserModal.registrationNumber}
+                        onChange={(e) => setEditUserModal({ ...editUserModal, registrationNumber: e.target.value.toUpperCase() })}
+                        className="w-full h-9 px-2.5 rounded-lg border border-slate-200 font-mono text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-slate-600 mb-1">Vehicle Verification</label>
+                      <select
+                        value={editUserModal.verificationStatus}
+                        onChange={(e) => setEditUserModal({ ...editUserModal, verificationStatus: e.target.value })}
+                        className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white text-xs"
+                      >
+                        <option value="pending">Pending</option>
+                        <option value="verified">Verified</option>
+                        <option value="rejected">Rejected</option>
+                      </select>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setEditUserModal(null)} className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-semibold cursor-pointer">
+                Cancel
+              </button>
+              <button type="submit" disabled={savingUser} className="px-4 py-2 rounded-xl bg-[#20A66A] text-white text-xs font-semibold cursor-pointer">
+                {savingUser ? 'Saving...' : 'Save User Changes'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* EDIT DRIVER & VEHICLE MODAL */}
+      {editDriverModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4 overflow-y-auto">
+          <form onSubmit={handleSaveDriverEdit} className="bg-white rounded-2xl border border-slate-200 w-full max-w-2xl p-6 space-y-4 my-8">
+            <div className="flex items-start justify-between gap-3">
+              <h3 className="text-base font-bold text-[#14213D]">Edit Driver: {editDriverModal.fullName}</h3>
+              <button type="button" onClick={() => setEditDriverModal(null)} className="p-1 rounded-lg hover:bg-slate-100 cursor-pointer">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Driver Name</label>
+                <input
+                  type="text"
+                  required
+                  value={editDriverModal.fullName}
+                  onChange={(e) => setEditDriverModal({ ...editDriverModal, fullName: e.target.value })}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Phone</label>
+                <input
+                  type="text"
+                  value={editDriverModal.phone}
+                  onChange={(e) => setEditDriverModal({ ...editDriverModal, phone: e.target.value })}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">City</label>
+                <input
+                  type="text"
+                  value={editDriverModal.city}
+                  onChange={(e) => setEditDriverModal({ ...editDriverModal, city: e.target.value })}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Licence Number</label>
+                <input
+                  type="text"
+                  value={editDriverModal.licenseNumber}
+                  onChange={(e) => setEditDriverModal({ ...editDriverModal, licenseNumber: e.target.value.toUpperCase() })}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 font-mono text-sm"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Verification Status</label>
+                <select
+                  value={editDriverModal.licenseStatus}
+                  onChange={(e) => setEditDriverModal({ ...editDriverModal, licenseStatus: e.target.value })}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-sm"
+                >
+                  <option value="pending">Pending</option>
+                  <option value="verified">Verified</option>
+                  <option value="rejected">Rejected</option>
+                </select>
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Aadhaar Last 4</label>
+                <input
+                  type="text"
+                  maxLength={4}
+                  value={editDriverModal.aadhaarLast4}
+                  onChange={(e) => setEditDriverModal({ ...editDriverModal, aadhaarLast4: e.target.value })}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 font-mono text-sm"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Account / Wallet Status</label>
+                <select
+                  value={editDriverModal.accountStatus}
+                  onChange={(e) => setEditDriverModal({ ...editDriverModal, accountStatus: e.target.value })}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-sm"
+                >
+                  <option value="active">Active</option>
+                  <option value="payment_pending">Payment Pending</option>
+                  <option value="temporarily_restricted">Temporarily Restricted</option>
+                  <option value="payment_verification">Payment Verification</option>
+                </select>
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block font-semibold text-slate-600 mb-1">Restriction Reason (if restricted)</label>
+                <input
+                  type="text"
+                  value={editDriverModal.restrictionReason}
+                  onChange={(e) => setEditDriverModal({ ...editDriverModal, restrictionReason: e.target.value })}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm"
+                />
+              </div>
+            </div>
+
+            {editDriverModal.vehicleId && (
+              <div className="rounded-xl bg-[#F8FAFC] border border-slate-200 p-4 space-y-3 text-xs">
+                <div className="font-bold text-[#14213D]">Primary Vehicle Details</div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block font-semibold text-slate-600 mb-1">Make &amp; Model</label>
+                    <input
+                      type="text"
+                      value={editDriverModal.makeModel}
+                      onChange={(e) => setEditDriverModal({ ...editDriverModal, makeModel: e.target.value })}
+                      className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-slate-600 mb-1">Registration Plate</label>
+                    <input
+                      type="text"
+                      value={editDriverModal.registrationNumber}
+                      onChange={(e) => setEditDriverModal({ ...editDriverModal, registrationNumber: e.target.value.toUpperCase() })}
+                      className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white font-mono text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-slate-600 mb-1">Type</label>
+                    <select
+                      value={editDriverModal.vehicleType}
+                      onChange={(e) => setEditDriverModal({ ...editDriverModal, vehicleType: e.target.value })}
+                      className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white text-xs"
+                    >
+                      <option value="hatchback">Hatchback</option>
+                      <option value="sedan">Sedan</option>
+                      <option value="suv">SUV</option>
+                      <option value="mpv">MPV</option>
+                      <option value="ev">EV</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-slate-600 mb-1">Color</label>
+                    <input
+                      type="text"
+                      value={editDriverModal.color}
+                      onChange={(e) => setEditDriverModal({ ...editDriverModal, color: e.target.value })}
+                      className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-slate-600 mb-1">Seat Capacity</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={8}
+                      value={editDriverModal.seatCapacity}
+                      onChange={(e) => setEditDriverModal({ ...editDriverModal, seatCapacity: Number(e.target.value) })}
+                      className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white font-mono text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-slate-600 mb-1">Vehicle Status</label>
+                    <select
+                      value={editDriverModal.verificationStatus}
+                      onChange={(e) => setEditDriverModal({ ...editDriverModal, verificationStatus: e.target.value })}
+                      className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white text-xs"
+                    >
+                      <option value="pending">Pending</option>
+                      <option value="verified">Verified</option>
+                      <option value="rejected">Rejected</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setEditDriverModal(null)} className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-semibold cursor-pointer">
+                Cancel
+              </button>
+              <button type="submit" disabled={savingDriver} className="px-4 py-2 rounded-xl bg-[#20A66A] text-white text-xs font-semibold cursor-pointer">
+                {savingDriver ? 'Saving...' : 'Save Driver'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* VIEW TRIP / RIDE DETAILS MODAL */}
+      {viewRideDetail && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl border border-slate-200 w-full max-w-2xl p-6 space-y-4 my-8">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-bold text-[#14213D]">
+                  {viewRideDetail.originCity} → {viewRideDetail.destinationCity}
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Driver: {viewRideDetail.driverName} ({viewRideDetail.driverPhone || viewRideDetail.driverEmail}) · {viewRideDetail.vehicle?.makeModel} ({viewRideDetail.vehicle?.registrationNumber})
+                </p>
+              </div>
+              <button type="button" onClick={() => setViewRideDetail(null)} className="p-1 rounded-lg hover:bg-slate-100 cursor-pointer">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+              <div className="rounded-xl bg-[#F8FAFC] border border-slate-200 p-3">
+                <div className="text-slate-500">Status</div>
+                <div className="font-bold capitalize text-[#14213D] mt-0.5">{viewRideDetail.status}</div>
+              </div>
+              <div className="rounded-xl bg-[#F8FAFC] border border-slate-200 p-3">
+                <div className="text-slate-500">Fare / Seat</div>
+                <div className="font-mono font-bold text-[#20A66A] mt-0.5">{formatINR(viewRideDetail.pricePerSeatPaise)}</div>
+              </div>
+              <div className="rounded-xl bg-[#F8FAFC] border border-slate-200 p-3">
+                <div className="text-slate-500">Seats</div>
+                <div className="font-mono font-bold text-[#14213D] mt-0.5">{viewRideDetail.availableSeats}/{viewRideDetail.totalSeats}</div>
+              </div>
+              <div className="rounded-xl bg-[#F8FAFC] border border-slate-200 p-3">
+                <div className="text-slate-500">Distance / Duration</div>
+                <div className="font-mono font-bold text-[#14213D] mt-0.5">{viewRideDetail.distanceKm} km · {viewRideDetail.durationMinutes}m</div>
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-slate-200 p-3 text-xs space-y-1">
+              <div><strong>Pickup:</strong> {viewRideDetail.originAddress}</div>
+              <div><strong>Drop-off:</strong> {viewRideDetail.destinationAddress}</div>
+              <div><strong>Departure:</strong> {new Date(viewRideDetail.departureTime).toLocaleString('en-IN')}</div>
+              <div><strong>Preferences:</strong> {viewRideDetail.luggageAllowance} · {viewRideDetail.musicPreference} · {viewRideDetail.instantBook ? 'Instant Book' : 'Manual Approval'}</div>
+              {viewRideDetail.instructions && <div><strong>Notes:</strong> {viewRideDetail.instructions}</div>}
+            </div>
+
+            <div className="rounded-xl border border-slate-200 p-3 text-xs space-y-2">
+              <div className="font-bold text-[#14213D]">Bookings on this Trip ({viewRideDetail.bookings?.length || 0})</div>
+              {(viewRideDetail.bookings || []).length === 0 ? (
+                <div className="text-slate-400">No passenger bookings yet.</div>
+              ) : (
+                <div className="divide-y divide-slate-100">
+                  {viewRideDetail.bookings.map((b: any) => (
+                    <div key={b.id} className="py-1.5 flex justify-between">
+                      <span>{b.passengerName} ({b.seatsBooked} seat) · {b.paymentMethod.toUpperCase()}</span>
+                      <span className="font-mono">{formatINR(b.totalPayablePaise)} · <strong className="capitalize">{b.bookingStatus}</strong></span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* EDIT TRIP / RIDE MODAL */}
+      {editRideModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4 overflow-y-auto">
+          <form onSubmit={handleSaveRideEdit} className="bg-white rounded-2xl border border-slate-200 w-full max-w-2xl p-6 space-y-4 my-8">
+            <div className="flex items-start justify-between gap-3">
+              <h3 className="text-base font-bold text-[#14213D]">
+                Edit Trip: {editRideModal.originCity} → {editRideModal.destinationCity}
+              </h3>
+              <button type="button" onClick={() => setEditRideModal(null)} className="p-1 rounded-lg hover:bg-slate-100 cursor-pointer">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Origin City *</label>
+                <input
+                  type="text"
+                  required
+                  value={editRideModal.originCity}
+                  onChange={(e) => setEditRideModal({ ...editRideModal, originCity: e.target.value })}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Destination City *</label>
+                <input
+                  type="text"
+                  required
+                  value={editRideModal.destinationCity}
+                  onChange={(e) => setEditRideModal({ ...editRideModal, destinationCity: e.target.value })}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Origin Pickup Address</label>
+                <input
+                  type="text"
+                  value={editRideModal.originAddress}
+                  onChange={(e) => setEditRideModal({ ...editRideModal, originAddress: e.target.value })}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Destination Drop Address</label>
+                <input
+                  type="text"
+                  value={editRideModal.destinationAddress}
+                  onChange={(e) => setEditRideModal({ ...editRideModal, destinationAddress: e.target.value })}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Departure Date &amp; Time</label>
+                <input
+                  type="datetime-local"
+                  value={editRideModal.departureTime}
+                  onChange={(e) => setEditRideModal({ ...editRideModal, departureTime: e.target.value })}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Trip Status</label>
+                <select
+                  value={editRideModal.status}
+                  onChange={(e) => setEditRideModal({ ...editRideModal, status: e.target.value })}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-sm font-semibold"
+                >
+                  <option value="scheduled">Scheduled</option>
+                  <option value="active">Active</option>
+                  <option value="completed">Completed (Calculates 10% Commission)</option>
+                  <option value="cancelled">Cancelled (₹0 Commission)</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Price / Seat (₹)</label>
+                <input
+                  type="number"
+                  min={10}
+                  value={editRideModal.pricePerSeatInr}
+                  onChange={(e) => setEditRideModal({ ...editRideModal, pricePerSeatInr: Number(e.target.value) })}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 font-mono text-sm"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Total Seats</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={8}
+                  value={editRideModal.totalSeats}
+                  onChange={(e) => setEditRideModal({ ...editRideModal, totalSeats: Number(e.target.value) })}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 font-mono text-sm"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Available Seats</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={editRideModal.totalSeats}
+                  value={editRideModal.availableSeats}
+                  onChange={(e) => setEditRideModal({ ...editRideModal, availableSeats: Number(e.target.value) })}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 font-mono text-sm"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Distance (km)</label>
+                <input
+                  type="number"
+                  min={0}
+                  value={editRideModal.distanceKm}
+                  onChange={(e) => setEditRideModal({ ...editRideModal, distanceKm: Number(e.target.value) })}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 font-mono text-sm"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs rounded-xl bg-[#F8FAFC] border border-slate-200 p-3">
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Commission Rule</label>
+                <select
+                  value={editRideModal.commissionOverrideType}
+                  onChange={(e) => setEditRideModal({ ...editRideModal, commissionOverrideType: e.target.value })}
+                  className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white text-xs"
+                >
+                  <option value="none">Global Default (10%)</option>
+                  <option value="percentage">Custom Percentage (%)</option>
+                  <option value="fixed">Custom Fixed Fee (₹)</option>
+                </select>
+              </div>
+              {editRideModal.commissionOverrideType === 'percentage' && (
+                <div>
+                  <label className="block font-semibold text-slate-600 mb-1">Custom Rate (%)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={50}
+                    step={0.5}
+                    value={editRideModal.commissionOverridePct}
+                    onChange={(e) => setEditRideModal({ ...editRideModal, commissionOverridePct: Number(e.target.value) })}
+                    className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white font-mono text-xs"
+                  />
+                </div>
+              )}
+              {editRideModal.commissionOverrideType === 'fixed' && (
+                <div>
+                  <label className="block font-semibold text-slate-600 mb-1">Fixed Commission (₹)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={editRideModal.commissionOverrideFixedInr}
+                    onChange={(e) => setEditRideModal({ ...editRideModal, commissionOverrideFixedInr: Number(e.target.value) })}
+                    className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white font-mono text-xs"
+                  />
+                </div>
+              )}
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Luggage Allowance</label>
+                <input
+                  type="text"
+                  value={editRideModal.luggageAllowance}
+                  onChange={(e) => setEditRideModal({ ...editRideModal, luggageAllowance: e.target.value })}
+                  className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white text-xs"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap gap-4 text-xs font-semibold text-[#14213D]">
+              <label className="inline-flex items-center gap-2 cursor-pointer">
+                <input type="checkbox" checked={editRideModal.instantBook} onChange={(e) => setEditRideModal({ ...editRideModal, instantBook: e.target.checked })} className="accent-[#20A66A] w-4 h-4" />
+                Instant Book
+              </label>
+              <label className="inline-flex items-center gap-2 cursor-pointer">
+                <input type="checkbox" checked={editRideModal.womenOnly} onChange={(e) => setEditRideModal({ ...editRideModal, womenOnly: e.target.checked })} className="accent-[#20A66A] w-4 h-4" />
+                Women Only
+              </label>
+              <label className="inline-flex items-center gap-2 cursor-pointer">
+                <input type="checkbox" checked={editRideModal.smokingAllowed} onChange={(e) => setEditRideModal({ ...editRideModal, smokingAllowed: e.target.checked })} className="accent-[#20A66A] w-4 h-4" />
+                Smoking Allowed
+              </label>
+              <label className="inline-flex items-center gap-2 cursor-pointer">
+                <input type="checkbox" checked={editRideModal.petsAllowed} onChange={(e) => setEditRideModal({ ...editRideModal, petsAllowed: e.target.checked })} className="accent-[#20A66A] w-4 h-4" />
+                Pets Allowed
+              </label>
+            </div>
+
+            <div className="text-xs">
+              <label className="block font-semibold text-slate-600 mb-1">Driver / Admin Instructions</label>
+              <textarea
+                rows={2}
+                value={editRideModal.instructions}
+                onChange={(e) => setEditRideModal({ ...editRideModal, instructions: e.target.value })}
+                className="w-full p-2.5 rounded-xl border border-slate-200 text-sm"
+              />
+            </div>
+
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setEditRideModal(null)} className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-semibold cursor-pointer">
+                Cancel
+              </button>
+              <button type="submit" disabled={savingRide} className="px-4 py-2 rounded-xl bg-[#20A66A] text-white text-xs font-semibold cursor-pointer">
+                {savingRide ? 'Saving...' : 'Save Trip Changes'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* VIEW BOOKING MODAL */}
+      {viewBookingDetail && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl border border-slate-200 w-full max-w-lg p-6 space-y-4 my-8 text-xs">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-bold text-[#14213D]">
+                  Booking: {viewBookingDetail.originCity} → {viewBookingDetail.destinationCity}
+                </h3>
+                <p className="text-slate-500">
+                  Passenger: {viewBookingDetail.passengerName} ({viewBookingDetail.passengerPhone || viewBookingDetail.passengerEmail})
+                </p>
+              </div>
+              <button type="button" onClick={() => setViewBookingDetail(null)} className="p-1 rounded-lg hover:bg-slate-100 cursor-pointer">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="grid grid-cols-3 gap-2">
+              <div className="rounded-xl bg-[#F8FAFC] border border-slate-200 p-3">
+                <div className="text-slate-500">Total Fare</div>
+                <div className="font-mono font-bold text-sm text-[#14213D]">{formatINR(viewBookingDetail.totalPayablePaise)}</div>
+              </div>
+              <div className="rounded-xl bg-[#F8FAFC] border border-slate-200 p-3">
+                <div className="text-slate-500">10% Fee</div>
+                <div className="font-mono font-bold text-sm text-[#20A66A]">{formatINR(viewBookingDetail.adminCommissionPaise)}</div>
+              </div>
+              <div className="rounded-xl bg-[#F8FAFC] border border-slate-200 p-3">
+                <div className="text-slate-500">Driver Net</div>
+                <div className="font-mono font-bold text-sm text-[#14213D]">{formatINR(viewBookingDetail.driverNetPaise)}</div>
+              </div>
+            </div>
+            <div className="rounded-xl border border-slate-200 p-3 space-y-1">
+              <div><strong>Driver:</strong> {viewBookingDetail.driverName} ({viewBookingDetail.driverPhone || '—'})</div>
+              <div><strong>Pickup / Drop:</strong> {viewBookingDetail.pickupStop} → {viewBookingDetail.dropoffStop}</div>
+              <div><strong>Seats Booked:</strong> {viewBookingDetail.seatsBooked} · <strong>Method:</strong> {viewBookingDetail.paymentMethod.toUpperCase()}</div>
+              <div><strong>Status:</strong> <span className="capitalize">{viewBookingDetail.bookingStatus}</span> · <strong>Payment:</strong> {(viewBookingDetail.paymentStatus || '').replace('_', ' ')}</div>
+              {viewBookingDetail.cancellationReason && <div><strong>Reason:</strong> {viewBookingDetail.cancellationReason}</div>}
+            </div>
+            {viewBookingDetail.coPassengers?.length > 0 && (
+              <div className="rounded-xl border border-slate-200 p-3 space-y-1">
+                <div className="font-bold text-[#14213D]">Passengers ({viewBookingDetail.coPassengers.length})</div>
+                {viewBookingDetail.coPassengers.map((cp: any) => (
+                  <div key={cp.id} className="text-slate-600">
+                    Seat {cp.seatNumber}: {cp.fullName} ({cp.age} yrs, {cp.gender})
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* EDIT BOOKING MODAL */}
+      {editBookingModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+          <form onSubmit={handleSaveBookingEdit} className="bg-white rounded-2xl border border-slate-200 w-full max-w-md p-6 space-y-4 text-xs">
+            <h3 className="text-base font-bold text-[#14213D]">
+              Edit Booking ({editBookingModal.passengerName})
+            </h3>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Pickup Stop</label>
+                <input
+                  type="text"
+                  value={editBookingModal.pickupStop}
+                  onChange={(e) => setEditBookingModal({ ...editBookingModal, pickupStop: e.target.value })}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Drop-off Stop</label>
+                <input
+                  type="text"
+                  value={editBookingModal.dropoffStop}
+                  onChange={(e) => setEditBookingModal({ ...editBookingModal, dropoffStop: e.target.value })}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Seats Booked</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={6}
+                  value={editBookingModal.seatsBooked}
+                  onChange={(e) => setEditBookingModal({ ...editBookingModal, seatsBooked: Number(e.target.value) })}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 font-mono text-sm"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Payment Method</label>
+                <select
+                  value={editBookingModal.paymentMethod}
+                  onChange={(e) => setEditBookingModal({ ...editBookingModal, paymentMethod: e.target.value })}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-sm"
+                >
+                  <option value="cash">Cash</option>
+                  <option value="upi">Direct UPI</option>
+                </select>
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Booking Status</label>
+                <select
+                  value={editBookingModal.bookingStatus}
+                  onChange={(e) => setEditBookingModal({ ...editBookingModal, bookingStatus: e.target.value })}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-sm"
+                >
+                  <option value="requested">Requested</option>
+                  <option value="accepted">Accepted</option>
+                  <option value="confirmed">Confirmed</option>
+                  <option value="completed">Completed</option>
+                  <option value="rejected">Rejected</option>
+                  <option value="cancelled">Cancelled</option>
+                </select>
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Payment Status</label>
+                <select
+                  value={editBookingModal.paymentStatus}
+                  onChange={(e) => setEditBookingModal({ ...editBookingModal, paymentStatus: e.target.value })}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-sm"
+                >
+                  <option value="cash_pending">Cash Pending</option>
+                  <option value="cash_collected">Cash Collected</option>
+                  <option value="upi_pending">UPI Pending</option>
+                  <option value="upi_paid">UPI Paid</option>
+                  <option value="refunded">Refunded</option>
+                  <option value="failed">Failed</option>
+                </select>
+              </div>
+            </div>
+            <div>
+              <label className="block font-semibold text-slate-600 mb-1">Cancellation / Admin Note</label>
+              <input
+                type="text"
+                value={editBookingModal.cancellationReason}
+                onChange={(e) => setEditBookingModal({ ...editBookingModal, cancellationReason: e.target.value })}
+                className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setEditBookingModal(null)} className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-semibold cursor-pointer">
+                Cancel
+              </button>
+              <button type="submit" disabled={savingBooking} className="px-4 py-2 rounded-xl bg-[#20A66A] text-white text-xs font-semibold cursor-pointer">
+                {savingBooking ? 'Saving...' : 'Save Booking'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* EDIT COMMISSION RULE MODAL */}
+      {editRuleModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+          <form onSubmit={handleSaveRuleEdit} className="bg-white rounded-2xl border border-slate-200 w-full max-w-md p-6 space-y-4 text-xs">
+            <h3 className="text-base font-bold text-[#14213D]">Edit Commission Plan</h3>
+            <div>
+              <label className="block font-semibold text-slate-600 mb-1">Plan Name *</label>
+              <input
+                type="text"
+                required
+                value={editRuleModal.name}
+                onChange={(e) => setEditRuleModal({ ...editRuleModal, name: e.target.value })}
+                className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm"
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Type</label>
+                <select
+                  value={editRuleModal.commissionType}
+                  onChange={(e) => setEditRuleModal({ ...editRuleModal, commissionType: e.target.value })}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-sm"
+                >
+                  <option value="percentage">Percentage (%)</option>
+                  <option value="fixed">Fixed Fee (₹)</option>
+                </select>
+              </div>
+              {editRuleModal.commissionType === 'fixed' ? (
+                <div>
+                  <label className="block font-semibold text-slate-600 mb-1">Fixed (₹)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={editRuleModal.fixedInr}
+                    onChange={(e) => setEditRuleModal({ ...editRuleModal, fixedInr: Number(e.target.value) })}
+                    className="w-full h-10 px-3 rounded-xl border border-slate-200 font-mono text-sm"
+                  />
+                </div>
+              ) : (
+                <div>
+                  <label className="block font-semibold text-slate-600 mb-1">Percentage (%)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={50}
+                    step={0.5}
+                    value={editRuleModal.percentage}
+                    onChange={(e) => setEditRuleModal({ ...editRuleModal, percentage: Number(e.target.value) })}
+                    className="w-full h-10 px-3 rounded-xl border border-slate-200 font-mono text-sm"
+                  />
+                </div>
+              )}
+            </div>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setEditRuleModal(null)} className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-semibold cursor-pointer">
+                Cancel
+              </button>
+              <button type="submit" className="px-4 py-2 rounded-xl bg-[#20A66A] text-white text-xs font-semibold cursor-pointer">
+                Save Rule
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* EDIT REVIEW MODAL */}
+      {editReviewModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+          <form onSubmit={handleSaveReviewEdit} className="bg-white rounded-2xl border border-slate-200 w-full max-w-md p-6 space-y-4 text-xs">
+            <h3 className="text-base font-bold text-[#14213D]">Edit Review</h3>
+            <div>
+              <label className="block font-semibold text-slate-600 mb-1">Rating (1–5)</label>
+              <input
+                type="number"
+                min={1}
+                max={5}
+                value={editReviewModal.rating}
+                onChange={(e) => setEditReviewModal({ ...editReviewModal, rating: Number(e.target.value) })}
+                className="w-full h-10 px-3 rounded-xl border border-slate-200 font-mono text-sm"
+              />
+            </div>
+            <div>
+              <label className="block font-semibold text-slate-600 mb-1">Review Comment</label>
+              <textarea
+                rows={3}
+                value={editReviewModal.comment}
+                onChange={(e) => setEditReviewModal({ ...editReviewModal, comment: e.target.value })}
+                className="w-full p-2.5 rounded-xl border border-slate-200 text-sm"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setEditReviewModal(null)} className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-semibold cursor-pointer">
+                Cancel
+              </button>
+              <button type="submit" className="px-4 py-2 rounded-xl bg-[#20A66A] text-white text-xs font-semibold cursor-pointer">
+                Update Review
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* EDIT SUPPORT TICKET MODAL */}
+      {editTicketModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+          <form onSubmit={handleSaveTicketEdit} className="bg-white rounded-2xl border border-slate-200 w-full max-w-md p-6 space-y-4 text-xs">
+            <h3 className="text-base font-bold text-[#14213D]">Edit Support Ticket: {editTicketModal.subject}</h3>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Status</label>
+                <select
+                  value={editTicketModal.status}
+                  onChange={(e) => setEditTicketModal({ ...editTicketModal, status: e.target.value })}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-sm"
+                >
+                  <option value="open">Open</option>
+                  <option value="in_review">In Review</option>
+                  <option value="resolved">Resolved</option>
+                  <option value="closed">Closed</option>
+                </select>
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Priority</label>
+                <select
+                  value={editTicketModal.priority}
+                  onChange={(e) => setEditTicketModal({ ...editTicketModal, priority: e.target.value })}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-sm"
+                >
+                  <option value="low">Low</option>
+                  <option value="medium">Medium</option>
+                  <option value="high">High</option>
+                  <option value="urgent">Urgent</option>
+                </select>
+              </div>
+            </div>
+            <div>
+              <label className="block font-semibold text-slate-600 mb-1">Admin Resolution Notes</label>
+              <textarea
+                rows={3}
+                value={editTicketModal.adminNotes}
+                onChange={(e) => setEditTicketModal({ ...editTicketModal, adminNotes: e.target.value })}
+                className="w-full p-2.5 rounded-xl border border-slate-200 text-sm"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setEditTicketModal(null)} className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-semibold cursor-pointer">
+                Cancel
+              </button>
+              <button type="submit" className="px-4 py-2 rounded-xl bg-[#20A66A] text-white text-xs font-semibold cursor-pointer">
+                Save Ticket
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* CONFIRM DELETE MODAL */}
+      {confirmDelete && (
+        <div className="fixed inset-0 z-50 bg-slate-950/70 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-slate-200 w-full max-w-md p-6 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-red-50 text-red-600 flex items-center justify-center shrink-0">
+                <ShieldAlert className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-base font-bold text-[#14213D]">{confirmDelete.title}</h3>
+                <p className="text-xs text-slate-600 mt-1">{confirmDelete.message}</p>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => setConfirmDelete(null)}
+                className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-semibold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={handleConfirmDelete}
+                className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
+              >
+                {deleting ? 'Deleting...' : 'Confirm Delete'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
