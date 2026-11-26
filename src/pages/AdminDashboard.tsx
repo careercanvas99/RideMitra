@@ -10,6 +10,7 @@ import {
   Edit3,
   Eye,
   FileText,
+  IndianRupee,
   LifeBuoy,
   Menu,
   Percent,
@@ -27,10 +28,12 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { calculateTripCommission, CommissionType, formatINR } from '../lib/commission';
-import { AppPage } from '../types/ridemitra';
+import { AppPage, TripwisePaymentsResponse } from '../types/ridemitra';
+import { TripwisePaymentsView, formatPaytmStatusLabel } from '../components/TripwisePaymentsView';
 
 type AdminTab =
   | 'dashboard'
+  | 'tripwise-payments'
   | 'verifications'
   | 'commissions'
   | 'upi-settings'
@@ -160,6 +163,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
 
   const [overview, setOverview] = useState<AdminOverview | null>(null);
   const [commMgmt, setCommMgmt] = useState<CommissionManagementData | null>(null);
+  const [tripwiseData, setTripwiseData] = useState<TripwisePaymentsResponse | null>(null);
   const [users, setUsers] = useState<any[]>([]);
   const [rides, setRides] = useState<any[]>([]);
   const [bookings, setBookings] = useState<any[]>([]);
@@ -168,6 +172,10 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
   const [tickets, setTickets] = useState<any[]>([]);
   const [auditLogs, setAuditLogs] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
+
+  // Filters for Tripwise Paytm Payments
+  const [tripwiseSearch, setTripwiseSearch] = useState('');
+  const [tripwiseStatusFilter, setTripwiseStatusFilter] = useState('all');
 
   // Filters for Commission & Settlement Console
   const [searchQuery, setSearchQuery] = useState('');
@@ -295,10 +303,18 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
         toDate,
       }).toString();
 
-      const [ovRes, cmRes, paySetRes, uRes, rRes, bRes, cRes, revRes, tRes, aRes] =
+      const tripwiseQs = new URLSearchParams({
+        role: 'admin',
+        scope,
+        status: tripwiseStatusFilter,
+        q: tripwiseSearch.trim(),
+      }).toString();
+
+      const [ovRes, cmRes, twRes, paySetRes, uRes, rRes, bRes, cRes, revRes, tRes, aRes] =
         await Promise.all([
           authFetch(`/api/admin/overview?scope=${scope}`),
           authFetch(`/api/admin/commission-management?${qs}`),
+          authFetch(`/api/payments/tripwise?${tripwiseQs}`),
           authFetch('/api/admin/payment-settings'),
           authFetch('/api/admin/users'),
           authFetch('/api/admin/rides'),
@@ -311,6 +327,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
 
       if (ovRes.ok) setOverview(await ovRes.json());
       if (cmRes.ok) setCommMgmt(await cmRes.json());
+      if (twRes.ok) setTripwiseData(await twRes.json());
       if (paySetRes.ok) {
         const ps = (await paySetRes.json()).settings;
         if (ps) {
@@ -335,7 +352,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
     } finally {
       setLoading(false);
     }
-  }, [authFetch, fromDate, isSuperAdmin, profile, scope, searchQuery, statusFilter, toDate]);
+  }, [authFetch, fromDate, isSuperAdmin, profile, scope, searchQuery, statusFilter, toDate, tripwiseSearch, tripwiseStatusFilter]);
 
   useEffect(() => {
     loadAll();
@@ -372,6 +389,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
     icon: React.ComponentType<{ className?: string }>;
   }> = [
     { id: 'dashboard', label: 'Dashboard', icon: BarChart3 },
+    { id: 'tripwise-payments', label: 'Tripwise Payments', icon: IndianRupee },
     {
       id: 'verifications',
       label: pendingSettlementsCount > 0 ? `Payment Verification (${pendingSettlementsCount})` : 'Payment Verification',
@@ -381,7 +399,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
     { id: 'upi-settings', label: 'Platform UPI & QR', icon: QrCode },
     { id: 'drivers', label: 'Drivers & Verification', icon: UserCheck },
     { id: 'rides', label: 'Ride Management', icon: Car },
-    { id: 'bookings', label: 'Bookings & Cash Rides', icon: ClipboardList },
+    { id: 'bookings', label: 'Bookings & Paytm Payments', icon: ClipboardList },
     { id: 'reports', label: 'Revenue Reports', icon: FileText },
     { id: 'users', label: 'Users', icon: Users },
     { id: 'passengers', label: 'Passengers', icon: Users },
@@ -938,9 +956,9 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
       pickupStop: b.pickupStop || '',
       dropoffStop: b.dropoffStop || '',
       seatsBooked: b.seatsBooked || 1,
-      paymentMethod: b.paymentMethod || 'cash',
+      paymentMethod: b.paymentMethod || 'paytm',
       bookingStatus: b.bookingStatus || 'requested',
-      paymentStatus: b.paymentStatus || 'cash_pending',
+      paymentStatus: b.paymentStatus || 'paytm_pending',
       cancellationReason: b.cancellationReason || '',
     });
   };
@@ -1217,7 +1235,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
                 {sidebarItems.find((i) => i.id === activeTab)?.label}
               </h1>
               <p className="text-xs text-slate-500">
-                RideMitra Revenue-Sharing, Cash Compliance & Manual UPI Verification · INR (₹)
+                RideMitra Paytm PG Payments, Tripwise Ledger &amp; Commission Compliance · INR (₹)
               </p>
             </div>
           </div>
@@ -1365,6 +1383,19 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
               </div>
             </div>
           </div>
+        )}
+
+        {/* TAB: TRIPWISE PAYTM PAYMENTS */}
+        {activeTab === 'tripwise-payments' && (
+          <TripwisePaymentsView
+            role="admin"
+            data={tripwiseData}
+            loading={loading}
+            searchValue={tripwiseSearch}
+            onSearchChange={setTripwiseSearch}
+            statusFilter={tripwiseStatusFilter}
+            onStatusFilterChange={setTripwiseStatusFilter}
+          />
         )}
 
         {/* TAB: PAYMENT VERIFICATION */}
@@ -1624,7 +1655,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
                     { label: 'Generated', val: formatINR(commMgmt.summary.totalGeneratedPaise), mono: true },
                     { label: 'Collected', val: formatINR(commMgmt.summary.totalCollectedPaise), mono: true },
                     { label: 'Pending Dues', val: formatINR(commMgmt.summary.totalPendingPaise), mono: true },
-                    { label: 'Cash Paid Rides', val: commMgmt.summary.cashPaidRidesCount },
+                    { label: 'Paytm Paid Rides', val: commMgmt.summary.cashPaidRidesCount },
                     { label: 'Verify Queue', val: commMgmt.summary.pendingVerificationCount },
                     { label: 'Active Drivers', val: commMgmt.summary.activeDriversCount },
                     { label: 'With Pending Dues', val: commMgmt.summary.pendingCommissionDriversCount },
@@ -2452,14 +2483,14 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
           </div>
         )}
 
-        {/* TAB: BOOKINGS & CASH RIDES */}
+        {/* TAB: BOOKINGS & PAYTM PAYMENTS */}
         {(activeTab === 'bookings' || activeTab === 'reports') && (
           <div className="space-y-6">
             {activeTab === 'reports' && commMgmt && (
               <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3 overflow-x-auto">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="text-sm font-bold text-[#14213D]">
-                    Cash Payment Rides ({commMgmt.cashRides.length})
+                    Paytm &amp; Trip Payment Records ({commMgmt.cashRides.length})
                   </h3>
                   <button
                     type="button"
@@ -2474,7 +2505,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
                     <tr className="border-b border-slate-200 text-slate-500">
                       <th className="py-2 pr-4">Corridor</th>
                       <th className="py-2 pr-4">Driver</th>
-                      <th className="py-2 pr-4 text-right">Cash Paid</th>
+                      <th className="py-2 pr-4 text-right">Amount Paid</th>
                       <th className="py-2 pr-4 text-right">Driver Net (90%)</th>
                       <th className="py-2 pr-4 text-right">Platform Fee (10%)</th>
                       <th className="py-2">Payment Status</th>
@@ -2497,7 +2528,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
                           {formatINR(cr.adminCommissionPaise)}
                         </td>
                         <td className="py-2.5 capitalize font-semibold">
-                          {cr.paymentStatus.replace('_', ' ')} ({cr.bookingStatus})
+                          {formatPaytmStatusLabel(cr.paymentStatus)} ({cr.bookingStatus})
                         </td>
                       </tr>
                     ))}
@@ -2568,7 +2599,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
                         </td>
                         <td className="py-2.5 pr-4 text-right font-mono tabular-nums">{formatINR(b.driverNetPaise)}</td>
                         <td className="py-2.5 pr-4 capitalize">
-                          <span className="font-semibold">{b.bookingStatus}</span> · {(b.paymentStatus || '').replace('_', ' ')}
+                          <span className="font-semibold">{b.bookingStatus}</span> · {formatPaytmStatusLabel(b.paymentStatus || '')}
                         </td>
                         <td className="py-2.5 text-right space-x-1.5 whitespace-nowrap">
                           <button
@@ -2905,11 +2936,15 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
                 <span className="font-semibold text-[#14213D]">2 Unpaid Completed Rides</span>
               </div>
               <div className="py-3 flex justify-between">
-                <span className="text-slate-600">Settlement Approval Mode</span>
-                <span className="font-semibold text-[#20A66A]">Manual Super Admin UTR & Screenshot Review</span>
+                <span className="text-slate-600">Payment Gateway Mode</span>
+                <span className="font-semibold text-[#20A66A]">Paytm Payment Gateway (Exclusive) + Checksum Verification</span>
               </div>
               <div className="py-3 flex justify-between">
-                <span className="text-slate-600">PostgreSQL Overbooking & Settlement Lock</span>
+                <span className="text-slate-600">Driver Commission Settlement</span>
+                <span className="font-semibold text-[#20A66A]">Instant Paytm PG Settlement (or Admin Review Fallback)</span>
+              </div>
+              <div className="py-3 flex justify-between">
+                <span className="text-slate-600">PostgreSQL Overbooking &amp; Settlement Lock</span>
                 <span className="font-semibold text-[#20A66A]">Transactional FOR UPDATE Active</span>
               </div>
             </div>
@@ -4070,6 +4105,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
                   onChange={(e) => setEditBookingModal({ ...editBookingModal, paymentMethod: e.target.value })}
                   className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-sm"
                 >
+                  <option value="paytm">Paytm PG</option>
                   <option value="cash">Cash</option>
                   <option value="upi">Direct UPI</option>
                 </select>
@@ -4096,6 +4132,8 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
                   onChange={(e) => setEditBookingModal({ ...editBookingModal, paymentStatus: e.target.value })}
                   className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-sm"
                 >
+                  <option value="paytm_pending">Paytm PG Pending</option>
+                  <option value="paytm_paid">Paytm PG Paid</option>
                   <option value="cash_pending">Cash Pending</option>
                   <option value="cash_collected">Cash Collected</option>
                   <option value="upi_pending">UPI Pending</option>

@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Car, Plus, ShieldCheck, Trash2 } from 'lucide-react';
+import { AlertTriangle, Car, Copy, Plus, ShieldCheck, Trash2 } from 'lucide-react';
 import { LocationInput, SelectedLocation } from '../components/LocationInput';
 import { MapsView } from '../components/MapsView';
 import { useAuth } from '../context/AuthContext';
@@ -13,8 +13,17 @@ interface OfferRidePageProps {
 }
 
 export function OfferRidePage({ mapsEnabled, quotaExceeded, onNavigate }: OfferRidePageProps) {
-  const { profile, driverProfile, vehicles, authFetch, refreshProfile, signInWithGoogle, showToast } =
-    useAuth();
+  const {
+    profile,
+    driverProfile,
+    vehicles,
+    authFetch,
+    refreshProfile,
+    signInWithGoogle,
+    authDomainError,
+    clearAuthDomainError,
+    showToast,
+  } = useAuth();
 
   // Driver onboarding form state
   const [drvName, setDrvName] = useState(profile?.fullName || '');
@@ -66,20 +75,67 @@ export function OfferRidePage({ mapsEnabled, quotaExceeded, onNavigate }: OfferR
 
   if (!profile) {
     return (
-      <div className="max-w-2xl mx-auto px-4 py-16 text-center space-y-5">
+      <div className="max-w-xl mx-auto px-4 py-16 text-center space-y-5">
         <div className="bg-white rounded-2xl border border-slate-200 p-8 space-y-4">
           <Car className="w-12 h-12 text-[#20A66A] mx-auto" />
           <h1 className="text-2xl font-bold text-[#14213D]">Offer a Ride on RideMitra</h1>
           <p className="text-sm text-slate-600">
-            Sign in with your Google account to register your vehicle and publish shared seats across Indian cities.
+            Sign in with your RideMitra Email/Password or Google account to register your vehicle and publish shared seats.
           </p>
-          <button
-            type="button"
-            onClick={signInWithGoogle}
-            className="px-6 py-3 rounded-xl bg-[#14213D] hover:bg-[#1e2f54] text-white text-sm font-semibold cursor-pointer"
-          >
-            Sign in with Google
-          </button>
+          <div className="flex flex-wrap items-center justify-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => onNavigate('login')}
+              className="px-5 py-2.5 rounded-xl bg-[#20A66A] hover:bg-[#1a8d59] text-white text-sm font-semibold cursor-pointer"
+            >
+              Sign In with Password
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('register')}
+              className="px-5 py-2.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-[#14213D] text-sm font-semibold cursor-pointer"
+            >
+              Register
+            </button>
+            <button
+              type="button"
+              onClick={signInWithGoogle}
+              className="px-5 py-2.5 rounded-xl bg-[#14213D] hover:bg-[#1e2f54] text-white text-sm font-semibold cursor-pointer"
+            >
+              Continue with Google
+            </button>
+          </div>
+          {authDomainError && (
+            <div className="rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-left text-xs text-amber-950 space-y-2">
+              <div className="flex items-start gap-2 font-bold">
+                <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                <span>Google Sign-In blocked for {authDomainError.hostname}</span>
+              </div>
+              <p className="text-amber-900">
+                Use <strong>Sign In with Password</strong> above immediately, or add{' '}
+                <span className="font-mono font-semibold">{authDomainError.hostname}</span> to Firebase Console ({authDomainError.projectId}) Authorized Domains.
+              </p>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(authDomainError.hostname);
+                      showToast(`Copied domain: ${authDomainError.hostname}`, 'success');
+                    } catch {
+                      showToast(`Domain: ${authDomainError.hostname}`, 'info');
+                    }
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-white border border-amber-300 font-semibold inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Copy className="w-3 h-3" /> Copy Domain
+                </button>
+                <button type="button" onClick={clearAuthDomainError} className="underline cursor-pointer">
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       </div>
     );
@@ -335,9 +391,9 @@ export function OfferRidePage({ mapsEnabled, quotaExceeded, onNavigate }: OfferR
             </h2>
             <p className="text-xs text-red-800">
               {driverProfile.accountStatus === 'payment_verification'
-                ? 'Your UPI commission payment proof is currently under manual Admin verification. You can publish rides again as soon as it is approved.'
+                ? 'Your Paytm PG commission settlement is currently under review. You can publish rides again as soon as it completes.'
                 : driverProfile.restrictionReason ||
-                  'Your commission payment is pending for 2 completed rides. Please clear your outstanding balance to receive new ride bookings.'}
+                  'Your commission payment is pending for 2 completed rides. Settle your outstanding balance via Paytm PG to receive new ride bookings.'}
             </p>
           </div>
           <button

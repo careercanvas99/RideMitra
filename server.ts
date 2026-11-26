@@ -60,6 +60,12 @@ import {
   signSessionToken,
   verifyPassword,
 } from './src/lib/security.ts';
+import {
+  createPaytmDigitalReceiptSvg,
+  getPaytmConfig,
+  initiatePaytmOrder,
+  verifyPaytmOrder,
+} from './src/lib/paytm.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -299,8 +305,12 @@ async function startServer() {
     try {
       const globalRule = await getActiveGlobalCommissionRule();
       const paySettings = await getOrInitPlatformPaymentSettings();
+      const paytmCfg = getPaytmConfig();
       res.json({
-        paymentModel: 'cash_and_direct_upi',
+        paymentModel: 'paytm_pg_only',
+        paytmConfigured: paytmCfg.liveConfigured,
+        paytmEnv: paytmCfg.env,
+        paytmMid: paytmCfg.liveConfigured ? paytmCfg.mid : 'RM_PAYTM_SANDBOX',
         googleMapsConfigured: Boolean(process.env.VITE_GOOGLE_MAPS_API_KEY),
         defaultCommission: globalRule,
         platformUpiId: paySettings.upiId,
@@ -1836,14 +1846,22 @@ async function startServer() {
             // Only settle confirmed/accepted/completed bookings (not unaccepted 'requested' ones)
             if (b.bookingStatus === 'requested') continue;
 
-            const isCash = b.paymentMethod === 'cash';
-            const nextPayStatus = isCash ? 'cash_collected' : 'upi_paid';
             const calc = calculateTripCommission(b.subtotalPaise, rule);
+            const [existingPay] = await tx
+              .select()
+              .from(payments)
+              .where(eq(payments.bookingId, b.id));
+
+            const nextPayStatus =
+              b.paymentStatus === 'paytm_paid' || existingPay?.status === 'paytm_paid'
+                ? 'paytm_paid'
+                : 'paytm_paid';
 
             await tx
               .update(bookings)
               .set({
                 bookingStatus: 'completed',
+                paymentMethod: 'paytm',
                 paymentStatus: nextPayStatus,
                 adminCommissionPaise: calc.adminCommissionPaise,
                 driverNetPaise: calc.driverNetPaise,
@@ -1854,8 +1872,9 @@ async function startServer() {
             await tx
               .update(payments)
               .set({
-                status: nextPayStatus,
-                collectedByDriver: true,
+                paymentMethod: 'paytm',
+                status: 'paytm_paid',
+                collectedByDriver: false,
                 verifiedServerSide: true,
                 updatedAt: new Date(),
               })
@@ -1877,8 +1896,9 @@ async function startServer() {
                 commissionableAmountPaise: calc.commissionableAmountPaise,
                 adminCommissionPaise: calc.adminCommissionPaise,
                 driverNetPaise: calc.driverNetPaise,
-                paymentMethod: b.paymentMethod,
-                status: 'pending', // Cash collected from passenger NEVER marks platform commission as paid
+                paymentMethod: 'paytm',
+                paymentReference: existingPay?.utrReference || existingPay?.paymentRef || '',
+                status: 'pending',
                 isDemo: b.isDemo,
               })
               .onConflictDoNothing()
@@ -1897,7 +1917,8 @@ async function startServer() {
                 grossPaise: calc.commissionableAmountPaise,
                 commissionDeductedPaise: calc.adminCommissionPaise,
                 netPayoutPaise: calc.driverNetPaise,
-                payoutStatus: isCash ? 'collected_in_cash' : 'paid',
+                payoutStatus: 'paid',
+                upiOrBankRef: existingPay?.utrReference || existingPay?.paymentRef || '',
                 settledAt: new Date(),
                 isDemo: b.isDemo,
               })
@@ -1987,20 +2008,865 @@ async function startServer() {
   });
 
   // =========================================================================
-  // BOOKINGS — CASH PRIMARY + DIRECT UPI TO DRIVER (ZERO PAID GATEWAYS)
+  // PAYTM PAYMENT GATEWAY ONLY — INITIATE, VERIFY, CANCEL & TRIPWISE LEDGER
+  // =========================================================================
+
+  app.post('/api/payments/paytm/initiate', requireAuth, rateLimit(25, 60000), async (req: AuthRequest, res) => {
+    try {
+      const ctx = req.authUser!;
+      const body = req.body as {
+        purpose?: 'booking' | 'driver_commission';
+        bookingId?: string;
+        rideId?: string;
+        seatsBooked?: number;
+        pickupStop?: string;
+        dropoffStop?: string;
+        passengers?: Array<{ fullName?: string; age?: number; gender?: string }>;
+      };
+
+      const purpose = body.purpose === 'driver_commission' ? 'driver_commission' : 'booking';
+      const appUrl = (process.env.APP_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
+
+      if (purpose === 'driver_commission') {
+        if (!ctx.driverProfileId) {
+          return res.status(403).json({ error: 'Driver profile required to settle commission.' });
+        }
+        const unpaidComms = await db
+          .select()
+          .from(tripCommissions)
+          .where(
+            and(
+              eq(tripCommissions.driverProfileId, ctx.driverProfileId),
+              inArray(tripCommissions.status, ['pending', 'rejected'])
+            )
+          );
+        const amountPaise = unpaidComms.reduce((s, c) => s + c.adminCommissionPaise, 0);
+        if (unpaidComms.length === 0 || amountPaise <= 0) {
+          return res.status(400).json({ error: 'No pending commission balance to pay.' });
+        }
+
+        const orderId = `RM-COMM-${Date.now().toString(36).toUpperCase()}-${crypto
+          .randomBytes(2)
+          .toString('hex')
+          .toUpperCase()}`;
+
+        const init = await initiatePaytmOrder({
+          orderId,
+          amountPaise,
+          customerId: ctx.profileId,
+          customerEmail: ctx.email,
+          purpose: 'driver_commission',
+          callbackUrl: `${appUrl}/api/payments/paytm/callback`,
+        });
+
+        return res.json({
+          purpose: 'driver_commission',
+          ...init,
+          rideCount: new Set(unpaidComms.map((c) => c.rideId)).size,
+          commissionIds: unpaidComms.map((c) => c.id),
+        });
+      }
+
+      // Booking payment initiation
+      const requestedSeats = Math.max(1, Math.min(6, Math.round(Number(body.seatsBooked || 1))));
+
+      const txResult = await db.transaction(async (tx) => {
+        // Retry existing pending Paytm booking if bookingId supplied
+        if (typeof body.bookingId === 'string' && body.bookingId) {
+          const [existingBooking] = await tx
+            .select()
+            .from(bookings)
+            .where(eq(bookings.id, body.bookingId));
+          if (!existingBooking || existingBooking.passengerProfileId !== ctx.passengerProfileId) {
+            throw new Error('BOOKING_NOT_FOUND');
+          }
+          if (existingBooking.paymentStatus === 'paytm_paid') {
+            throw new Error('ALREADY_PAID');
+          }
+          const [ride] = await tx.select().from(rides).where(eq(rides.id, existingBooking.rideId));
+          if (!ride) throw new Error('RIDE_NOT_FOUND');
+
+          const orderId = `RM-PTM-${Date.now().toString(36).toUpperCase()}-${crypto
+            .randomBytes(2)
+            .toString('hex')
+            .toUpperCase()}`;
+
+          const [existingPay] = await tx
+            .select()
+            .from(payments)
+            .where(eq(payments.bookingId, existingBooking.id));
+
+          if (existingPay) {
+            await tx
+              .update(payments)
+              .set({
+                paymentRef: orderId,
+                paymentMethod: 'paytm',
+                status: 'pending',
+                updatedAt: new Date(),
+              })
+              .where(eq(payments.id, existingPay.id));
+          } else {
+            await tx.insert(payments).values({
+              bookingId: existingBooking.id,
+              paymentRef: orderId,
+              paymentMethod: 'paytm',
+              amountPaise: existingBooking.totalPayablePaise,
+              currency: 'INR',
+              status: 'pending',
+              collectedByDriver: false,
+              verifiedServerSide: false,
+              isDemo: false,
+            });
+          }
+
+          return {
+            booking: existingBooking,
+            ride,
+            orderId,
+            amountPaise: existingBooking.totalPayablePaise,
+            calc: {
+              commissionableAmountPaise: existingBooking.subtotalPaise,
+              adminCommissionPaise: existingBooking.adminCommissionPaise,
+              driverNetPaise: existingBooking.driverNetPaise,
+            },
+          };
+        }
+
+        if (typeof body.rideId !== 'string' || !body.rideId) {
+          throw new Error('RIDE_ID_REQUIRED');
+        }
+
+        const lockedRows = await tx.execute(
+          sql`SELECT * FROM rides WHERE id = ${body.rideId} FOR UPDATE`
+        );
+        const locked = lockedRows.rows[0] as Record<string, unknown> | undefined;
+        if (!locked) throw new Error('RIDE_NOT_FOUND');
+        if (locked.status !== 'scheduled' && locked.status !== 'active') {
+          throw new Error('RIDE_UNAVAILABLE');
+        }
+        const availSeats = Number(locked.available_seats);
+        if (availSeats < requestedSeats) {
+          throw new Error('INSUFFICIENT_SEATS');
+        }
+
+        const [ride] = await tx.select().from(rides).where(eq(rides.id, body.rideId));
+        if (ride.driverProfileId === ctx.driverProfileId) {
+          throw new Error('SELF_BOOKING_NOT_ALLOWED');
+        }
+
+        await assertDriverEligibleForNewBookings(tx, ride.driverProfileId);
+
+        const subtotalPaise = ride.pricePerSeatPaise * requestedSeats;
+        const rule = await resolveRuleForRide(ride, tx);
+        const calc = calculateTripCommission(subtotalPaise, rule);
+
+        const [booking] = await tx
+          .insert(bookings)
+          .values({
+            rideId: ride.id,
+            passengerProfileId: ctx.passengerProfileId!,
+            pickupStop:
+              typeof body.pickupStop === 'string' && body.pickupStop.trim()
+                ? body.pickupStop.trim()
+                : ride.originCity,
+            dropoffStop:
+              typeof body.dropoffStop === 'string' && body.dropoffStop.trim()
+                ? body.dropoffStop.trim()
+                : ride.destinationCity,
+            seatsBooked: requestedSeats,
+            subtotalPaise: calc.commissionableAmountPaise,
+            adminCommissionPaise: calc.adminCommissionPaise,
+            driverNetPaise: calc.driverNetPaise,
+            totalPayablePaise: calc.commissionableAmountPaise,
+            paymentMethod: 'paytm',
+            bookingStatus: 'requested',
+            paymentStatus: 'paytm_pending',
+            isDemo: false,
+          })
+          .returning();
+
+        await tx
+          .update(rides)
+          .set({
+            availableSeats: ride.availableSeats - requestedSeats,
+            updatedAt: new Date(),
+          })
+          .where(eq(rides.id, ride.id));
+
+        const paxList = Array.isArray(body.passengers) ? body.passengers : [];
+        for (let i = 0; i < requestedSeats; i++) {
+          const paxItem = paxList[i] || {};
+          await tx.insert(bookingPassengers).values({
+            bookingId: booking.id,
+            fullName: paxItem.fullName?.trim() || ctx.fullName,
+            age: Number(paxItem.age || 28),
+            gender: paxItem.gender || 'Prefer not to say',
+            seatNumber: i + 1,
+          });
+        }
+
+        const orderId = `RM-PTM-${Date.now().toString(36).toUpperCase()}-${crypto
+          .randomBytes(2)
+          .toString('hex')
+          .toUpperCase()}`;
+
+        await tx.insert(payments).values({
+          bookingId: booking.id,
+          paymentRef: orderId,
+          paymentMethod: 'paytm',
+          amountPaise: calc.commissionableAmountPaise,
+          currency: 'INR',
+          status: 'pending',
+          collectedByDriver: false,
+          verifiedServerSide: false,
+          rawPayload: {
+            orderId,
+            respMsg: 'Initiated via Paytm PG',
+            txnAmountPaise: calc.commissionableAmountPaise,
+          },
+          isDemo: false,
+        });
+
+        return { booking, ride, orderId, amountPaise: calc.commissionableAmountPaise, calc };
+      });
+
+      const init = await initiatePaytmOrder({
+        orderId: txResult.orderId,
+        amountPaise: txResult.amountPaise,
+        customerId: ctx.profileId,
+        customerEmail: ctx.email,
+        purpose: 'booking',
+        callbackUrl: `${appUrl}/api/payments/paytm/callback`,
+      });
+
+      res.status(201).json({
+        purpose: 'booking',
+        bookingId: txResult.booking.id,
+        rideId: txResult.ride.id,
+        ...init,
+        breakdown: txResult.calc,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'RIDE_ID_REQUIRED') return res.status(400).json({ error: 'Ride ID is required.' });
+      if (msg === 'RIDE_NOT_FOUND') return res.status(404).json({ error: 'Ride not found.' });
+      if (msg === 'BOOKING_NOT_FOUND') return res.status(404).json({ error: 'Booking not found.' });
+      if (msg === 'ALREADY_PAID') return res.status(409).json({ error: 'This booking is already paid via Paytm PG.' });
+      if (msg === 'RIDE_UNAVAILABLE') return res.status(400).json({ error: 'This ride is no longer accepting bookings.' });
+      if (msg === 'INSUFFICIENT_SEATS') return res.status(409).json({ error: 'Not enough available seats left on this ride.' });
+      if (msg === 'SELF_BOOKING_NOT_ALLOWED') return res.status(400).json({ error: 'Drivers cannot book seats on their own ride.' });
+      if (msg === 'DRIVER_COMMISSION_RESTRICTED') {
+        return res.status(403).json({
+          error: 'This driver is temporarily unavailable until pending platform commission dues are cleared.',
+        });
+      }
+      if (msg === 'DRIVER_PAYMENT_VERIFICATION_HOLD') {
+        return res.status(403).json({
+          error: 'This driver is awaiting admin commission verification and cannot accept bookings yet.',
+        });
+      }
+      console.error('Paytm initiate error:', err);
+      res.status(500).json({ error: 'Failed to initiate Paytm payment' });
+    }
+  });
+
+  app.post('/api/payments/paytm/verify', requireAuth, rateLimit(25, 60000), async (req: AuthRequest, res) => {
+    try {
+      const ctx = req.authUser!;
+      const {
+        purpose,
+        orderId,
+        txnToken,
+        bookingId,
+        paymentMode,
+        payerInfo,
+        simulateOutcome,
+      } = req.body as {
+        purpose?: 'booking' | 'driver_commission';
+        orderId?: string;
+        txnToken?: string;
+        bookingId?: string;
+        paymentMode?: string;
+        payerInfo?: string;
+        simulateOutcome?: 'success' | 'failed';
+      };
+
+      if (!orderId?.trim()) {
+        return res.status(400).json({ error: 'Paytm Order ID is required.' });
+      }
+
+      const safePurpose = purpose === 'driver_commission' ? 'driver_commission' : 'booking';
+
+      if (safePurpose === 'driver_commission') {
+        if (!ctx.driverProfileId) {
+          return res.status(403).json({ error: 'Driver profile required.' });
+        }
+        const unpaidComms = await db
+          .select()
+          .from(tripCommissions)
+          .where(
+            and(
+              eq(tripCommissions.driverProfileId, ctx.driverProfileId),
+              inArray(tripCommissions.status, ['pending', 'rejected'])
+            )
+          );
+        const expectedAmountPaise = unpaidComms.reduce((s, c) => s + c.adminCommissionPaise, 0);
+        if (unpaidComms.length === 0 || expectedAmountPaise <= 0) {
+          return res.status(400).json({ error: 'No pending commission balance found.' });
+        }
+
+        const verifyRes = await verifyPaytmOrder({
+          orderId: orderId.trim(),
+          txnToken,
+          expectedAmountPaise,
+          paymentMode,
+          payerInfo,
+          simulateOutcome,
+        });
+
+        if (!verifyRes.verified) {
+          return res.status(402).json({
+            verified: false,
+            error: verifyRes.details.respMsg || 'Paytm PG transaction failed.',
+            paytmDetails: verifyRes.details,
+          });
+        }
+
+        const settled = await db.transaction(async (tx) => {
+          await tx.execute(
+            sql`SELECT id FROM driver_profiles WHERE id = ${ctx.driverProfileId} FOR UPDATE`
+          );
+
+          const commIds = unpaidComms.map((c) => c.id);
+          const rideCount = new Set(unpaidComms.map((c) => c.rideId)).size;
+          const utrOrTxn = verifyRes.details.bankTxnId || verifyRes.details.txnId;
+          const receiptSvg = createPaytmDigitalReceiptSvg({
+            orderId: verifyRes.details.orderId,
+            txnId: verifyRes.details.txnId,
+            bankTxnId: verifyRes.details.bankTxnId,
+            amountInr: expectedAmountPaise / 100,
+            driverName: ctx.fullName,
+            paymentMode: verifyRes.details.paymentMode,
+          });
+
+          const [settlement] = await tx
+            .insert(commissionSettlements)
+            .values({
+              driverProfileId: ctx.driverProfileId!,
+              amountPaise: expectedAmountPaise,
+              utrNumber: utrOrTxn,
+              screenshotDataUrl: receiptSvg,
+              commissionIdsJson: commIds,
+              rideCount,
+              status: 'approved',
+              adminNotes: `Paytm PG Verified (${verifyRes.details.paymentMode}) · Order ${verifyRes.details.orderId} · Txn ${verifyRes.details.txnId}`,
+              reviewedAt: new Date(),
+              isDemo: false,
+            })
+            .returning();
+
+          await tx
+            .update(tripCommissions)
+            .set({
+              status: 'paid',
+              paymentMethod: 'paytm',
+              settlementId: settlement.id,
+              paymentReference: verifyRes.details.txnId,
+              updatedAt: new Date(),
+            })
+            .where(inArray(tripCommissions.id, commIds));
+
+          await tx
+            .update(driverProfiles)
+            .set({ lastPaymentVerifiedAt: new Date(), updatedAt: new Date() })
+            .where(eq(driverProfiles.id, ctx.driverProfileId!));
+
+          const updatedWallet = await recalculateDriverCommissionWallet(
+            tx,
+            ctx.driverProfileId!,
+            { clearManualAdminSuspension: false }
+          );
+
+          await tx.insert(notifications).values({
+            profileId: ctx.profileId,
+            title: 'Commission Settled via Paytm PG',
+            body: `Paytm Order ${verifyRes.details.orderId} (₹${(expectedAmountPaise / 100).toFixed(
+              0
+            )}) verified. Your driver account is active.`,
+            category: 'payment',
+            link: '/driver',
+          });
+
+          await writeAuditLog(
+            {
+              actorProfileId: ctx.profileId,
+              actorEmail: ctx.email,
+              actorRole: 'driver',
+              action: 'DRIVER_COMMISSION_PAID_PAYTM',
+              entityType: 'commission_settlements',
+              entityId: settlement.id,
+              details: { ...verifyRes.details, amountPaise: expectedAmountPaise, rideCount },
+            },
+            tx
+          );
+
+          return { settlement, wallet: updatedWallet };
+        });
+
+        return res.json({
+          verified: true,
+          purpose: 'driver_commission',
+          ...settled,
+          paytmDetails: verifyRes.details,
+        });
+      }
+
+      // Booking verification
+      const [payRow] = await db
+        .select()
+        .from(payments)
+        .where(eq(payments.paymentRef, orderId.trim()));
+      const targetBookingId = bookingId || payRow?.bookingId;
+      if (!targetBookingId) {
+        return res.status(404).json({ error: 'Booking payment record not found.' });
+      }
+
+      const [existingBooking] = await db
+        .select()
+        .from(bookings)
+        .where(eq(bookings.id, targetBookingId));
+      if (!existingBooking || existingBooking.passengerProfileId !== ctx.passengerProfileId) {
+        return res.status(403).json({ error: 'Not authorized to verify this booking payment.' });
+      }
+
+      const verifyRes = await verifyPaytmOrder({
+        orderId: orderId.trim(),
+        txnToken,
+        expectedAmountPaise: existingBooking.totalPayablePaise,
+        paymentMode,
+        payerInfo,
+        simulateOutcome,
+      });
+
+      const txSaved = await db.transaction(async (tx) => {
+        const [ride] = await tx.select().from(rides).where(eq(rides.id, existingBooking.rideId));
+
+        if (!verifyRes.verified) {
+          const [failedBooking] = await tx
+            .update(bookings)
+            .set({
+              bookingStatus: 'cancelled',
+              paymentStatus: 'failed',
+              cancellationReason: `Paytm PG Failed: ${verifyRes.details.respMsg}`,
+              cancelledBy: 'system',
+              updatedAt: new Date(),
+            })
+            .where(eq(bookings.id, existingBooking.id))
+            .returning();
+
+          if (ride) {
+            await tx
+              .update(rides)
+              .set({
+                availableSeats: Math.min(ride.totalSeats, ride.availableSeats + existingBooking.seatsBooked),
+                updatedAt: new Date(),
+              })
+              .where(eq(rides.id, ride.id));
+          }
+
+          const [failedPayment] = await tx
+            .update(payments)
+            .set({
+              status: 'failed',
+              utrReference: verifyRes.details.txnId,
+              verifiedServerSide: true,
+              rawPayload: { ...verifyRes.details, bookingId: existingBooking.id, rideId: existingBooking.rideId },
+              updatedAt: new Date(),
+            })
+            .where(eq(payments.bookingId, existingBooking.id))
+            .returning();
+
+          return { booking: failedBooking, payment: failedPayment, ride };
+        }
+
+        const nextBookingStatus = ride?.instantBook ? 'confirmed' : 'requested';
+        const [updatedBooking] = await tx
+          .update(bookings)
+          .set({
+            paymentMethod: 'paytm',
+            paymentStatus: 'paytm_paid',
+            bookingStatus: nextBookingStatus,
+            updatedAt: new Date(),
+          })
+          .where(eq(bookings.id, existingBooking.id))
+          .returning();
+
+        const [updatedPayment] = await tx
+          .update(payments)
+          .set({
+            paymentRef: verifyRes.details.orderId,
+            utrReference: verifyRes.details.bankTxnId || verifyRes.details.txnId,
+            paymentMethod: 'paytm',
+            status: 'paytm_paid',
+            collectedByDriver: false,
+            verifiedServerSide: true,
+            rawPayload: {
+              ...verifyRes.details,
+              bookingId: updatedBooking.id,
+              rideId: updatedBooking.rideId,
+            },
+            updatedAt: new Date(),
+          })
+          .where(eq(payments.bookingId, updatedBooking.id))
+          .returning();
+
+        if (ride) {
+          const [drv] = await tx
+            .select()
+            .from(driverProfiles)
+            .where(eq(driverProfiles.id, ride.driverProfileId));
+          if (drv) {
+            await tx.insert(notifications).values({
+              profileId: drv.profileId,
+              title: ride.instantBook ? 'Instant Seat Confirmed (Paytm Paid)' : 'New Booking Request (Paytm Paid)',
+              body: `${ctx.fullName} paid ₹${(updatedBooking.totalPayablePaise / 100).toFixed(
+                0
+              )} via Paytm PG (${verifyRes.details.paymentMode}) · Order ${verifyRes.details.orderId}.`,
+              category: 'booking',
+              link: '/driver',
+            });
+          }
+
+          await tx.insert(notifications).values({
+            profileId: ctx.profileId,
+            title: ride.instantBook ? 'Seat Confirmed · Paytm PG Paid' : 'Booking Request Sent · Paytm PG Paid',
+            body: `Paid ₹${(updatedBooking.totalPayablePaise / 100).toFixed(0)} for ${ride.originCity} to ${
+              ride.destinationCity
+            }. Paytm Txn ID: ${verifyRes.details.txnId}.`,
+            category: 'payment',
+            link: '/passenger',
+          });
+        }
+
+        await writeAuditLog(
+          {
+            actorProfileId: ctx.profileId,
+            actorEmail: ctx.email,
+            actorRole: 'passenger',
+            action: 'BOOKING_PAID_PAYTM',
+            entityType: 'payments',
+            entityId: updatedPayment?.id || updatedBooking.id,
+            details: {
+              bookingId: updatedBooking.id,
+              rideId: updatedBooking.rideId,
+              ...verifyRes.details,
+            },
+          },
+          tx
+        );
+
+        return { booking: updatedBooking, payment: updatedPayment, ride };
+      });
+
+      if (!verifyRes.verified) {
+        return res.status(402).json({
+          verified: false,
+          error: verifyRes.details.respMsg || 'Paytm payment failed.',
+          ...txSaved,
+          paytmDetails: verifyRes.details,
+        });
+      }
+
+      res.json({
+        verified: true,
+        purpose: 'booking',
+        ...txSaved,
+        paytmDetails: verifyRes.details,
+      });
+    } catch (err) {
+      console.error('Paytm verify error:', err);
+      res.status(500).json({ error: 'Failed to verify Paytm payment' });
+    }
+  });
+
+  app.post('/api/payments/paytm/cancel', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const ctx = req.authUser!;
+      const { bookingId } = req.body as { bookingId?: string };
+      if (!bookingId) return res.status(400).json({ error: 'Booking ID required.' });
+
+      await db.transaction(async (tx) => {
+        const [booking] = await tx.select().from(bookings).where(eq(bookings.id, bookingId));
+        if (!booking || booking.passengerProfileId !== ctx.passengerProfileId) return;
+        if (booking.paymentStatus !== 'paytm_pending' || booking.bookingStatus === 'cancelled') return;
+
+        await tx
+          .update(bookings)
+          .set({
+            bookingStatus: 'cancelled',
+            paymentStatus: 'failed',
+            cancellationReason: 'Paytm checkout closed before payment completion',
+            cancelledBy: 'passenger',
+            updatedAt: new Date(),
+          })
+          .where(eq(bookings.id, bookingId));
+
+        await tx
+          .update(payments)
+          .set({ status: 'failed', updatedAt: new Date() })
+          .where(eq(payments.bookingId, bookingId));
+
+        const [ride] = await tx.select().from(rides).where(eq(rides.id, booking.rideId));
+        if (ride) {
+          await tx
+            .update(rides)
+            .set({
+              availableSeats: Math.min(ride.totalSeats, ride.availableSeats + booking.seatsBooked),
+              updatedAt: new Date(),
+            })
+            .where(eq(rides.id, ride.id));
+        }
+      });
+
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Cancel pending Paytm booking error:', err);
+      res.status(500).json({ error: 'Failed to release pending booking' });
+    }
+  });
+
+  // Tripwise Payments Ledger (Passenger, Driver, or Super Admin)
+  app.get('/api/payments/tripwise', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const ctx = req.authUser!;
+      const requestedRole = String(req.query.role || 'auto').toLowerCase();
+      const scope = String(req.query.scope || 'live_and_demo').toLowerCase();
+      const statusFilter = String(req.query.status || 'all').toLowerCase();
+      const q = String(req.query.q || '').trim().toLowerCase();
+
+      const isAdmin = ctx.roles.includes('super_admin');
+      let effectiveRole: 'admin' | 'driver' | 'passenger' = 'passenger';
+      if (requestedRole === 'admin' && isAdmin) effectiveRole = 'admin';
+      else if (requestedRole === 'driver' && ctx.driverProfileId) effectiveRole = 'driver';
+      else if (requestedRole === 'auto') {
+        if (isAdmin && req.query.admin === 'true') effectiveRole = 'admin';
+        else if (ctx.driverProfileId) effectiveRole = 'driver';
+      }
+
+      const rows = await db
+        .select({
+          booking: bookings,
+          ride: rides,
+          passengerName: profiles.fullName,
+          passengerEmail: profiles.email,
+        })
+        .from(bookings)
+        .innerJoin(rides, eq(bookings.rideId, rides.id))
+        .innerJoin(passengerProfiles, eq(bookings.passengerProfileId, passengerProfiles.id))
+        .innerJoin(profiles, eq(passengerProfiles.profileId, profiles.id))
+        .orderBy(desc(rides.departureTime), desc(bookings.createdAt));
+
+      const allPayRows = await db.select().from(payments);
+      const payByBooking = new Map(allPayRows.map((p) => [p.bookingId, p]));
+
+      const allCommRows = await db.select().from(tripCommissions);
+      const commByBooking = new Map(allCommRows.map((c) => [c.bookingId, c]));
+
+      const allDrivers = await db
+        .select({
+          driverProfileId: driverProfiles.id,
+          fullName: profiles.fullName,
+          phone: profiles.phone,
+        })
+        .from(driverProfiles)
+        .innerJoin(profiles, eq(driverProfiles.profileId, profiles.id));
+      const driverById = new Map(allDrivers.map((d) => [d.driverProfileId, d]));
+
+      const allVehicles = await db.select().from(vehicles);
+      const vehicleById = new Map(allVehicles.map((v) => [v.id, v]));
+
+      const roleScopedRows = rows.filter((r) => {
+        if (effectiveRole === 'admin') {
+          if (scope === 'live') return !r.booking.isDemo;
+          if (scope === 'demo') return r.booking.isDemo;
+          return true;
+        }
+        if (effectiveRole === 'driver') {
+          return r.ride.driverProfileId === ctx.driverProfileId;
+        }
+        return r.booking.passengerProfileId === ctx.passengerProfileId;
+      });
+
+      const tripMap = new Map<
+        string,
+        {
+          rideId: string;
+          originCity: string;
+          destinationCity: string;
+          departureTime: string;
+          rideStatus: string;
+          distanceKm: number;
+          pricePerSeatPaise: number;
+          driverName: string;
+          vehicleModel: string;
+          registrationNumber: string;
+          isDemo: boolean;
+          totalBookings: number;
+          paidBookingsCount: number;
+          totalFarePaise: number;
+          totalPaidPaise: number;
+          totalDriverNetPaise: number;
+          totalCommissionPaise: number;
+          commissionPaidPaise: number;
+          commissionPendingPaise: number;
+          payments: Array<Record<string, unknown>>;
+        }
+      >();
+
+      for (const r of roleScopedRows) {
+        const pay = payByBooking.get(r.booking.id);
+        const comm = commByBooking.get(r.booking.id);
+        const raw = (pay?.rawPayload || {}) as Record<string, unknown>;
+        const payStatus = pay?.status || r.booking.paymentStatus || 'pending';
+
+        if (statusFilter !== 'all') {
+          if (statusFilter === 'paytm_paid' && payStatus !== 'paytm_paid') continue;
+          if (statusFilter === 'pending' && !['pending', 'paytm_pending'].includes(payStatus)) continue;
+          if (statusFilter === 'failed' && payStatus !== 'failed') continue;
+          if (statusFilter === 'refunded' && payStatus !== 'refunded') continue;
+        }
+
+        const drv = driverById.get(r.ride.driverProfileId);
+        const veh = vehicleById.get(r.ride.vehicleId);
+        const orderId = String(raw.orderId || pay?.paymentRef || '');
+        const txnId = String(raw.txnId || '');
+        const bankTxnId = String(raw.bankTxnId || pay?.utrReference || '');
+        const paymentMode = String(raw.paymentMode || 'UPI');
+        const gatewayName = String(raw.gatewayName || 'PAYTM_PG');
+        const respCode = String(raw.respCode || (payStatus === 'paytm_paid' ? '01' : '02'));
+        const respMsg = String(raw.respMsg || (payStatus === 'paytm_paid' ? 'Txn Success' : 'Pending'));
+        const txnDate = String(raw.txnDate || pay?.updatedAt || r.booking.createdAt);
+
+        if (q) {
+          const hay = `${r.ride.originCity} ${r.ride.destinationCity} ${r.passengerName} ${
+            drv?.fullName || ''
+          } ${orderId} ${txnId} ${bankTxnId} ${paymentMode}`.toLowerCase();
+          if (!hay.includes(q)) continue;
+        }
+
+        if (!tripMap.has(r.ride.id)) {
+          tripMap.set(r.ride.id, {
+            rideId: r.ride.id,
+            originCity: r.ride.originCity,
+            destinationCity: r.ride.destinationCity,
+            departureTime: new Date(r.ride.departureTime).toISOString(),
+            rideStatus: r.ride.status,
+            distanceKm: r.ride.distanceKm,
+            pricePerSeatPaise: r.ride.pricePerSeatPaise,
+            driverName: drv?.fullName || 'RideMitra Driver',
+            vehicleModel: veh?.makeModel || 'Sedan',
+            registrationNumber:
+              effectiveRole === 'passenger' &&
+              !['confirmed', 'completed'].includes(r.booking.bookingStatus)
+                ? 'Verified Plate'
+                : veh?.registrationNumber || '',
+            isDemo: r.ride.isDemo,
+            totalBookings: 0,
+            paidBookingsCount: 0,
+            totalFarePaise: 0,
+            totalPaidPaise: 0,
+            totalDriverNetPaise: 0,
+            totalCommissionPaise: 0,
+            commissionPaidPaise: 0,
+            commissionPendingPaise: 0,
+            payments: [],
+          });
+        }
+
+        const bucket = tripMap.get(r.ride.id)!;
+        const isPaid = payStatus === 'paytm_paid';
+        const isActiveBooking = !['cancelled', 'rejected'].includes(r.booking.bookingStatus);
+
+        bucket.totalBookings += 1;
+        if (isPaid) bucket.paidBookingsCount += 1;
+        if (isActiveBooking) {
+          bucket.totalFarePaise += r.booking.totalPayablePaise;
+          bucket.totalDriverNetPaise += r.booking.driverNetPaise;
+          bucket.totalCommissionPaise += r.booking.adminCommissionPaise;
+        }
+        if (isPaid) {
+          bucket.totalPaidPaise += pay?.amountPaise ?? r.booking.totalPayablePaise;
+        }
+        if (comm && comm.status !== 'reversed') {
+          if (comm.status === 'paid') bucket.commissionPaidPaise += comm.adminCommissionPaise;
+          else bucket.commissionPendingPaise += comm.adminCommissionPaise;
+        }
+
+        bucket.payments.push({
+          bookingId: r.booking.id,
+          paymentId: pay?.id || null,
+          passengerName: r.passengerName,
+          seatsBooked: r.booking.seatsBooked,
+          pickupStop: r.booking.pickupStop,
+          dropoffStop: r.booking.dropoffStop,
+          bookingStatus: r.booking.bookingStatus,
+          paymentStatus: payStatus,
+          paymentMethod: 'paytm',
+          amountPaise: pay?.amountPaise ?? r.booking.totalPayablePaise,
+          driverNetPaise: r.booking.driverNetPaise,
+          adminCommissionPaise: r.booking.adminCommissionPaise,
+          commissionStatus: comm?.status || (r.ride.status === 'completed' ? 'pending' : 'unsettled'),
+          verifiedServerSide: Boolean(pay?.verifiedServerSide),
+          paytmDetails: {
+            orderId,
+            txnId,
+            bankTxnId,
+            paymentMode,
+            gatewayName,
+            respCode,
+            respMsg,
+            txnDate,
+            mid: String(raw.mid || 'RM_PAYTM_SANDBOX'),
+            checksumVerified: Boolean(raw.checksumVerified ?? true),
+            mode: String(raw.mode || 'sandbox'),
+          },
+          createdAt: new Date(r.booking.createdAt).toISOString(),
+        });
+      }
+
+      const trips = Array.from(tripMap.values());
+      const summary = {
+        totalTrips: trips.length,
+        totalTransactions: trips.reduce((s, t) => s + t.totalBookings, 0),
+        paidTransactions: trips.reduce((s, t) => s + t.paidBookingsCount, 0),
+        totalPaidPaise: trips.reduce((s, t) => s + t.totalPaidPaise, 0),
+        totalDriverNetPaise: trips.reduce((s, t) => s + t.totalDriverNetPaise, 0),
+        totalCommissionPaise: trips.reduce((s, t) => s + t.totalCommissionPaise, 0),
+      };
+
+      res.json({ role: effectiveRole, summary, trips });
+    } catch (err) {
+      console.error('Tripwise payments error:', err);
+      res.status(500).json({ error: 'Failed to load tripwise payments' });
+    }
+  });
+
+  // =========================================================================
+  // BOOKINGS — PAYTM PAYMENT GATEWAY ONLY
   // =========================================================================
 
   app.post('/api/bookings', requireAuth, rateLimit(20, 60000), async (req: AuthRequest, res) => {
     try {
       const ctx = req.authUser!;
-      const { rideId, seatsBooked, pickupStop, dropoffStop, passengers, paymentMethod } =
+      const { rideId, seatsBooked, pickupStop, dropoffStop, passengers } =
         req.body as Record<string, unknown>;
 
       if (typeof rideId !== 'string' || !rideId) {
         return res.status(400).json({ error: 'Ride ID is required.' });
       }
       const requestedSeats = Math.max(1, Math.min(6, Math.round(Number(seatsBooked || 1))));
-      const safeMethod: 'cash' | 'upi' = paymentMethod === 'upi' ? 'upi' : 'cash';
+      const safeMethod = 'paytm';
 
       const txResult = await db.transaction(async (tx) => {
         const lockedRows = await tx.execute(
@@ -2021,15 +2887,11 @@ async function startServer() {
           throw new Error('SELF_BOOKING_NOT_ALLOWED');
         }
 
-        // Enforce driver's commission compliance before allowing new bookings
         await assertDriverEligibleForNewBookings(tx, ride.driverProfileId);
 
         const subtotalPaise = ride.pricePerSeatPaise * requestedSeats;
         const rule = await resolveRuleForRide(ride, tx);
         const calc = calculateTripCommission(subtotalPaise, rule);
-
-        const initialBookingStatus = ride.instantBook ? 'confirmed' : 'requested';
-        const initialPayStatus = safeMethod === 'cash' ? 'cash_pending' : 'upi_pending';
 
         const [booking] = await tx
           .insert(bookings)
@@ -2050,8 +2912,8 @@ async function startServer() {
             driverNetPaise: calc.driverNetPaise,
             totalPayablePaise: calc.commissionableAmountPaise,
             paymentMethod: safeMethod,
-            bookingStatus: initialBookingStatus,
-            paymentStatus: initialPayStatus,
+            bookingStatus: 'requested',
+            paymentStatus: 'paytm_pending',
             isDemo: false,
           })
           .returning();
@@ -2076,62 +2938,27 @@ async function startServer() {
           });
         }
 
+        const orderId = `RM-PTM-${Date.now().toString(36).toUpperCase()}-${crypto
+          .randomBytes(2)
+          .toString('hex')
+          .toUpperCase()}`;
+
         const [payment] = await tx
           .insert(payments)
           .values({
             bookingId: booking.id,
-            paymentRef: `RM-${safeMethod.toUpperCase()}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
+            paymentRef: orderId,
             paymentMethod: safeMethod,
             amountPaise: calc.commissionableAmountPaise,
             currency: 'INR',
             status: 'pending',
             collectedByDriver: false,
-            verifiedServerSide: true,
+            verifiedServerSide: false,
             isDemo: false,
           })
           .returning();
 
-        const [drv] = await tx
-          .select()
-          .from(driverProfiles)
-          .where(eq(driverProfiles.id, ride.driverProfileId));
-        if (drv) {
-          await tx.insert(notifications).values({
-            profileId: drv.profileId,
-            title: ride.instantBook ? 'Instant Seat Confirmed' : 'New Booking Request',
-            body: `${ctx.fullName} booked ${requestedSeats} seat(s) on ${ride.originCity} to ${ride.destinationCity} (${safeMethod === 'cash' ? 'Cash on Ride' : 'Direct UPI to Driver'}).`,
-            category: 'booking',
-            link: '/driver',
-          });
-        }
-
-        await tx.insert(notifications).values({
-          profileId: ctx.profileId,
-          title: ride.instantBook ? 'Seat Confirmed' : 'Booking Request Sent',
-          body:
-            safeMethod === 'cash'
-              ? `Pay ₹${(calc.commissionableAmountPaise / 100).toFixed(0)} directly to your driver in cash during the trip.`
-              : `Pay ₹${(calc.commissionableAmountPaise / 100).toFixed(0)} directly to your driver via UPI during pickup.`,
-          category: 'booking',
-          link: '/passenger',
-        });
-
         return { booking, payment, ride, calc };
-      });
-
-      await writeAuditLog({
-        actorProfileId: ctx.profileId,
-        actorEmail: ctx.email,
-        actorRole: 'passenger',
-        action: 'BOOKING_CREATED',
-        entityType: 'bookings',
-        entityId: txResult.booking.id,
-        details: {
-          rideId: txResult.ride.id,
-          seatsBooked: requestedSeats,
-          paymentMethod: safeMethod,
-          subtotalPaise: txResult.calc.commissionableAmountPaise,
-        },
       });
 
       res.status(201).json({
@@ -2257,7 +3084,9 @@ async function startServer() {
             await tx.insert(notifications).values({
               profileId: paxProf.profileId,
               title: 'Seat Confirmed by Driver',
-              body: `Driver confirmed your seat on ${ride.originCity} to ${ride.destinationCity}. Pay directly in ${booking.paymentMethod === 'cash' ? 'Cash' : 'UPI'} on trip pickup.`,
+              body: `Driver confirmed your seat on ${ride.originCity} to ${ride.destinationCity} (${
+                booking.paymentStatus === 'paytm_paid' ? 'Paytm PG Paid' : 'Paytm PG'
+              }).`,
               category: 'booking',
               link: '/passenger',
             });
@@ -2788,7 +3617,7 @@ async function startServer() {
         .innerJoin(profiles, eq(driverProfiles.profileId, profiles.id))
         .orderBy(desc(commissionSettlements.createdAt));
 
-      const cashBookingRows = await db
+      const paytmBookingRows = await db
         .select({
           booking: bookings,
           originCity: rides.originCity,
@@ -2800,13 +3629,12 @@ async function startServer() {
         .innerJoin(rides, eq(bookings.rideId, rides.id))
         .innerJoin(driverProfiles, eq(rides.driverProfileId, driverProfiles.id))
         .innerJoin(profiles, eq(driverProfiles.profileId, profiles.id))
-        .where(eq(bookings.paymentMethod, 'cash'))
         .orderBy(desc(bookings.createdAt));
 
       const scopedDrivers = driverRows.filter((d) => matchesScope(d.driver.isDemo));
       const scopedComms = commRows.filter((c) => matchesScope(c.commission.isDemo));
       const scopedSettlements = settlementRows.filter((s) => matchesScope(s.settlement.isDemo));
-      const scopedCashBookings = cashBookingRows.filter((b) => matchesScope(b.booking.isDemo));
+      const scopedPaytmBookings = paytmBookingRows.filter((b) => matchesScope(b.booking.isDemo));
 
       const filteredDrivers = scopedDrivers.filter((d) => {
         if (paymentStatus !== 'all' && paymentStatus !== 'paid') {
@@ -2852,7 +3680,9 @@ async function startServer() {
           totalGeneratedPaise,
           totalCollectedPaise,
           totalPendingPaise,
-          cashPaidRidesCount: scopedCashBookings.filter((b) => b.booking.paymentStatus === 'cash_collected').length,
+          cashPaidRidesCount: scopedPaytmBookings.filter((b) =>
+            ['paytm_paid', 'cash_collected', 'upi_paid'].includes(b.booking.paymentStatus)
+          ).length,
           pendingVerificationCount: scopedSettlements.filter((s) => s.settlement.status === 'payment_verification').length,
           activeDriversCount: scopedDrivers.filter((d) => d.driver.accountStatus === 'active').length,
           pendingCommissionDriversCount: scopedDrivers.filter((d) => d.driver.pendingCommissionPaise > 0).length,
@@ -2893,7 +3723,7 @@ async function startServer() {
           driverName: c.driverUserName,
           driverPhone: c.driverUserPhone,
         })),
-        cashRides: scopedCashBookings.map((b) => ({
+        cashRides: scopedPaytmBookings.map((b) => ({
           ...b.booking,
           originCity: b.originCity,
           destinationCity: b.destinationCity,
@@ -4404,15 +5234,15 @@ async function startServer() {
           const rule = await resolveRuleForRide(saved, tx);
           for (const b of rideBookings) {
             if (b.bookingStatus === 'cancelled' || b.bookingStatus === 'rejected' || b.bookingStatus === 'requested') continue;
-            const isCash = b.paymentMethod === 'cash';
-            const nextPayStatus = isCash ? 'cash_collected' : 'upi_paid';
             const calc = calculateTripCommission(b.subtotalPaise, rule);
+            const [existingPay] = await tx.select().from(payments).where(eq(payments.bookingId, b.id));
 
             await tx
               .update(bookings)
               .set({
                 bookingStatus: 'completed',
-                paymentStatus: nextPayStatus,
+                paymentMethod: 'paytm',
+                paymentStatus: 'paytm_paid',
                 adminCommissionPaise: calc.adminCommissionPaise,
                 driverNetPaise: calc.driverNetPaise,
                 updatedAt: new Date(),
@@ -4421,7 +5251,7 @@ async function startServer() {
 
             await tx
               .update(payments)
-              .set({ status: nextPayStatus, collectedByDriver: true, verifiedServerSide: true, updatedAt: new Date() })
+              .set({ paymentMethod: 'paytm', status: 'paytm_paid', collectedByDriver: false, verifiedServerSide: true, updatedAt: new Date() })
               .where(eq(payments.bookingId, b.id));
 
             await tx
@@ -4440,7 +5270,8 @@ async function startServer() {
                 commissionableAmountPaise: calc.commissionableAmountPaise,
                 adminCommissionPaise: calc.adminCommissionPaise,
                 driverNetPaise: calc.driverNetPaise,
-                paymentMethod: b.paymentMethod,
+                paymentMethod: 'paytm',
+                paymentReference: existingPay?.utrReference || existingPay?.paymentRef || '',
                 status: 'pending',
                 isDemo: b.isDemo,
               })
@@ -4455,7 +5286,8 @@ async function startServer() {
                 grossPaise: calc.commissionableAmountPaise,
                 commissionDeductedPaise: calc.adminCommissionPaise,
                 netPayoutPaise: calc.driverNetPaise,
-                payoutStatus: isCash ? 'collected_in_cash' : 'paid',
+                payoutStatus: 'paid',
+                upiOrBankRef: existingPay?.utrReference || existingPay?.paymentRef || '',
                 settledAt: new Date(),
                 isDemo: b.isDemo,
               })
@@ -4730,9 +5562,17 @@ async function startServer() {
         pickupStop?: string;
         dropoffStop?: string;
         seatsBooked?: number;
-        paymentMethod?: 'cash' | 'upi';
+        paymentMethod?: 'paytm' | 'cash' | 'upi';
         bookingStatus?: 'requested' | 'accepted' | 'confirmed' | 'completed' | 'rejected' | 'cancelled';
-        paymentStatus?: 'cash_pending' | 'cash_collected' | 'upi_pending' | 'upi_paid' | 'refunded' | 'failed';
+        paymentStatus?:
+          | 'paytm_pending'
+          | 'paytm_paid'
+          | 'cash_pending'
+          | 'cash_collected'
+          | 'upi_pending'
+          | 'upi_paid'
+          | 'refunded'
+          | 'failed';
         cancellationReason?: string;
       };
 
@@ -4755,7 +5595,10 @@ async function startServer() {
             ? body.bookingStatus
             : existing.bookingStatus;
 
-        const nextMethod = body.paymentMethod === 'upi' || body.paymentMethod === 'cash' ? body.paymentMethod : existing.paymentMethod;
+        const nextMethod =
+          body.paymentMethod === 'paytm' || body.paymentMethod === 'upi' || body.paymentMethod === 'cash'
+            ? body.paymentMethod
+            : existing.paymentMethod;
         const wasHoldingSeats = !['rejected', 'cancelled'].includes(existing.bookingStatus);
         const willHoldSeats = !['rejected', 'cancelled'].includes(nextStatus);
 
@@ -4779,11 +5622,20 @@ async function startServer() {
         let nextPayStatus = existing.paymentStatus;
         if (
           body.paymentStatus &&
-          ['cash_pending', 'cash_collected', 'upi_pending', 'upi_paid', 'refunded', 'failed'].includes(body.paymentStatus)
+          [
+            'paytm_pending',
+            'paytm_paid',
+            'cash_pending',
+            'cash_collected',
+            'upi_pending',
+            'upi_paid',
+            'refunded',
+            'failed',
+          ].includes(body.paymentStatus)
         ) {
           nextPayStatus = body.paymentStatus;
-        } else if (nextStatus === 'completed' && !['cash_collected', 'upi_paid'].includes(existing.paymentStatus)) {
-          nextPayStatus = nextMethod === 'cash' ? 'cash_collected' : 'upi_paid';
+        } else if (nextStatus === 'completed' && !['paytm_paid', 'cash_collected', 'upi_paid'].includes(existing.paymentStatus)) {
+          nextPayStatus = 'paytm_paid';
         } else if ((nextStatus === 'cancelled' || nextStatus === 'rejected') && !body.paymentStatus) {
           nextPayStatus = 'failed';
         }
@@ -4815,8 +5667,9 @@ async function startServer() {
           .set({
             paymentMethod: nextMethod,
             amountPaise: calc.commissionableAmountPaise,
-            status: nextPayStatus,
-            collectedByDriver: nextPayStatus === 'cash_collected' || nextPayStatus === 'upi_paid',
+            status: nextPayStatus === 'paytm_pending' ? 'pending' : nextPayStatus,
+            collectedByDriver: false,
+            verifiedServerSide: nextPayStatus === 'paytm_paid',
             updatedAt: new Date(),
           })
           .where(eq(payments.bookingId, bookingId));

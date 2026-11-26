@@ -85,6 +85,116 @@ export async function ensureSeedData(): Promise<void> {
   return seedPromise;
 }
 
+async function migrateDemoPaymentsToPaytmIfNeeded(): Promise<void> {
+  try {
+    const legacyDemoPayments = await db
+      .select()
+      .from(payments)
+      .where(eq(payments.isDemo, true));
+
+    const payModes = ['UPI', 'PAYTM_WALLET', 'DEBIT_CARD', 'NET_BANKING'];
+    const gateways: Record<string, string> = {
+      UPI: 'PPBL_UPI',
+      PAYTM_WALLET: 'PPI_PAYTM',
+      DEBIT_CARD: 'HDFC_DC',
+      NET_BANKING: 'SBI_NB',
+    };
+
+    for (let idx = 0; idx < legacyDemoPayments.length; idx++) {
+      const p = legacyDemoPayments[idx];
+      const existingRaw = (p.rawPayload || {}) as Record<string, unknown>;
+      if (p.paymentMethod === 'paytm' && existingRaw.orderId && existingRaw.txnId) {
+        continue;
+      }
+      const mode = payModes[idx % payModes.length];
+      const isPaid =
+        p.status === 'cash_collected' ||
+        p.status === 'upi_paid' ||
+        p.status === 'paytm_paid';
+      const nextStatus =
+        p.status === 'failed'
+          ? 'failed'
+          : p.status === 'refunded'
+          ? 'refunded'
+          : isPaid
+          ? 'paytm_paid'
+          : 'pending';
+      const orderId = p.paymentRef.startsWith('RM-PTM-')
+        ? p.paymentRef
+        : `RM-PTM-DEMO-${1001 + idx}`;
+      const txnId =
+        typeof existingRaw.txnId === 'string' && existingRaw.txnId
+          ? existingRaw.txnId
+          : `2026PTMDEMO${1001 + idx}`;
+      const bankTxnId =
+        nextStatus === 'paytm_paid'
+          ? p.utrReference || `91827364${String(1001 + idx)}`
+          : '';
+
+      await db
+        .update(payments)
+        .set({
+          paymentMethod: 'paytm',
+          paymentRef: orderId,
+          utrReference: bankTxnId || txnId,
+          status: nextStatus,
+          collectedByDriver: false,
+          verifiedServerSide: nextStatus === 'paytm_paid',
+          rawPayload: {
+            orderId,
+            txnId,
+            bankTxnId,
+            paymentMode: mode,
+            gatewayName: gateways[mode],
+            respCode: nextStatus === 'failed' ? '227' : nextStatus === 'paytm_paid' ? '01' : '02',
+            respMsg:
+              nextStatus === 'failed'
+                ? 'Txn Cancelled'
+                : nextStatus === 'paytm_paid'
+                ? 'Txn Success'
+                : 'Awaiting Paytm Checkout',
+            txnAmountPaise: p.amountPaise,
+            txnDate: new Date(p.createdAt).toISOString(),
+            mid: 'RM_PAYTM_SANDBOX',
+            checksumVerified: true,
+            mode: 'sandbox',
+          },
+          updatedAt: new Date(),
+        })
+        .where(eq(payments.id, p.id));
+
+      await db
+        .update(bookings)
+        .set({
+          paymentMethod: 'paytm',
+          paymentStatus:
+            nextStatus === 'paytm_paid'
+              ? 'paytm_paid'
+              : nextStatus === 'failed'
+              ? 'failed'
+              : 'paytm_pending',
+          updatedAt: new Date(),
+        })
+        .where(eq(bookings.id, p.bookingId));
+    }
+
+    const legacyDemoComms = await db
+      .select()
+      .from(tripCommissions)
+      .where(eq(tripCommissions.isDemo, true));
+    for (const tc of legacyDemoComms) {
+      if (tc.paymentMethod !== 'paytm') {
+        await db
+          .update(tripCommissions)
+          .set({ paymentMethod: 'paytm', updatedAt: new Date() })
+          .where(eq(tripCommissions.id, tc.id));
+      }
+    }
+  } catch (err) {
+    console.error('Demo Paytm migration check error:', err);
+  }
+}
+
 export async function runSeedIfEmpty(): Promise<void> {
   // Always ensure platform UPI settings exist
   const existingPaySettings = await db.select().from(platformPaymentSettings).limit(1);
@@ -104,7 +214,7 @@ export async function runSeedIfEmpty(): Promise<void> {
       bankAccountNumber: '50200084910234',
       bankIfsc: 'HDFC0000512',
       paymentInstructions:
-        'Pay your exact pending commission balance via any UPI app (Google Pay, PhonePe, Paytm UPI, BHIM) to the UPI ID or QR above. Enter the 12-digit UTR / UPI reference number and upload a clear payment screenshot for manual admin verification.',
+        'All RideMitra passenger bookings and driver commission settlements are processed via Paytm Payment Gateway.',
       qrCodeDataUrl,
     });
   }
@@ -114,7 +224,10 @@ export async function runSeedIfEmpty(): Promise<void> {
     .from(profiles)
     .where(eq(profiles.isDemo, true));
 
-  if (existingDemoCount > 0) return;
+  if (existingDemoCount > 0) {
+    await migrateDemoPaymentsToPaytmIfNeeded();
+    return;
+  }
 
   console.log('Seeding RideMitra demo dataset (10% cash commission model, 10 drivers, 20 passengers, 17 rides)...');
 
@@ -573,7 +686,7 @@ export async function runSeedIfEmpty(): Promise<void> {
         petsAllowed: i % 4 === 0,
         womenOnly: i === 12,
         instantBook: drv.instantBook,
-        instructions: 'Pay driver directly in Cash or UPI upon pickup. Toll charges included.',
+        instructions: 'Pay securely via Paytm Payment Gateway at booking. Toll charges included.',
         status: rt.status,
         isDemo: true,
       })
@@ -612,30 +725,30 @@ export async function runSeedIfEmpty(): Promise<void> {
     });
   }
 
-  // 5. Seed Bookings + Cash/UPI Payments + Commissions ONLY for Completed Rides
+  // 5. Seed Bookings + Paytm PG Payments + Commissions ONLY for Completed Rides
   const bookingDefs = [
-    { rideIdx: 0, paxIdx: 0, seats: 1, bStatus: 'confirmed', pStatus: 'cash_pending', method: 'cash', daysAgo: 0, commStatus: null },
-    { rideIdx: 0, paxIdx: 1, seats: 1, bStatus: 'requested', pStatus: 'cash_pending', method: 'cash', daysAgo: 0, commStatus: null },
-    { rideIdx: 1, paxIdx: 2, seats: 2, bStatus: 'confirmed', pStatus: 'cash_pending', method: 'cash', daysAgo: 0, commStatus: null },
-    { rideIdx: 2, paxIdx: 3, seats: 1, bStatus: 'confirmed', pStatus: 'upi_pending', method: 'upi', daysAgo: 1, commStatus: null },
-    { rideIdx: 3, paxIdx: 4, seats: 2, bStatus: 'confirmed', pStatus: 'cash_pending', method: 'cash', daysAgo: 1, commStatus: null },
-    { rideIdx: 4, paxIdx: 5, seats: 1, bStatus: 'accepted', pStatus: 'cash_pending', method: 'cash', daysAgo: 1, commStatus: null },
-    { rideIdx: 5, paxIdx: 6, seats: 1, bStatus: 'requested', pStatus: 'cash_pending', method: 'cash', daysAgo: 0, commStatus: null },
-    { rideIdx: 6, paxIdx: 7, seats: 1, bStatus: 'confirmed', pStatus: 'cash_pending', method: 'cash', daysAgo: 0, commStatus: null },
-    { rideIdx: 8, paxIdx: 8, seats: 1, bStatus: 'confirmed', pStatus: 'cash_pending', method: 'cash', daysAgo: 0, commStatus: null },
-    { rideIdx: 9, paxIdx: 9, seats: 2, bStatus: 'confirmed', pStatus: 'cash_pending', method: 'cash', daysAgo: 0, commStatus: null },
+    { rideIdx: 0, paxIdx: 0, seats: 1, bStatus: 'confirmed', pStatus: 'paytm_paid', method: 'paytm', mode: 'UPI', daysAgo: 0, commStatus: null },
+    { rideIdx: 0, paxIdx: 1, seats: 1, bStatus: 'requested', pStatus: 'paytm_pending', method: 'paytm', mode: 'UPI', daysAgo: 0, commStatus: null },
+    { rideIdx: 1, paxIdx: 2, seats: 2, bStatus: 'confirmed', pStatus: 'paytm_paid', method: 'paytm', mode: 'PAYTM_WALLET', daysAgo: 0, commStatus: null },
+    { rideIdx: 2, paxIdx: 3, seats: 1, bStatus: 'confirmed', pStatus: 'paytm_paid', method: 'paytm', mode: 'DEBIT_CARD', daysAgo: 1, commStatus: null },
+    { rideIdx: 3, paxIdx: 4, seats: 2, bStatus: 'confirmed', pStatus: 'paytm_paid', method: 'paytm', mode: 'UPI', daysAgo: 1, commStatus: null },
+    { rideIdx: 4, paxIdx: 5, seats: 1, bStatus: 'accepted', pStatus: 'paytm_paid', method: 'paytm', mode: 'NET_BANKING', daysAgo: 1, commStatus: null },
+    { rideIdx: 5, paxIdx: 6, seats: 1, bStatus: 'requested', pStatus: 'paytm_pending', method: 'paytm', mode: 'UPI', daysAgo: 0, commStatus: null },
+    { rideIdx: 6, paxIdx: 7, seats: 1, bStatus: 'confirmed', pStatus: 'paytm_paid', method: 'paytm', mode: 'PAYTM_WALLET', daysAgo: 0, commStatus: null },
+    { rideIdx: 8, paxIdx: 8, seats: 1, bStatus: 'confirmed', pStatus: 'paytm_paid', method: 'paytm', mode: 'UPI', daysAgo: 0, commStatus: null },
+    { rideIdx: 9, paxIdx: 9, seats: 2, bStatus: 'confirmed', pStatus: 'paytm_paid', method: 'paytm', mode: 'DEBIT_CARD', daysAgo: 0, commStatus: null },
     // Completed ride commissions (ONLY completed rides create trip_commissions)
     // Driver 0: ride 10 (paid), ride 11 (pending -> 1 unpaid ride)
-    { rideIdx: 10, paxIdx: 10, seats: 1, bStatus: 'completed', pStatus: 'cash_collected', method: 'cash', daysAgo: 6, commStatus: 'paid', utr: 'UTR918273645101' },
-    { rideIdx: 11, paxIdx: 11, seats: 1, bStatus: 'completed', pStatus: 'cash_collected', method: 'cash', daysAgo: 2, commStatus: 'pending' },
+    { rideIdx: 10, paxIdx: 10, seats: 1, bStatus: 'completed', pStatus: 'paytm_paid', method: 'paytm', mode: 'UPI', daysAgo: 6, commStatus: 'paid', utr: 'PTM918273645101' },
+    { rideIdx: 11, paxIdx: 11, seats: 1, bStatus: 'completed', pStatus: 'paytm_paid', method: 'paytm', mode: 'PAYTM_WALLET', daysAgo: 2, commStatus: 'pending' },
     // Driver 1 (Ananya): ride 12 (₹1000 -> ₹100 comm pending), ride 13 (₹500 -> ₹50 comm pending) -> 2 unpaid rides -> RESTRICTED
-    { rideIdx: 12, paxIdx: 12, seats: 1, bStatus: 'completed', pStatus: 'cash_collected', method: 'cash', daysAgo: 3, commStatus: 'pending' },
-    { rideIdx: 13, paxIdx: 13, seats: 1, bStatus: 'completed', pStatus: 'cash_collected', method: 'cash', daysAgo: 1, commStatus: 'pending' },
+    { rideIdx: 12, paxIdx: 12, seats: 1, bStatus: 'completed', pStatus: 'paytm_paid', method: 'paytm', mode: 'UPI', daysAgo: 3, commStatus: 'pending' },
+    { rideIdx: 13, paxIdx: 13, seats: 1, bStatus: 'completed', pStatus: 'paytm_paid', method: 'paytm', mode: 'DEBIT_CARD', daysAgo: 1, commStatus: 'pending' },
     // Driver 3 (Karthik): ride 14 (₹800 -> ₹80), ride 15 (₹500 -> ₹50) -> payment_verification
-    { rideIdx: 14, paxIdx: 14, seats: 1, bStatus: 'completed', pStatus: 'cash_collected', method: 'cash', daysAgo: 5, commStatus: 'payment_verification' },
-    { rideIdx: 15, paxIdx: 15, seats: 1, bStatus: 'completed', pStatus: 'cash_collected', method: 'cash', daysAgo: 2, commStatus: 'payment_verification' },
+    { rideIdx: 14, paxIdx: 14, seats: 1, bStatus: 'completed', pStatus: 'paytm_paid', method: 'paytm', mode: 'NET_BANKING', daysAgo: 5, commStatus: 'payment_verification' },
+    { rideIdx: 15, paxIdx: 15, seats: 1, bStatus: 'completed', pStatus: 'paytm_paid', method: 'paytm', mode: 'UPI', daysAgo: 2, commStatus: 'payment_verification' },
     // Cancelled ride (ride 16) -> ₹0 commission
-    { rideIdx: 16, paxIdx: 16, seats: 2, bStatus: 'cancelled', pStatus: 'failed', method: 'cash', daysAgo: 2, commStatus: null },
+    { rideIdx: 16, paxIdx: 16, seats: 2, bStatus: 'cancelled', pStatus: 'failed', method: 'paytm', mode: 'UPI', daysAgo: 2, commStatus: null },
   ];
 
   const driver1SettlementCommIds: string[] = [];
@@ -697,16 +810,44 @@ export async function runSeedIfEmpty(): Promise<void> {
       }
     }
 
+    const orderId = `RM-PTM-DEMO-${1001 + i}`;
+    const txnId = `2026PTMDEMO${1001 + i}`;
+    const bankTxnId = bd.pStatus === 'paytm_paid' ? `91827364${1001 + i}` : '';
+    const gatewayMap: Record<string, string> = {
+      UPI: 'PPBL_UPI',
+      PAYTM_WALLET: 'PPI_PAYTM',
+      DEBIT_CARD: 'HDFC_DC',
+      NET_BANKING: 'SBI_NB',
+    };
     await db.insert(payments).values({
       bookingId: booking.id,
-      paymentRef: `RM-PAY-${1001 + i}`,
-      utrReference: '',
-      paymentMethod: bd.method,
+      paymentRef: orderId,
+      utrReference: bankTxnId || txnId,
+      paymentMethod: 'paytm',
       amountPaise: subtotalPaise,
       currency: 'INR',
-      status: bd.pStatus === 'cash_collected' ? 'cash_collected' : bd.bStatus === 'cancelled' ? 'failed' : 'pending',
-      collectedByDriver: bd.pStatus === 'cash_collected',
-      verifiedServerSide: bd.pStatus === 'cash_collected',
+      status: bd.pStatus === 'paytm_paid' ? 'paytm_paid' : bd.bStatus === 'cancelled' ? 'failed' : 'pending',
+      collectedByDriver: false,
+      verifiedServerSide: bd.pStatus === 'paytm_paid',
+      rawPayload: {
+        orderId,
+        txnId,
+        bankTxnId,
+        paymentMode: bd.mode,
+        gatewayName: gatewayMap[bd.mode] || 'PPBL_UPI',
+        respCode: bd.bStatus === 'cancelled' ? '227' : bd.pStatus === 'paytm_paid' ? '01' : '02',
+        respMsg:
+          bd.bStatus === 'cancelled'
+            ? 'Txn Cancelled'
+            : bd.pStatus === 'paytm_paid'
+            ? 'Txn Success'
+            : 'Awaiting Paytm Checkout',
+        txnAmountPaise: subtotalPaise,
+        txnDate: createdDate.toISOString(),
+        mid: 'RM_PAYTM_SANDBOX',
+        checksumVerified: true,
+        mode: 'sandbox',
+      },
       isDemo: true,
       createdAt: createdDate,
       updatedAt: createdDate,
@@ -746,7 +887,8 @@ export async function runSeedIfEmpty(): Promise<void> {
         grossPaise: subtotalPaise,
         commissionDeductedPaise: calc.adminCommissionPaise,
         netPayoutPaise: calc.driverNetPaise,
-        payoutStatus: 'collected_in_cash',
+        payoutStatus: 'paid',
+        upiOrBankRef: bankTxnId || txnId,
         settledAt: createdDate,
         isDemo: true,
         createdAt: createdDate,

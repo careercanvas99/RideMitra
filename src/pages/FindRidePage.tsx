@@ -4,15 +4,16 @@ import { LocationInput } from '../components/LocationInput';
 import { MapsView } from '../components/MapsView';
 import { BookingModal } from '../components/BookingModal';
 import { formatINR } from '../lib/commission';
-import { RideListing } from '../types/ridemitra';
+import { RideListing, AppPage } from '../types/ridemitra';
 
 interface FindRidePageProps {
   initialParams: { from: string; to: string; date: string; seats: number };
   mapsEnabled: boolean;
   quotaExceeded: boolean;
+  onNavigate?: (page: AppPage) => void;
 }
 
-export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded }: FindRidePageProps) {
+export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavigate }: FindRidePageProps) {
   const [from, setFrom] = useState(initialParams.from);
   const [to, setTo] = useState(initialParams.to);
   const [date, setDate] = useState(initialParams.date);
@@ -440,6 +441,7 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded }: Find
         <BookingModal
           ride={bookingRide}
           onClose={() => setBookingRide(null)}
+          onNavigate={onNavigate}
           onSuccess={() => {
             fetchRides();
           }}

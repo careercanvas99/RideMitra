@@ -4,14 +4,13 @@ import {
   Check,
   CheckCircle2,
   Clock,
-  Copy,
+  CreditCard,
   Download,
+  Eye,
   IndianRupee,
   Play,
-  QrCode,
   ShieldAlert,
   ShieldCheck,
-  Upload,
   Wallet,
   X,
 } from 'lucide-react';
@@ -22,7 +21,9 @@ import {
   DRIVER_WARNING_MESSAGE,
   formatINR,
 } from '../lib/commission';
-import { AppPage, DriverAccountStatus } from '../types/ridemitra';
+import { AppPage, DriverAccountStatus, TripwisePaymentsResponse } from '../types/ridemitra';
+import { PaytmCheckoutModal, PaytmInitPayload } from '../components/PaytmCheckoutModal';
+import { formatPaytmStatusLabel, TripwisePaymentsView } from '../components/TripwisePaymentsView';
 
 interface DriverDashboardData {
   registered: boolean;
@@ -102,16 +103,6 @@ interface DriverWalletData {
     lastPaymentVerifiedAt?: string | null;
     alertMessage: string;
   };
-  platformPaymentSettings: {
-    upiId: string;
-    accountHolderName: string;
-    bankName: string;
-    bankAccountNumber: string;
-    bankIfsc: string;
-    paymentInstructions: string;
-    qrCodeDataUrl: string;
-    dynamicQrDataUrl: string;
-  };
   transactions: Array<{
     id: string;
     rideId: string;
@@ -133,6 +124,7 @@ interface DriverWalletData {
     id: string;
     amountPaise: number;
     utrNumber: string;
+    screenshotDataUrl?: string;
     rideCount: number;
     status: string;
     adminNotes?: string | null;
@@ -155,38 +147,44 @@ function getAccountStatusLabel(
   return 'Active';
 }
 
-function formatPassengerPaymentStatus(status: string, method?: string): string {
-  if (status === 'cash_collected') return 'Cash Collected';
-  if (status === 'cash_pending') return 'Cash Pending';
-  if (status === 'upi_paid') return 'Direct UPI Paid';
-  if (status === 'upi_pending') return 'Direct UPI Pending';
-  if (method === 'cash') return 'Cash';
-  return status;
-}
-
 export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) => void }) {
   const { profile, authFetch, refreshProfile, showToast } = useAuth();
   const [data, setData] = useState<DriverDashboardData | null>(null);
   const [walletData, setWalletData] = useState<DriverWalletData | null>(null);
+  const [tripwiseData, setTripwiseData] = useState<TripwisePaymentsResponse | null>(null);
+  const [tripwiseSearch, setTripwiseSearch] = useState('');
+  const [tripwiseStatusFilter, setTripwiseStatusFilter] = useState('all');
   const [loading, setLoading] = useState(true);
-  const [activeTab, setActiveTab] = useState<'rides' | 'wallet'>('wallet');
-  const [walletStatusFilter, setWalletStatusFilter] = useState<'all' | 'pending' | 'payment_verification' | 'paid' | 'reversed'>('all');
+  const [activeTab, setActiveTab] = useState<'wallet' | 'tripwise' | 'rides'>('wallet');
+  const [walletStatusFilter, setWalletStatusFilter] = useState<
+    'all' | 'pending' | 'payment_verification' | 'paid' | 'reversed'
+  >('all');
 
-  // Pay Pending Commission Modal / Inline Flow state
-  const [payModalOpen, setPayModalOpen] = useState(false);
-  const [utrNumber, setUtrNumber] = useState('');
-  const [screenshotDataUrl, setScreenshotDataUrl] = useState('');
-  const [screenshotName, setScreenshotName] = useState('');
-  const [submittingProof, setSubmittingProof] = useState(false);
+  // Paytm PG Commission Settlement Modal State
+  const [paytmCommInit, setPaytmCommInit] = useState<PaytmInitPayload | null>(null);
+  const [initiatingPaytm, setInitiatingPaytm] = useState(false);
+  const [receiptPreview, setReceiptPreview] = useState<{
+    utrNumber: string;
+    amountPaise: number;
+    screenshotDataUrl: string;
+    adminNotes?: string | null;
+  } | null>(null);
   const [downloadingCsv, setDownloadingCsv] = useState(false);
 
   const loadDashboard = useCallback(async () => {
     if (!profile) return;
     setLoading(true);
     try {
-      const [dashRes, walletRes] = await Promise.all([
+      const qs = new URLSearchParams({
+        role: 'driver',
+        status: tripwiseStatusFilter,
+        q: tripwiseSearch.trim(),
+      }).toString();
+
+      const [dashRes, walletRes, twRes] = await Promise.all([
         authFetch('/api/driver/dashboard'),
         authFetch('/api/driver/wallet'),
+        authFetch(`/api/payments/tripwise?${qs}`),
       ]);
       if (dashRes.ok) {
         const dashJson: DriverDashboardData = await dashRes.json();
@@ -197,12 +195,15 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
       } else {
         setWalletData(null);
       }
+      if (twRes.ok) {
+        setTripwiseData(await twRes.json());
+      }
     } catch (err) {
       console.error('Failed to load driver dashboard:', err);
     } finally {
       setLoading(false);
     }
-  }, [authFetch, profile]);
+  }, [authFetch, profile, tripwiseSearch, tripwiseStatusFilter]);
 
   useEffect(() => {
     loadDashboard();
@@ -214,7 +215,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
         <div className="bg-white rounded-2xl border border-slate-200 p-8 space-y-4">
           <h1 className="text-xl font-bold text-[#14213D]">Sign In Required</h1>
           <p className="text-sm text-slate-600">
-            Sign in to manage your published rides, booking requests, and 10% Commission Wallet.
+            Sign in to manage your published rides, tripwise Paytm payments, and 10% Commission Wallet.
           </p>
           <button
             type="button"
@@ -228,11 +229,11 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
     );
   }
 
-  if (loading) {
+  if (loading && !data) {
     return (
       <div className="max-w-7xl mx-auto px-4 sm:px-6 py-8">
         <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center text-sm text-slate-500">
-          Loading Driver Hub & Commission Wallet...
+          Loading Driver Hub &amp; Commission Wallet...
         </div>
       </div>
     );
@@ -244,7 +245,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
         <div className="bg-white rounded-2xl border border-slate-200 p-8 space-y-4">
           <h1 className="text-xl font-bold text-[#14213D]">Not Registered as a Driver Yet</h1>
           <p className="text-sm text-slate-600">
-            Complete a quick driver & vehicle verification on your existing RideMitra account to start offering seats.
+            Complete a quick driver &amp; vehicle verification on your existing RideMitra account to start offering seats.
           </p>
           <button
             type="button"
@@ -268,6 +269,37 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
   const hasPendingSettlementSubmission = (walletData?.settlements || []).some(
     (s) => s.status === 'payment_verification'
   );
+
+  const handlePayCommissionViaPaytm = async () => {
+    setInitiatingPaytm(true);
+    try {
+      const res = await authFetch('/api/payments/paytm/initiate', {
+        method: 'POST',
+        body: JSON.stringify({ purpose: 'driver_commission' }),
+      });
+      const d = await res.json();
+      if (!res.ok) {
+        showToast(d.error || 'Could not initiate Paytm commission payment.', 'error');
+        return;
+      }
+      setPaytmCommInit({
+        purpose: 'driver_commission',
+        orderId: d.orderId,
+        txnToken: d.txnToken,
+        mid: d.mid,
+        env: d.env,
+        host: d.host,
+        mode: d.mode,
+        amountPaise: d.amountPaise,
+        amountInr: d.amountInr,
+        rideCount: d.rideCount,
+      });
+    } catch {
+      showToast('Network error connecting to Paytm PG.', 'error');
+    } finally {
+      setInitiatingPaytm(false);
+    }
+  };
 
   const handleBookingDecision = async (bookingId: string, decision: 'accept' | 'reject') => {
     try {
@@ -312,75 +344,6 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
     }
   };
 
-  const handleScreenshotFile = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
-      showToast('Please select a PNG, JPG, or WebP screenshot.', 'error');
-      return;
-    }
-    if (file.size > 2 * 1024 * 1024) {
-      showToast('Screenshot must be 2 MB or smaller.', 'error');
-      return;
-    }
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setScreenshotDataUrl(reader.result);
-        setScreenshotName(file.name);
-      }
-    };
-    reader.readAsDataURL(file);
-  };
-
-  const handleCopyUpi = async () => {
-    const upi = walletData?.platformPaymentSettings.upiId;
-    if (!upi) return;
-    try {
-      await navigator.clipboard.writeText(upi);
-      showToast(`Copied UPI ID: ${upi}`, 'success');
-    } catch {
-      showToast(`Platform UPI ID: ${upi}`, 'info');
-    }
-  };
-
-  const handleSubmitSettlement = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!utrNumber.trim()) {
-      showToast('Enter your UPI UTR / Transaction Reference number.', 'error');
-      return;
-    }
-    if (!screenshotDataUrl) {
-      showToast('Please upload your UPI payment screenshot.', 'error');
-      return;
-    }
-    setSubmittingProof(true);
-    try {
-      const res = await authFetch('/api/driver/settlements', {
-        method: 'POST',
-        body: JSON.stringify({
-          utrNumber: utrNumber.trim(),
-          screenshotDataUrl,
-        }),
-      });
-      const d = await res.json();
-      if (!res.ok) {
-        showToast(d.error || 'Failed to submit payment proof.', 'error');
-        return;
-      }
-      showToast('UPI proof submitted! Status is now awaiting Super Admin verification.', 'success');
-      setPayModalOpen(false);
-      setUtrNumber('');
-      setScreenshotDataUrl('');
-      setScreenshotName('');
-      await Promise.all([loadDashboard(), refreshProfile()]);
-    } catch {
-      showToast('Network error submitting payment proof.', 'error');
-    } finally {
-      setSubmittingProof(false);
-    }
-  };
-
   const handleDownloadCsv = async () => {
     setDownloadingCsv(true);
     try {
@@ -417,7 +380,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
       {/* Header */}
       <div className="bg-white rounded-2xl border border-slate-200 p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold text-[#14213D]">Driver Hub & Commission Wallet</h1>
+          <h1 className="text-2xl font-bold text-[#14213D]">Driver Hub &amp; Commission Wallet</h1>
           <div className="text-xs text-slate-500 mt-1 flex flex-wrap items-center gap-2">
             <span className="inline-flex items-center gap-1 font-medium text-[#14213D]">
               <ShieldCheck className="w-4 h-4 text-[#20A66A]" />
@@ -451,14 +414,14 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
           {pendingPaise > 0 && !hasPendingSettlementSubmission && (
             <button
               type="button"
-              onClick={() => {
-                setActiveTab('wallet');
-                setPayModalOpen(true);
-              }}
-              className="px-4 py-2 rounded-xl bg-[#FFB703] hover:bg-[#eab308] text-[#14213D] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+              disabled={initiatingPaytm}
+              onClick={handlePayCommissionViaPaytm}
+              className="px-4 py-2 rounded-xl bg-[#002E6E] hover:bg-[#002354] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
             >
-              <IndianRupee className="w-3.5 h-3.5" />
-              Pay Pending Commission ({formatINR(pendingPaise)})
+              <IndianRupee className="w-3.5 h-3.5 text-[#00BAF2]" />
+              {initiatingPaytm
+                ? 'Connecting Paytm...'
+                : `Pay Commission via Paytm PG (${formatINR(pendingPaise)})`}
             </button>
           )}
           <button
@@ -508,6 +471,20 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
         <button
           type="button"
           role="tab"
+          aria-selected={activeTab === 'tripwise'}
+          onClick={() => setActiveTab('tripwise')}
+          className={`px-4 py-2 rounded-lg text-xs font-semibold whitespace-nowrap inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+            activeTab === 'tripwise'
+              ? 'bg-white text-[#14213D] shadow-sm'
+              : 'text-slate-600 hover:text-[#14213D]'
+          }`}
+        >
+          <CreditCard className="w-3.5 h-3.5 text-[#00BAF2]" />
+          <span>Tripwise Paytm Payments ({tripwiseData?.summary.totalTrips ?? 0})</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
           aria-selected={activeTab === 'rides'}
           onClick={() => setActiveTab('rides')}
           className={`px-4 py-2 rounded-lg text-xs font-semibold whitespace-nowrap inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
@@ -533,17 +510,18 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
                 {wallet?.restrictionReason || DRIVER_RESTRICTION_MESSAGE}
               </p>
               <p className="text-xs text-red-700">
-                Your profile, trip history, and earnings are completely safe. Submit your UPI payment proof below to restore access.
+                Your profile, trip history, and earnings are completely safe. Settle your pending balance via Paytm PG to restore instant ride eligibility.
               </p>
             </div>
           </div>
           {pendingPaise > 0 && !hasPendingSettlementSubmission && (
             <button
               type="button"
-              onClick={() => setPayModalOpen(true)}
+              disabled={initiatingPaytm}
+              onClick={handlePayCommissionViaPaytm}
               className="px-5 py-2.5 rounded-xl bg-red-700 hover:bg-red-800 text-white text-xs font-bold shrink-0 cursor-pointer"
             >
-              Pay {formatINR(pendingPaise)} Now
+              Pay {formatINR(pendingPaise)} via Paytm PG
             </button>
           )}
         </div>
@@ -554,7 +532,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
           <Clock className="w-6 h-6 text-sky-700 shrink-0 mt-0.5" />
           <div className="space-y-1">
             <div className="text-sm font-bold text-sky-950">
-              Payment Proof Under Manual Admin Verification
+              Commission Settlement Under Review
             </div>
             <p className="text-xs sm:text-sm text-sky-900">{DRIVER_VERIFICATION_MESSAGE}</p>
           </div>
@@ -575,13 +553,27 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
           {!hasPendingSettlementSubmission && (
             <button
               type="button"
-              onClick={() => setPayModalOpen(true)}
-              className="px-4 py-2 rounded-xl bg-[#14213D] text-white text-xs font-semibold shrink-0 cursor-pointer"
+              disabled={initiatingPaytm}
+              onClick={handlePayCommissionViaPaytm}
+              className="px-4 py-2 rounded-xl bg-[#002E6E] text-white text-xs font-semibold shrink-0 cursor-pointer"
             >
-              Pay {formatINR(pendingPaise)} via UPI
+              Pay {formatINR(pendingPaise)} via Paytm PG
             </button>
           )}
         </div>
+      )}
+
+      {/* TAB: TRIPWISE PAYMENTS */}
+      {activeTab === 'tripwise' && (
+        <TripwisePaymentsView
+          role="driver"
+          data={tripwiseData}
+          loading={loading}
+          searchValue={tripwiseSearch}
+          onSearchChange={setTripwiseSearch}
+          statusFilter={tripwiseStatusFilter}
+          onStatusFilterChange={setTripwiseStatusFilter}
+        />
       )}
 
       {/* TAB: WALLET */}
@@ -595,7 +587,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
               <div>
                 <h2 className="text-base font-bold text-[#14213D]">Driver Commission Wallet (90% / 10% Split)</h2>
                 <p className="text-xs text-slate-500">
-                  Track completed rides, earned commission, pending commission dues, and per-ride settlement status.
+                  Track completed rides, Paytm PG collections, driver earnings, and instant Paytm PG commission settlements.
                 </p>
               </div>
             </div>
@@ -612,33 +604,37 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
               {pendingPaise > 0 && !hasPendingSettlementSubmission && (
                 <button
                   type="button"
-                  onClick={() => setPayModalOpen(true)}
-                  className="px-3.5 py-2 rounded-xl bg-[#20A66A] hover:bg-[#1a8d59] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  disabled={initiatingPaytm}
+                  onClick={handlePayCommissionViaPaytm}
+                  className="px-3.5 py-2 rounded-xl bg-[#002E6E] hover:bg-[#002354] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                 >
-                  <QrCode className="w-3.5 h-3.5" />
-                  Pay Pending Commission
+                  <CreditCard className="w-3.5 h-3.5 text-[#00BAF2]" />
+                  {initiatingPaytm ? 'Opening Paytm...' : 'Pay Commission via Paytm PG'}
                 </button>
               )}
             </div>
           </div>
 
           {pendingPaise > 0 && !hasPendingSettlementSubmission && (
-            <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="rounded-xl border border-sky-200 bg-sky-50/70 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="space-y-0.5">
-                <div className="text-xs font-bold text-[#14213D]">
-                  Outstanding Platform Commission: <span className="font-mono tabular-nums">{formatINR(pendingPaise)}</span> ({unpaidCount} unpaid ride{unpaidCount === 1 ? '' : 's'})
+                <div className="text-xs font-bold text-[#002E6E]">
+                  Outstanding Platform Commission:{' '}
+                  <span className="font-mono tabular-nums">{formatINR(pendingPaise)}</span> ({unpaidCount} unpaid ride
+                  {unpaidCount === 1 ? '' : 's'})
                 </div>
                 <p className="text-xs text-slate-600">
-                  Pay via UPI ID <span className="font-mono font-semibold text-[#14213D]">{walletData?.platformPaymentSettings.upiId}</span> and upload your UTR + payment screenshot for manual Admin verification.
+                  Settle directly using Paytm Payment Gateway (UPI, Paytm Wallet, Cards, NetBanking) for instant server-side verification and automatic eligibility restoration.
                 </p>
               </div>
               <button
                 type="button"
-                onClick={() => setPayModalOpen(true)}
-                className="px-4 py-2 rounded-xl bg-[#14213D] hover:bg-[#1e2f54] text-white text-xs font-bold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+                disabled={initiatingPaytm}
+                onClick={handlePayCommissionViaPaytm}
+                className="px-4 py-2 rounded-xl bg-[#002E6E] hover:bg-[#002354] text-white text-xs font-bold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
               >
-                <QrCode className="w-3.5 h-3.5 text-[#FFB703]" />
-                Pay Pending Commission
+                <CreditCard className="w-3.5 h-3.5 text-[#00BAF2]" />
+                {initiatingPaytm ? 'Starting...' : `Pay ${formatINR(pendingPaise)} via Paytm PG`}
               </button>
             </div>
           )}
@@ -738,12 +734,12 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
                   <thead>
                     <tr className="border-b border-slate-200 text-slate-500">
                       <th className="py-2 pr-4">Ride / Corridor</th>
-                      <th className="py-2 pr-4">Passenger &amp; Cash Status</th>
+                      <th className="py-2 pr-4">Passenger &amp; Paytm Status</th>
                       <th className="py-2 pr-4 text-right">Trip Fare</th>
                       <th className="py-2 pr-4 text-right">Driver (90%)</th>
                       <th className="py-2 pr-4 text-right">Commission (10%)</th>
                       <th className="py-2 pr-4">Commission Status</th>
-                      <th className="py-2">UTR / Date</th>
+                      <th className="py-2">Paytm Txn / Date</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
@@ -760,7 +756,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
                           <td className="py-2.5 pr-4">
                             <div className="font-medium text-[#14213D]">{t.passengerName}</div>
                             <div className="text-[11px] text-slate-500">
-                              {formatPassengerPaymentStatus(t.bookingPaymentStatus, t.paymentMethod)}
+                              {formatPaytmStatusLabel(t.bookingPaymentStatus)}
                             </div>
                           </td>
                           <td className="py-2.5 pr-4 text-right font-mono tabular-nums">
@@ -811,18 +807,19 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
           {(walletData?.settlements.length ?? 0) > 0 && (
             <div className="space-y-2.5 pt-3 border-t border-slate-100">
               <h3 className="text-sm font-bold text-[#14213D]">
-                UPI Settlement Proof Submissions ({walletData?.settlements.length})
+                Paytm PG Commission Settlements ({walletData?.settlements.length})
               </h3>
               <div className="overflow-x-auto">
                 <table className="w-full text-xs text-left">
                   <thead>
                     <tr className="border-b border-slate-200 text-slate-500">
-                      <th className="py-2 pr-4">UTR Reference</th>
+                      <th className="py-2 pr-4">UTR / Paytm Txn</th>
                       <th className="py-2 pr-4 text-right">Amount</th>
                       <th className="py-2 pr-4">Rides</th>
                       <th className="py-2 pr-4">Status</th>
-                      <th className="py-2 pr-4">Admin Remarks</th>
-                      <th className="py-2">Submitted</th>
+                      <th className="py-2 pr-4">Gateway Remarks</th>
+                      <th className="py-2 pr-4">Submitted</th>
+                      <th className="py-2 text-right">Receipt</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
@@ -846,12 +843,30 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
                             {s.status.replace('_', ' ')}
                           </span>
                         </td>
-                        <td className="py-2.5 pr-4 text-slate-600">{s.adminNotes || 'Awaiting review'}</td>
-                        <td className="py-2.5 text-slate-500 tabular-nums">
+                        <td className="py-2.5 pr-4 text-slate-600">{s.adminNotes || 'Verified'}</td>
+                        <td className="py-2.5 pr-4 text-slate-500 tabular-nums">
                           {new Date(s.createdAt).toLocaleString('en-IN', {
                             dateStyle: 'medium',
                             timeStyle: 'short',
                           })}
+                        </td>
+                        <td className="py-2.5 text-right">
+                          {s.screenshotDataUrl && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setReceiptPreview({
+                                  utrNumber: s.utrNumber,
+                                  amountPaise: s.amountPaise,
+                                  screenshotDataUrl: s.screenshotDataUrl!,
+                                  adminNotes: s.adminNotes,
+                                })
+                              }
+                              className="px-2.5 py-1 rounded-lg border border-slate-200 text-[#14213D] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Eye className="w-3 h-3 text-[#20A66A]" /> Receipt
+                            </button>
+                          )}
                         </td>
                       </tr>
                     ))}
@@ -888,10 +903,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
                           month: 'short',
                         })}{' '}
                         · Booking: <span className="font-semibold capitalize">{br.bookingStatus}</span> ·{' '}
-                        <span className="font-semibold">
-                          {formatPassengerPaymentStatus(br.paymentStatus, br.paymentMethod)}
-                        </span>{' '}
-                        · Gross{' '}
+                        <span className="font-semibold">{formatPaytmStatusLabel(br.paymentStatus)}</span> · Gross{' '}
                         <span className="font-mono font-semibold text-[#14213D]">
                           {formatINR(br.totalPayablePaise)}
                         </span>{' '}
@@ -998,134 +1010,57 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
         </div>
       )}
 
-      {/* Pay Pending Commission Modal */}
-      {payModalOpen && walletData && (
-        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-white rounded-2xl border border-slate-200 w-full max-w-lg p-6 space-y-5 my-8">
-            <div className="flex items-start justify-between gap-3">
+      {/* Paytm PG Commission Settlement Checkout Modal */}
+      {paytmCommInit && (
+        <PaytmCheckoutModal
+          initData={paytmCommInit}
+          title="Settle Pending Platform Commission"
+          subtitle={`Covers ${paytmCommInit.rideCount || unpaidCount} unpaid completed ride(s)`}
+          onSuccess={async ({ paytmDetails }) => {
+            setPaytmCommInit(null);
+            showToast(
+              `Commission settled via Paytm PG (Txn ${paytmDetails.txnId}). Driver account active!`,
+              'success'
+            );
+            await Promise.all([loadDashboard(), refreshProfile()]);
+          }}
+          onClose={() => {
+            setPaytmCommInit(null);
+          }}
+        />
+      )}
+
+      {/* Digital Settlement Receipt Preview Modal */}
+      {receiptPreview && (
+        <div className="fixed inset-0 z-50 bg-slate-950/70 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-slate-200 w-full max-w-lg p-5 space-y-4">
+            <div className="flex items-start justify-between">
               <div>
-                <h2 className="text-lg font-bold text-[#14213D]">Pay Pending Commission via UPI</h2>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Transfer the exact pending balance and submit your UTR + screenshot for Admin verification.
+                <h3 className="text-base font-bold text-[#14213D]">Paytm PG Settlement Receipt</h3>
+                <p className="text-xs font-mono text-slate-500">
+                  UTR / Txn: {receiptPreview.utrNumber} · {formatINR(receiptPreview.amountPaise)}
                 </p>
               </div>
               <button
                 type="button"
-                onClick={() => setPayModalOpen(false)}
-                className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500 cursor-pointer"
+                onClick={() => setReceiptPreview(null)}
+                className="p-1 rounded-lg hover:bg-slate-100 cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
-
-            <div className="rounded-xl bg-[#F8FAFC] border border-slate-200 p-4 flex flex-col sm:flex-row items-center gap-4">
-              {walletData.platformPaymentSettings.dynamicQrDataUrl && (
-                <img
-                  src={walletData.platformPaymentSettings.dynamicQrDataUrl}
-                  alt="RideMitra Platform Commission UPI QR Code"
-                  className="w-36 h-36 rounded-xl border border-slate-200 bg-white p-1.5 shrink-0"
-                />
-              )}
-              <div className="space-y-2 text-xs w-full">
-                <div>
-                  <div className="text-slate-500 font-semibold">Pending Commission Due</div>
-                  <div className="text-2xl font-extrabold font-mono tabular-nums text-[#14213D]">
-                    {formatINR(pendingPaise)}
-                  </div>
-                  <div className="text-[11px] text-slate-500">
-                    Covers {unpaidCount} unpaid completed ride(s)
-                  </div>
-                </div>
-
-                <div className="pt-1 border-t border-slate-200 space-y-1">
-                  <div className="text-slate-500">Platform UPI ID</div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-mono font-bold text-[#14213D] text-sm">
-                      {walletData.platformPaymentSettings.upiId}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={handleCopyUpi}
-                      className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
-                    >
-                      <Copy className="w-3 h-3" /> Copy
-                    </button>
-                  </div>
-                  <div className="text-slate-600">
-                    Payee: {walletData.platformPaymentSettings.accountHolderName}
-                  </div>
-                  {walletData.platformPaymentSettings.bankAccountNumber && (
-                    <div className="text-[11px] text-slate-500">
-                      Bank: {walletData.platformPaymentSettings.bankName} · A/C{' '}
-                      {walletData.platformPaymentSettings.bankAccountNumber} · IFSC{' '}
-                      {walletData.platformPaymentSettings.bankIfsc}
-                    </div>
-                  )}
-                </div>
-              </div>
-            </div>
-
-            <form onSubmit={handleSubmitSettlement} className="space-y-4">
-              <div>
-                <label className="block text-xs font-semibold text-slate-600 mb-1">
-                  UPI UTR / Transaction Reference Number *
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={utrNumber}
-                  onChange={(e) => setUtrNumber(e.target.value.toUpperCase())}
-                  placeholder="e.g. 432918274651"
-                  className="w-full h-11 px-3 rounded-xl border border-slate-200 font-mono text-sm"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-slate-600 mb-1">
-                  Upload Payment Screenshot (PNG, JPG, WebP · max 2 MB) *
-                </label>
-                <label className="flex items-center justify-center gap-2 border border-dashed border-slate-300 rounded-xl p-4 hover:bg-slate-50 cursor-pointer text-xs font-semibold text-[#14213D]">
-                  <Upload className="w-4 h-4 text-[#20A66A]" />
-                  <span>{screenshotName || 'Choose UPI payment screenshot image'}</span>
-                  <input
-                    type="file"
-                    accept="image/png,image/jpeg,image/webp"
-                    onChange={handleScreenshotFile}
-                    className="hidden"
-                  />
-                </label>
-                {screenshotDataUrl && (
-                  <div className="mt-2 flex items-center gap-3">
-                    <img
-                      src={screenshotDataUrl}
-                      alt="Uploaded payment proof preview"
-                      className="w-16 h-16 object-cover rounded-lg border border-slate-200"
-                    />
-                    <span className="text-xs text-[#20A66A] font-semibold">Screenshot ready for submission</span>
-                  </div>
-                )}
-              </div>
-
-              <div className="flex justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setPayModalOpen(false)}
-                  className="px-4 py-2.5 rounded-xl border border-slate-200 text-xs font-semibold cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={submittingProof}
-                  className="px-5 py-2.5 rounded-xl bg-[#20A66A] hover:bg-[#1a8d59] disabled:opacity-60 text-white text-xs font-bold cursor-pointer"
-                >
-                  {submittingProof ? 'Submitting Proof...' : 'Submit for Admin Verification'}
-                </button>
-              </div>
-            </form>
+            <img
+              src={receiptPreview.screenshotDataUrl}
+              alt={`Paytm receipt ${receiptPreview.utrNumber}`}
+              className="w-full rounded-xl border border-slate-200"
+            />
+            {receiptPreview.adminNotes && (
+              <p className="text-xs text-slate-600 bg-slate-50 rounded-xl p-3">{receiptPreview.adminNotes}</p>
+            )}
           </div>
         </div>
       )}
     </div>
   );
 }
+

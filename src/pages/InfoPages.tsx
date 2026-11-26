@@ -1,5 +1,16 @@
 import React, { useEffect, useState } from 'react';
-import { CheckCircle2, KeyRound, Lock, Mail, MapPin, Shield, ShieldCheck, UserPlus } from 'lucide-react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Copy,
+  KeyRound,
+  Lock,
+  Mail,
+  MapPin,
+  Shield,
+  ShieldCheck,
+  UserPlus,
+} from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { AppPage } from '../types/ridemitra';
 
@@ -7,6 +18,8 @@ export function InfoPage({ page, onNavigate }: { page: AppPage; onNavigate: (p: 
   const {
     profile,
     roles,
+    authDomainError,
+    clearAuthDomainError,
     signInWithGoogle,
     signInWithCredentials,
     registerWithCredentials,
@@ -367,6 +380,42 @@ export function InfoPage({ page, onNavigate }: { page: AppPage; onNavigate: (p: 
               >
                 Continue with Google
               </button>
+
+              {authDomainError && (
+                <div className="rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-left text-xs text-amber-950 space-y-2">
+                  <div className="flex items-start gap-2 font-bold">
+                    <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                    <span>Firebase Google Sign-In: Unauthorized Domain</span>
+                  </div>
+                  <p className="text-amber-900 leading-relaxed">
+                    Use <strong>Sign In with Password</strong> or <strong>Register</strong> right above — both work immediately without Google popup. To enable Google Sign-In on this preview URL, add{' '}
+                    <span className="font-mono font-semibold break-all">{authDomainError.hostname}</span> in Firebase Console ({authDomainError.projectId}) → Authentication → Settings → Authorized domains.
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          await navigator.clipboard.writeText(authDomainError.hostname);
+                          showToast(`Copied domain: ${authDomainError.hostname}`, 'success');
+                        } catch {
+                          showToast(`Domain: ${authDomainError.hostname}`, 'info');
+                        }
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-white border border-amber-300 font-semibold inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Copy className="w-3 h-3" /> Copy Hostname
+                    </button>
+                    <button
+                      type="button"
+                      onClick={clearAuthDomainError}
+                      className="text-amber-800 underline cursor-pointer"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                </div>
+              )}
             </>
           )}
 
@@ -402,12 +451,12 @@ export function InfoPage({ page, onNavigate }: { page: AppPage; onNavigate: (p: 
               desc: 'Enter your origin, destination, and travel date in INR. Drivers publish spare seats along their planned route with optional intermediate stops.',
             },
             {
-              step: '02. Book & Pay Directly',
-              desc: 'Review verified driver profiles, vehicle details, and clear INR breakdown. Select Cash Payment or Direct UPI to pay the driver directly at trip pickup.',
+              step: '02. Book & Pay via Paytm PG',
+              desc: 'Review verified driver profiles, vehicle details, and clear INR breakdown. Pay securely through Paytm Payment Gateway (UPI, Wallet, Cards, NetBanking).',
             },
             {
-              step: '03. Complete & Settle Commission',
-              desc: 'When a ride is marked completed, drivers keep 90% and accrue a 10% platform commission in their Driver Wallet, settled via verified UPI proof.',
+              step: '03. Complete & Track Tripwise',
+              desc: 'Every trip payment records Paytm Order ID, Txn ID, Bank UTR, 90% driver earnings, and 10% platform commission—settled directly via Paytm PG.',
             },
           ].map((s) => (
             <div key={s.step} className="bg-white rounded-2xl border border-slate-200 p-6 space-y-2">

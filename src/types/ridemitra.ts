@@ -140,6 +140,75 @@ export interface NotificationItem {
   createdAt: string;
 }
 
+export interface PaytmDetails {
+  orderId: string;
+  txnId: string;
+  bankTxnId: string;
+  paymentMode: string;
+  gatewayName: string;
+  respCode: string;
+  respMsg: string;
+  txnDate: string;
+  mid: string;
+  checksumVerified: boolean;
+  mode: string;
+}
+
+export interface TripwisePaymentEntry {
+  bookingId: string;
+  paymentId: string | null;
+  passengerName: string;
+  seatsBooked: number;
+  pickupStop: string;
+  dropoffStop: string;
+  bookingStatus: string;
+  paymentStatus: string;
+  paymentMethod: string;
+  amountPaise: number;
+  driverNetPaise: number;
+  adminCommissionPaise: number;
+  commissionStatus: string;
+  verifiedServerSide: boolean;
+  paytmDetails: PaytmDetails;
+  createdAt: string;
+}
+
+export interface TripwisePaymentGroup {
+  rideId: string;
+  originCity: string;
+  destinationCity: string;
+  departureTime: string;
+  rideStatus: string;
+  distanceKm: number;
+  pricePerSeatPaise: number;
+  driverName: string;
+  vehicleModel: string;
+  registrationNumber: string;
+  isDemo: boolean;
+  totalBookings: number;
+  paidBookingsCount: number;
+  totalFarePaise: number;
+  totalPaidPaise: number;
+  totalDriverNetPaise: number;
+  totalCommissionPaise: number;
+  commissionPaidPaise: number;
+  commissionPendingPaise: number;
+  payments: TripwisePaymentEntry[];
+}
+
+export interface TripwisePaymentsResponse {
+  role: 'admin' | 'driver' | 'passenger';
+  summary: {
+    totalTrips: number;
+    totalTransactions: number;
+    paidTransactions: number;
+    totalPaidPaise: number;
+    totalDriverNetPaise: number;
+    totalCommissionPaise: number;
+  };
+  trips: TripwisePaymentGroup[];
+}
+
 export type AppPage =
   | 'home'
   | 'find'
@@ -156,3 +225,4 @@ export type AppPage =
   | 'terms'
   | 'privacy'
   | 'refund-policy';
+

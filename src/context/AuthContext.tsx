@@ -1,11 +1,18 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, signInWithPopup, signOut, User } from 'firebase/auth';
 import { auth, googleAuthProvider } from '../lib/firebase';
+import firebaseConfig from '../../firebase-applet-config.json';
 import { DriverProfile, NotificationItem, UserProfile, Vehicle } from '../types/ridemitra';
 
 export interface ToastItem {
   id: string;
   type: 'success' | 'error' | 'info';
+  message: string;
+}
+
+export interface AuthDomainErrorInfo {
+  hostname: string;
+  projectId: string;
   message: string;
 }
 
@@ -26,6 +33,8 @@ interface AuthContextValue {
   vehicles: Vehicle[];
   notifications: NotificationItem[];
   loading: boolean;
+  authDomainError: AuthDomainErrorInfo | null;
+  clearAuthDomainError: () => void;
   signInWithGoogle: () => Promise<void>;
   signInWithCredentials: (identifier: string, password: string) => Promise<boolean>;
   registerWithCredentials: (input: RegisterCredentialInput) => Promise<boolean>;
@@ -48,10 +57,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [vehicles, setVehicles] = useState<Vehicle[]>([]);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [authDomainError, setAuthDomainError] = useState<AuthDomainErrorInfo | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   // In-memory auth token reference (never persisted to localStorage/sessionStorage)
   const tokenRef = useRef<string | null>(null);
+
+  const clearAuthDomainError = useCallback(() => {
+    setAuthDomainError(null);
+  }, []);
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -115,6 +129,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (user) {
         try {
           tokenRef.current = await user.getIdToken();
+          setAuthDomainError(null);
           await refreshProfile();
         } catch (err) {
           console.error('Auth sync error:', err);
@@ -136,11 +151,27 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     try {
       const cred = await signInWithPopup(auth, googleAuthProvider);
       tokenRef.current = await cred.user.getIdToken();
+      setAuthDomainError(null);
       await refreshProfile();
       showToast('Signed in to RideMitra successfully.', 'success');
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Sign-in was cancelled or failed.';
-      showToast(msg, 'error');
+      const code = (err as { code?: string })?.code || '';
+      const rawMsg = err instanceof Error ? err.message : 'Sign-in was cancelled or failed.';
+      if (code === 'auth/unauthorized-domain' || rawMsg.includes('unauthorized-domain')) {
+        const hostname = typeof window !== 'undefined' ? window.location.hostname : '';
+        const projectId = firebaseConfig.projectId || 'alert-pride-lg33w';
+        setAuthDomainError({
+          hostname,
+          projectId,
+          message: `Google Sign-In is blocked because "${hostname}" is not added to Firebase Authorized Domains yet. Use Email/Password Sign-In right here, or add this domain in Firebase Console.`,
+        });
+        showToast(
+          `Domain "${hostname}" needs to be authorized in Firebase Console for Google Sign-In. You can sign in immediately using Email/Username & Password.`,
+          'error'
+        );
+        return;
+      }
+      showToast(rawMsg, 'error');
     }
   }, [refreshProfile, showToast]);
 
@@ -158,6 +189,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           return false;
         }
         tokenRef.current = data.token;
+        setAuthDomainError(null);
         await refreshProfile();
         showToast('Signed in successfully.', 'success');
         return true;
@@ -183,6 +215,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           return false;
         }
         tokenRef.current = data.token;
+        setAuthDomainError(null);
         await refreshProfile();
         showToast('Account created and credentials encrypted securely!', 'success');
         return true;
@@ -208,6 +241,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           return false;
         }
         tokenRef.current = data.token;
+        setAuthDomainError(null);
         await refreshProfile();
         showToast('Super Admin credentials configured & signed in!', 'success');
         return true;
@@ -244,6 +278,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         vehicles,
         notifications,
         loading,
+        authDomainError,
+        clearAuthDomainError,
         signInWithGoogle,
         signInWithCredentials,
         registerWithCredentials,

@@ -75,6 +75,7 @@ function AppShell({
             initialParams={searchParams}
             mapsEnabled={mapsEnabled}
             quotaExceeded={quotaExceeded}
+            onNavigate={navigate}
           />
         )}
         {currentPage === 'offer' && (
