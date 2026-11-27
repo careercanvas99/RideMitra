@@ -399,13 +399,15 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                         <div className="flex flex-wrap items-start justify-between gap-3">
                           <div>
                             <div className="text-base font-bold text-[#14213D]">
-                              {b.ride.originCity} to {b.ride.destinationCity}
+                              {b.ride?.originCity || 'Origin'} to {b.ride?.destinationCity || 'Destination'}
                             </div>
                             <div className="text-xs text-slate-500 mt-0.5 tabular-nums">
-                              {new Date(b.ride.departureTime).toLocaleString('en-IN', {
-                                dateStyle: 'medium',
-                                timeStyle: 'short',
-                              })}{' '}
+                              {b.ride?.departureTime
+                                ? new Date(b.ride.departureTime).toLocaleString('en-IN', {
+                                    dateStyle: 'medium',
+                                    timeStyle: 'short',
+                                  })
+                                : 'Scheduled'}{' '}
                               · {b.seatsBooked} seat(s) · Pickup: {b.pickupStop}
                             </div>
                           </div>

@@ -137,11 +137,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const res = await authFetch('/api/auth/me');
       if (res.ok) {
         const data = await res.json();
-        setProfile(data.profile || null);
-        setRoles(data.roles || []);
+        if (data.profile) setProfile(data.profile);
+        setRoles(Array.isArray(data.roles) ? data.roles : ['passenger']);
         setDriverProfile(data.driverProfile || null);
-        setVehicles(data.vehicles || []);
-        setNotifications(data.notifications || []);
+        setVehicles(Array.isArray(data.vehicles) ? data.vehicles : []);
+        setNotifications(Array.isArray(data.notifications) ? data.notifications : []);
       } else if (res.status === 401) {
         tokenRef.current = null;
         setProfile(null);

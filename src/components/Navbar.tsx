@@ -9,8 +9,9 @@ interface NavbarProps {
 
 export function Navbar({ currentPage, onNavigate }: NavbarProps) {
   const { profile, roles } = useAuth();
-  const isAdmin = roles.includes('super_admin');
-  const isDriver = roles.includes('driver');
+  const safeRoles = Array.isArray(roles) ? roles : [];
+  const isAdmin = safeRoles.includes('super_admin');
+  const isDriver = safeRoles.includes('driver');
 
   return (
     <>
@@ -96,7 +97,7 @@ export function Navbar({ currentPage, onNavigate }: NavbarProps) {
                 onClick={() => onNavigate('passenger')}
                 className="px-4 py-2 text-sm font-semibold text-white bg-[#14213D] rounded-xl hover:bg-[#1e2f54] transition-colors whitespace-nowrap shrink-0 cursor-pointer min-h-[40px]"
               >
-                {profile.fullName.split(' ')[0]} · Account
+                {(profile.fullName || profile.email || 'Account').split(' ')[0]} · Account
               </button>
             ) : (
               <button

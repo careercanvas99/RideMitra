@@ -1097,10 +1097,10 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
     }
   };
 
-  const activeChartSeries = overview?.charts[chartPeriod] || [];
+  const activeChartSeries = overview?.charts?.[chartPeriod] || [];
   const maxGross = Math.max(10000, ...activeChartSeries.map((c) => c.grossPaise));
   const driversList = users.filter((u) => u.driverProfile);
-  const passengersList = users.filter((u) => u.roles.includes('passenger'));
+  const passengersList = users.filter((u) => (u.roles || []).includes('passenger'));
 
   const matchesScopeFilter = (isDemo: boolean) => {
     return !isDemo;
@@ -1108,7 +1108,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
 
   const filteredUsers = (activeTab === 'users' ? users : passengersList).filter((u) => {
     if (!matchesScopeFilter(Boolean(u.isDemo))) return false;
-    if (userRoleFilter !== 'all' && !u.roles.includes(userRoleFilter)) return false;
+    if (userRoleFilter !== 'all' && !(u.roles || []).includes(userRoleFilter)) return false;
     if (userSearch.trim()) {
       const q = userSearch.trim().toLowerCase();
       const hay = `${u.fullName} ${u.email} ${u.phone || ''} ${u.city || ''}`.toLowerCase();
@@ -1240,6 +1240,22 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
         </div>
 
         {/* TAB: DASHBOARD */}
+        {activeTab === 'dashboard' && !overview && (
+          <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center space-y-3">
+            <p className="text-sm text-slate-600">
+              {loading ? 'Loading Super Admin overview...' : 'Could not load overview metrics.'}
+            </p>
+            {!loading && (
+              <button
+                type="button"
+                onClick={() => loadAll()}
+                className="px-4 py-2 rounded-xl bg-[#14213D] text-white text-xs font-semibold cursor-pointer"
+              >
+                Retry Loading
+              </button>
+            )}
+          </div>
+        )}
         {activeTab === 'dashboard' && overview && (
           <div className="space-y-6">
             <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-5 gap-4">
@@ -2221,7 +2237,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
                         {u.vehicles?.[0] ? `${u.vehicles[0].makeModel} (${u.vehicles[0].registrationNumber})` : '—'}
                       </td>
                       <td className="py-3 pr-4 font-mono tabular-nums">
-                        {u.driverProfile?.totalTrips} trips · {(u.driverProfile?.ratingAvg / 100).toFixed(2)}★
+                        {u.driverProfile?.totalTrips ?? 0} trips · {(((u.driverProfile?.ratingAvg ?? 480) as number) / 100).toFixed(2)}★
                       </td>
                       <td className="py-3 pr-4 capitalize font-semibold">
                         <span

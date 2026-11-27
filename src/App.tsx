@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { APIProvider } from '@vis.gl/react-google-maps';
 import { CheckCircle2, Info, ShieldAlert, X } from 'lucide-react';
 import { AuthProvider, useAuth } from './context/AuthContext';
@@ -38,7 +38,7 @@ function AppShell({
     navigate('find');
   };
 
-  const isSuperAdmin = roles.includes('super_admin');
+  const isSuperAdmin = Array.isArray(roles) && roles.includes('super_admin');
 
   return (
     <div className="min-h-screen flex flex-col bg-[#F8FAFC] text-[#172033]">
@@ -245,6 +245,63 @@ function AppShell({
   );
 }
 
+interface ErrorBoundaryState {
+  hasError: boolean;
+  message: string;
+}
+
+class AppErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  ErrorBoundaryState
+> {
+  constructor(props: { children: React.ReactNode }) {
+    super(props);
+    this.state = { hasError: false, message: '' };
+  }
+
+  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+    return {
+      hasError: true,
+      message: error?.message || 'Unexpected rendering error.',
+    };
+  }
+
+  componentDidCatch(error: Error) {
+    console.error('RideMitra UI ErrorBoundary caught error:', error);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center p-4">
+          <div className="max-w-md w-full bg-white rounded-2xl border border-slate-200 p-6 text-center space-y-4 shadow-sm">
+            <ShieldAlert className="w-10 h-10 text-rose-600 mx-auto" />
+            <h1 className="text-lg font-bold text-[#14213D]">Something went wrong loading this view</h1>
+            <p className="text-xs text-slate-600">{this.state.message}</p>
+            <div className="flex items-center justify-center gap-3 pt-1">
+              <button
+                type="button"
+                onClick={() => this.setState({ hasError: false, message: '' })}
+                className="px-4 py-2 rounded-xl bg-[#20A66A] text-white text-xs font-semibold cursor-pointer"
+              >
+                Try Again
+              </button>
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="px-4 py-2 rounded-xl border border-slate-200 text-[#14213D] text-xs font-semibold cursor-pointer"
+              >
+                Reload Page
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export default function App() {
   const [quotaExceeded, setQuotaExceeded] = useState(false);
   const mapsApiKey = import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined;
@@ -258,18 +315,20 @@ export default function App() {
   const mapsEnabled = Boolean(mapsApiKey) && !quotaExceeded;
 
   return (
-    <AuthProvider>
-      {mapsApiKey ? (
-        <APIProvider
-          apiKey={mapsApiKey}
-          language="en"
-          region="IN"
-        >
-          <AppShell mapsEnabled={mapsEnabled} quotaExceeded={quotaExceeded} />
-        </APIProvider>
-      ) : (
-        <AppShell mapsEnabled={false} quotaExceeded={quotaExceeded} />
-      )}
-    </AuthProvider>
+    <AppErrorBoundary>
+      <AuthProvider>
+        {mapsApiKey ? (
+          <APIProvider
+            apiKey={mapsApiKey}
+            language="en"
+            region="IN"
+          >
+            <AppShell mapsEnabled={mapsEnabled} quotaExceeded={quotaExceeded} />
+          </APIProvider>
+        ) : (
+          <AppShell mapsEnabled={false} quotaExceeded={quotaExceeded} />
+        )}
+      </AuthProvider>
+    </AppErrorBoundary>
   );
 }

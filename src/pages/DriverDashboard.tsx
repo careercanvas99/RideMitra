@@ -262,8 +262,8 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
   const wallet = walletData?.wallet;
   const accountStatus: DriverAccountStatus =
     wallet?.accountStatus || data.driverProfile?.accountStatus || 'active';
-  const unpaidCount = wallet?.unpaidCompletedRidesCount ?? data.summary.unpaidCompletedRidesCount ?? 0;
-  const pendingPaise = wallet?.pendingCommissionPaise ?? data.summary.pendingCommissionPaise ?? 0;
+  const unpaidCount = wallet?.unpaidCompletedRidesCount ?? data.summary?.unpaidCompletedRidesCount ?? 0;
+  const pendingPaise = wallet?.pendingCommissionPaise ?? data.summary?.pendingCommissionPaise ?? 0;
   const isBlocked =
     accountStatus === 'temporarily_restricted' || accountStatus === 'payment_verification';
   const hasPendingSettlementSubmission = (walletData?.settlements || []).some(
