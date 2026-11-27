@@ -291,10 +291,14 @@ async function startServer() {
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '4mb' }));
 
-  // Ensure demo dataset & platform UPI settings are initialized lazily on API traffic
+  // Ensure platform settings & default commission rules are initialized lazily on API traffic
   app.use('/api', async (_req, _res, next) => {
-    await ensureSeedData();
-    next();
+    try {
+      await ensureSeedData();
+      next();
+    } catch (err) {
+      next(err);
+    }
   });
 
   app.get('/api/health', (_req, res) => {
@@ -346,7 +350,7 @@ async function startServer() {
 
   app.post('/api/auth/admin-claim', rateLimit(10, 60000), async (req, res) => {
     try {
-      const { email, username, password } = req.body as {
+      const { email, username, password } = (req.body || {}) as {
         email?: string;
         username?: string;
         password?: string;
@@ -480,7 +484,7 @@ async function startServer() {
 
   app.post('/api/auth/register', rateLimit(15, 60000), async (req, res) => {
     try {
-      const { fullName, username, email, password, phone, city } = req.body as Record<string, string>;
+      const { fullName, username, email, password, phone, city } = (req.body || {}) as Record<string, string>;
       const cleanEmail = (email || '').trim().toLowerCase();
       const cleanUsername = (username || cleanEmail.split('@')[0] || '').trim();
       const cleanName = (fullName || cleanUsername).trim();
@@ -605,7 +609,7 @@ async function startServer() {
 
   app.post('/api/auth/login', rateLimit(20, 60000), async (req, res) => {
     try {
-      const { identifier, email, password } = req.body as {
+      const { identifier, email, password } = (req.body || {}) as {
         identifier?: string;
         email?: string;
         password?: string;
@@ -6322,6 +6326,20 @@ async function startServer() {
       console.error('Broadcast failed:', err);
       res.status(500).json({ error: 'Failed to send broadcast notification' });
     }
+  });
+
+  // Ensure /api/* middleware errors (e.g. malformed JSON body or 413) always return JSON rather than HTML
+  app.use('/api', (err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    console.error('API error middleware caught:', err);
+    if (res.headersSent) return;
+    const status = (err as { status?: number })?.status || 500;
+    const message =
+      status === 413
+        ? 'Request payload is too large.'
+        : err instanceof SyntaxError
+        ? 'Invalid JSON request payload.'
+        : 'Internal server error. Please try again.';
+    res.status(status).json({ error: message });
   });
 
   // Vite dev middleware or static dist serving

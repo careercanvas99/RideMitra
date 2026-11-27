@@ -16,6 +16,11 @@ interface RegisterCredentialInput {
   city?: string;
 }
 
+export interface AuthActionResult {
+  ok: boolean;
+  error?: string;
+}
+
 interface AuthContextValue {
   profile: UserProfile | null;
   roles: string[];
@@ -23,9 +28,9 @@ interface AuthContextValue {
   vehicles: Vehicle[];
   notifications: NotificationItem[];
   loading: boolean;
-  signInWithCredentials: (identifier: string, password: string) => Promise<boolean>;
-  registerWithCredentials: (input: RegisterCredentialInput) => Promise<boolean>;
-  claimAdminCredentials: (input: { email: string; username?: string; password: string }) => Promise<boolean>;
+  signInWithCredentials: (identifier: string, password: string) => Promise<AuthActionResult>;
+  registerWithCredentials: (input: RegisterCredentialInput) => Promise<AuthActionResult>;
+  claimAdminCredentials: (input: { email: string; username?: string; password: string }) => Promise<AuthActionResult>;
   logout: () => Promise<void>;
   refreshProfile: () => Promise<void>;
   authFetch: (url: string, init?: RequestInit) => Promise<Response>;
@@ -35,6 +40,51 @@ interface AuthContextValue {
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
+
+async function postAuthWithRetry(
+  url: string,
+  payload: unknown
+): Promise<{ status: number; ok: boolean; data: Record<string, any> }> {
+  let lastErr: unknown = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify(payload),
+      });
+
+      const rawText = await res.text();
+      let data: Record<string, any> = {};
+      if (rawText) {
+        try {
+          data = JSON.parse(rawText);
+        } catch {
+          data = {};
+        }
+      }
+
+      if ((res.status === 502 || res.status === 503 || res.status === 504) && attempt === 0) {
+        await new Promise((r) => setTimeout(r, 450));
+        continue;
+      }
+
+      return { status: res.status, ok: res.ok, data };
+    } catch (err) {
+      lastErr = err;
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 450));
+        continue;
+      }
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('Request failed');
+}
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [profile, setProfile] = useState<UserProfile | null>(null);
@@ -71,7 +121,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (init.body && !headers.has('Content-Type')) {
       headers.set('Content-Type', 'application/json');
     }
-    return fetch(url, { ...init, headers });
+    return fetch(url, { credentials: 'same-origin', ...init, headers });
   }, []);
 
   const refreshProfile = useCallback(async () => {
@@ -109,79 +159,114 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setLoading(false);
   }, []);
 
+  const hydrateSession = useCallback(
+    async (data: Record<string, any>) => {
+      tokenRef.current = data.token;
+      if (data.user) {
+        setRoles(Array.isArray(data.user.roles) ? data.user.roles : ['passenger']);
+        setProfile((prev) =>
+          prev || {
+            id: data.user.profileId,
+            uid: data.user.uid,
+            fullName: data.user.fullName || 'RideMitra User',
+            email: data.user.email || '',
+            phone: '',
+            city: 'Hyderabad',
+            state: 'Telangana',
+            avatarUrl: '',
+            bio: '',
+            mobileVerified: false,
+            emailVerified: true,
+            emergencyContactName: '',
+            emergencyContactPhone: '',
+            isDemo: false,
+          }
+        );
+      }
+      await refreshProfile();
+    },
+    [refreshProfile]
+  );
+
   const signInWithCredentials = useCallback(
-    async (identifier: string, password: string): Promise<boolean> => {
+    async (identifier: string, password: string): Promise<AuthActionResult> => {
       try {
-        const res = await fetch('/api/auth/login', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ identifier, password }),
+        const { ok, status, data } = await postAuthWithRetry('/api/auth/login', {
+          identifier,
+          password,
         });
-        const data = await res.json();
-        if (!res.ok) {
-          showToast(data.error || 'Invalid credentials.', 'error');
-          return false;
+        if (!ok || !data?.token) {
+          const msg =
+            data?.error ||
+            (status >= 500
+              ? `Server is temporarily unavailable (HTTP ${status}). Please try again in a moment.`
+              : 'Invalid username/email or password.');
+          showToast(msg, 'error');
+          return { ok: false, error: msg };
         }
-        tokenRef.current = data.token;
-        await refreshProfile();
+        await hydrateSession(data);
         showToast('Signed in successfully.', 'success');
-        return true;
-      } catch {
-        showToast('Network error during sign-in.', 'error');
-        return false;
+        return { ok: true };
+      } catch (err) {
+        console.error('Sign-in request failed:', err);
+        const msg = 'Unable to reach the sign-in server. Please check your connection and try again.';
+        showToast(msg, 'error');
+        return { ok: false, error: msg };
       }
     },
-    [refreshProfile, showToast]
+    [hydrateSession, showToast]
   );
 
   const registerWithCredentials = useCallback(
-    async (input: RegisterCredentialInput): Promise<boolean> => {
+    async (input: RegisterCredentialInput): Promise<AuthActionResult> => {
       try {
-        const res = await fetch('/api/auth/register', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(input),
-        });
-        const data = await res.json();
-        if (!res.ok) {
-          showToast(data.error || 'Registration failed.', 'error');
-          return false;
+        const { ok, status, data } = await postAuthWithRetry('/api/auth/register', input);
+        if (!ok || !data?.token) {
+          const msg =
+            data?.error ||
+            (status >= 500
+              ? `Server is temporarily unavailable (HTTP ${status}). Please try again in a moment.`
+              : 'Registration failed.');
+          showToast(msg, 'error');
+          return { ok: false, error: msg };
         }
-        tokenRef.current = data.token;
-        await refreshProfile();
+        await hydrateSession(data);
         showToast('Account created and credentials encrypted securely!', 'success');
-        return true;
-      } catch {
-        showToast('Network error during registration.', 'error');
-        return false;
+        return { ok: true };
+      } catch (err) {
+        console.error('Registration request failed:', err);
+        const msg = 'Unable to reach the registration server. Please check your connection and try again.';
+        showToast(msg, 'error');
+        return { ok: false, error: msg };
       }
     },
-    [refreshProfile, showToast]
+    [hydrateSession, showToast]
   );
 
   const claimAdminCredentials = useCallback(
-    async (input: { email: string; username?: string; password: string }): Promise<boolean> => {
+    async (input: { email: string; username?: string; password: string }): Promise<AuthActionResult> => {
       try {
-        const res = await fetch('/api/auth/admin-claim', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(input),
-        });
-        const data = await res.json();
-        if (!res.ok) {
-          showToast(data.error || 'Admin credential setup failed.', 'error');
-          return false;
+        const { ok, status, data } = await postAuthWithRetry('/api/auth/admin-claim', input);
+        if (!ok || !data?.token) {
+          const msg =
+            data?.error ||
+            (status >= 500
+              ? `Server is temporarily unavailable (HTTP ${status}). Please try again in a moment.`
+              : 'Admin credential setup failed.');
+          showToast(msg, 'error');
+          return { ok: false, error: msg };
         }
-        tokenRef.current = data.token;
-        await refreshProfile();
+        await hydrateSession(data);
         showToast('Super Admin credentials configured & signed in!', 'success');
-        return true;
-      } catch {
-        showToast('Network error during admin setup.', 'error');
-        return false;
+        return { ok: true };
+      } catch (err) {
+        console.error('Admin setup request failed:', err);
+        const msg = 'Unable to reach the server during admin setup. Please try again.';
+        showToast(msg, 'error');
+        return { ok: false, error: msg };
       }
     },
-    [refreshProfile, showToast]
+    [hydrateSession, showToast]
   );
 
   const logout = useCallback(async () => {

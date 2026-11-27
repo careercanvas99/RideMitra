@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AlertCircle,
   CheckCircle2,
   KeyRound,
   Lock,
@@ -40,6 +41,7 @@ export function InfoPage({ page, onNavigate }: { page: AppPage; onNavigate: (p: 
   const [adminClaimed, setAdminClaimed] = useState(true);
   const [adminEnvConfigured, setAdminEnvConfigured] = useState(false);
   const [submittingAuth, setSubmittingAuth] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
 
   const [contactName, setContactName] = useState('');
   const [contactEmail, setContactEmail] = useState('');
@@ -48,6 +50,7 @@ export function InfoPage({ page, onNavigate }: { page: AppPage; onNavigate: (p: 
 
   useEffect(() => {
     setAuthMode(page === 'register' ? 'register' : 'login');
+    setAuthError(null);
   }, [page]);
 
   useEffect(() => {
@@ -67,18 +70,22 @@ export function InfoPage({ page, onNavigate }: { page: AppPage; onNavigate: (p: 
   if (page === 'login' || page === 'register') {
     const handleCredentialLogin = async (e: React.FormEvent) => {
       e.preventDefault();
+      setAuthError(null);
       setSubmittingAuth(true);
-      const ok = await signInWithCredentials(identifier.trim(), password);
+      const res = await signInWithCredentials(identifier.trim(), password);
       setSubmittingAuth(false);
-      if (ok) {
+      if (res.ok) {
         onNavigate('home');
+      } else if (res.error) {
+        setAuthError(res.error);
       }
     };
 
     const handleCredentialRegister = async (e: React.FormEvent) => {
       e.preventDefault();
+      setAuthError(null);
       setSubmittingAuth(true);
-      const ok = await registerWithCredentials({
+      const res = await registerWithCredentials({
         fullName: regFullName.trim(),
         username: regUsername.trim(),
         email: regEmail.trim(),
@@ -87,23 +94,28 @@ export function InfoPage({ page, onNavigate }: { page: AppPage; onNavigate: (p: 
         password: regPassword,
       });
       setSubmittingAuth(false);
-      if (ok) {
+      if (res.ok) {
         onNavigate('passenger');
+      } else if (res.error) {
+        setAuthError(res.error);
       }
     };
 
     const handleAdminClaim = async (e: React.FormEvent) => {
       e.preventDefault();
+      setAuthError(null);
       setSubmittingAuth(true);
-      const ok = await claimAdminCredentials({
+      const res = await claimAdminCredentials({
         email: adminEmail.trim(),
         username: adminUsername.trim() || undefined,
         password: adminPassword,
       });
       setSubmittingAuth(false);
-      if (ok) {
+      if (res.ok) {
         setAdminClaimed(true);
         onNavigate('admin');
+      } else if (res.error) {
+        setAuthError(res.error);
       }
     };
 
@@ -164,7 +176,10 @@ export function InfoPage({ page, onNavigate }: { page: AppPage; onNavigate: (p: 
               <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-xl text-xs">
                 <button
                   type="button"
-                  onClick={() => setAuthMode('login')}
+                  onClick={() => {
+                    setAuthMode('login');
+                    setAuthError(null);
+                  }}
                   className={`flex-1 py-2 rounded-lg font-semibold cursor-pointer ${
                     authMode === 'login' ? 'bg-white text-[#14213D] shadow-sm' : 'text-slate-600'
                   }`}
@@ -173,7 +188,10 @@ export function InfoPage({ page, onNavigate }: { page: AppPage; onNavigate: (p: 
                 </button>
                 <button
                   type="button"
-                  onClick={() => setAuthMode('register')}
+                  onClick={() => {
+                    setAuthMode('register');
+                    setAuthError(null);
+                  }}
                   className={`flex-1 py-2 rounded-lg font-semibold cursor-pointer ${
                     authMode === 'register' ? 'bg-white text-[#14213D] shadow-sm' : 'text-slate-600'
                   }`}
@@ -183,7 +201,10 @@ export function InfoPage({ page, onNavigate }: { page: AppPage; onNavigate: (p: 
                 {!adminClaimed && (
                   <button
                     type="button"
-                    onClick={() => setAuthMode('admin-claim')}
+                    onClick={() => {
+                      setAuthMode('admin-claim');
+                      setAuthError(null);
+                    }}
                     className={`flex-1 py-2 rounded-lg font-semibold cursor-pointer ${
                       authMode === 'admin-claim' ? 'bg-white text-[#14213D] shadow-sm' : 'text-slate-600'
                     }`}
@@ -192,6 +213,16 @@ export function InfoPage({ page, onNavigate }: { page: AppPage; onNavigate: (p: 
                   </button>
                 )}
               </div>
+
+              {authError && (
+                <div
+                  role="alert"
+                  className="rounded-xl bg-rose-50 border border-rose-200 px-3.5 py-2.5 text-xs text-rose-800 flex items-start gap-2"
+                >
+                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <span>{authError}</span>
+                </div>
+              )}
 
               {authMode === 'login' && (
                 <form onSubmit={handleCredentialLogin} className="space-y-3">
