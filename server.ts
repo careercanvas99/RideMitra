@@ -55,7 +55,9 @@ import {
   encryptCredentialField,
   hashCredentialLookup,
   hashPassword,
+  signOAuthState,
   signSessionToken,
+  verifyOAuthState,
   verifyPassword,
 } from './src/lib/security.ts';
 import {
@@ -711,6 +713,340 @@ async function startServer() {
     } catch (err) {
       console.error('Login error:', err);
       res.status(500).json({ error: 'Sign in failed' });
+    }
+  });
+
+  // =========================================================================
+  // META (FACEBOOK) FREE OAUTH LOGIN
+  // =========================================================================
+
+  function resolveValidatedMetaRedirectUri(rawRedirectUri?: string): string | null {
+    const appUrlEnv = (process.env.APP_URL || '').trim();
+    let appUrlHost = '';
+    if (appUrlEnv && appUrlEnv !== 'MY_APP_URL') {
+      try {
+        appUrlHost = new URL(appUrlEnv).hostname.toLowerCase();
+      } catch {
+        appUrlHost = '';
+      }
+    }
+
+    if (rawRedirectUri && rawRedirectUri.trim()) {
+      try {
+        const parsed = new URL(rawRedirectUri.trim());
+        const host = parsed.hostname.toLowerCase();
+        const isLocal = host === 'localhost' || host === '127.0.0.1';
+        const isAllowedProtocol = parsed.protocol === 'https:' || (parsed.protocol === 'http:' && isLocal);
+        const isAllowedHost =
+          isLocal ||
+          host.endsWith('.run.app') ||
+          (Boolean(appUrlHost) && host === appUrlHost);
+        const cleanPath = parsed.pathname.replace(/\/+$/, '');
+        if (!isAllowedProtocol || !isAllowedHost || cleanPath !== '/auth/meta/callback') {
+          return null;
+        }
+        return `${parsed.origin}/auth/meta/callback`;
+      } catch {
+        return null;
+      }
+    }
+
+    if (appUrlEnv && appUrlEnv !== 'MY_APP_URL') {
+      return `${appUrlEnv.replace(/\/+$/, '')}/auth/meta/callback`;
+    }
+    const port = Number(process.env.PORT || 3000);
+    return `http://localhost:${port}/auth/meta/callback`;
+  }
+
+  function renderMetaCallbackHtml(payload: Record<string, unknown>, titleText: string): string {
+    const safeJson = JSON.stringify(payload)
+      .replace(/</g, '\\u003c')
+      .replace(/>/g, '\\u003e')
+      .replace(/&/g, '\\u0026');
+    const safeTitle = titleText.replace(/[<>&"']/g, '');
+    return `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>RideMitra Meta Sign-In</title>
+    <style>
+      body { font-family: system-ui, -apple-system, sans-serif; background: #f8fafc; color: #14213d; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 24px; }
+      .card { max-width: 420px; width: 100%; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 16px; padding: 24px; text-align: center; box-shadow: 0 4px 20px rgba(20, 33, 61, 0.08); }
+      h1 { font-size: 18px; margin: 0 0 8px; }
+      p { font-size: 13px; color: #475569; margin: 0 0 16px; }
+      button { background: #20a66a; color: #ffffff; border: 0; border-radius: 10px; padding: 10px 18px; font-weight: 600; font-size: 13px; cursor: pointer; }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <h1>${safeTitle}</h1>
+      <p>Returning to your RideMitra dashboard...</p>
+      <button type="button" onclick="window.close()">Close Window</button>
+    </div>
+    <script>
+      (function () {
+        var data = ${safeJson};
+        try {
+          if (window.opener && !window.opener.closed) {
+            window.opener.postMessage(data, '*');
+            setTimeout(function () { window.close(); }, 250);
+          } else {
+            window.location.replace('/');
+          }
+        } catch (err) {
+          window.location.replace('/');
+        }
+      })();
+    </script>
+  </body>
+</html>`;
+  }
+
+  app.get('/api/auth/meta/status', (_req, res) => {
+    const appId = (process.env.META_APP_ID || '').trim();
+    const appSecret = (process.env.META_APP_SECRET || '').trim();
+    res.json({
+      configured: Boolean(appId && appSecret),
+      provider: 'Meta (Facebook) Login',
+    });
+  });
+
+  app.get('/api/auth/meta/url', rateLimit(30, 60000), (req, res) => {
+    const appId = (process.env.META_APP_ID || '').trim();
+    const appSecret = (process.env.META_APP_SECRET || '').trim();
+    if (!appId || !appSecret) {
+      return res.status(503).json({
+        error: 'Meta Login is not configured on the server yet. Add META_APP_ID and META_APP_SECRET in AI Studio Secrets.',
+      });
+    }
+
+    const rawRedirect = typeof req.query.redirectUri === 'string' ? req.query.redirectUri : undefined;
+    const redirectUri = resolveValidatedMetaRedirectUri(rawRedirect);
+    if (!redirectUri) {
+      return res.status(400).json({ error: 'Invalid Meta OAuth redirect URI.' });
+    }
+
+    const state = signOAuthState({
+      redirectUri,
+      origin: new URL(redirectUri).origin,
+    });
+
+    const params = new URLSearchParams({
+      client_id: appId,
+      redirect_uri: redirectUri,
+      state,
+      scope: 'public_profile,email',
+      response_type: 'code',
+    });
+
+    res.json({
+      url: `https://www.facebook.com/v21.0/dialog/oauth?${params.toString()}`,
+      redirectUri,
+    });
+  });
+
+  app.get(['/auth/meta/callback', '/auth/meta/callback/'], rateLimit(30, 60000), async (req, res) => {
+    const appId = (process.env.META_APP_ID || '').trim();
+    const appSecret = (process.env.META_APP_SECRET || '').trim();
+    const oauthError = typeof req.query.error === 'string' ? req.query.error : '';
+    const oauthErrorDesc =
+      typeof req.query.error_description === 'string' ? req.query.error_description : '';
+
+    if (oauthError) {
+      return res
+        .status(400)
+        .send(
+          renderMetaCallbackHtml(
+            { type: 'META_OAUTH_ERROR', error: oauthErrorDesc || 'Meta sign-in was cancelled.' },
+            'Meta Sign-In Cancelled'
+          )
+        );
+    }
+
+    if (!appId || !appSecret) {
+      return res
+        .status(503)
+        .send(
+          renderMetaCallbackHtml(
+            { type: 'META_OAUTH_ERROR', error: 'Meta OAuth credentials are not configured on the server.' },
+            'Meta Sign-In Unavailable'
+          )
+        );
+    }
+
+    const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
+    const rawState = typeof req.query.state === 'string' ? req.query.state.trim() : '';
+    const parsedState = verifyOAuthState(rawState);
+
+    if (!code || !parsedState) {
+      return res
+        .status(400)
+        .send(
+          renderMetaCallbackHtml(
+            { type: 'META_OAUTH_ERROR', error: 'Invalid or expired Meta OAuth session. Please try again.' },
+            'Meta Sign-In Failed'
+          )
+        );
+    }
+
+    try {
+      const tokenBody = new URLSearchParams({
+        client_id: appId,
+        client_secret: appSecret,
+        redirect_uri: parsedState.redirectUri,
+        code,
+      });
+
+      const tokenRes = await fetch('https://graph.facebook.com/v21.0/oauth/access_token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: tokenBody.toString(),
+      });
+      const tokenJson = (await tokenRes.json()) as {
+        access_token?: string;
+        error?: { message?: string };
+      };
+
+      if (!tokenRes.ok || !tokenJson.access_token) {
+        const errMsg = tokenJson.error?.message || 'Failed to verify Meta authorization code.';
+        return res
+          .status(401)
+          .send(renderMetaCallbackHtml({ type: 'META_OAUTH_ERROR', error: errMsg }, 'Meta Sign-In Failed'));
+      }
+
+      const meRes = await fetch(
+        'https://graph.facebook.com/v21.0/me?fields=id,name,email,picture.type(large)',
+        {
+          headers: { Authorization: `Bearer ${tokenJson.access_token}` },
+        }
+      );
+      const meJson = (await meRes.json()) as {
+        id?: string;
+        name?: string;
+        email?: string;
+        picture?: { data?: { url?: string } };
+        error?: { message?: string };
+      };
+
+      if (!meRes.ok || !meJson.id) {
+        const errMsg = meJson.error?.message || 'Unable to load your Meta profile.';
+        return res
+          .status(401)
+          .send(renderMetaCallbackHtml({ type: 'META_OAUTH_ERROR', error: errMsg }, 'Meta Sign-In Failed'));
+      }
+
+      const metaId = String(meJson.id).trim();
+      const metaUid = `meta-${metaId}`;
+      const hasRealEmail = Boolean(meJson.email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(meJson.email.trim()));
+      const normalizedEmail = hasRealEmail
+        ? meJson.email!.trim().toLowerCase()
+        : `meta_${metaId}@meta.ridemitra.local`;
+      const displayName = (meJson.name || 'RideMitra Member').trim();
+      const rawPic = meJson.picture?.data?.url || '';
+      const safeAvatar = rawPic.startsWith('https://') ? rawPic : '';
+
+      const encEmail = encryptCredentialField(normalizedEmail);
+      const encUsername = encryptCredentialField(displayName);
+
+      const profileId = await db.transaction(async (tx) => {
+        let [existingProf] = await tx.select().from(profiles).where(eq(profiles.uid, metaUid));
+        if (!existingProf && hasRealEmail) {
+          [existingProf] = await tx.select().from(profiles).where(eq(profiles.email, normalizedEmail));
+        }
+
+        let profId: string;
+        if (existingProf) {
+          await tx
+            .update(profiles)
+            .set({
+              fullName: existingProf.fullName || displayName,
+              encryptedEmail: existingProf.encryptedEmail || encEmail,
+              encryptedUsername: existingProf.encryptedUsername || encUsername,
+              avatarUrl: existingProf.avatarUrl || safeAvatar,
+              emailVerified: hasRealEmail ? true : existingProf.emailVerified,
+              updatedAt: new Date(),
+            })
+            .where(eq(profiles.id, existingProf.id));
+          profId = existingProf.id;
+        } else {
+          const [created] = await tx
+            .insert(profiles)
+            .values({
+              uid: metaUid,
+              fullName: displayName,
+              email: normalizedEmail,
+              encryptedEmail: encEmail,
+              encryptedUsername: encUsername,
+              avatarUrl: safeAvatar,
+              city: 'Hyderabad',
+              state: 'Telangana',
+              emailVerified: hasRealEmail,
+              isDemo: false,
+            })
+            .returning();
+          profId = created.id;
+        }
+
+        await tx
+          .insert(userRoles)
+          .values({ profileId: profId, role: 'passenger' })
+          .onConflictDoNothing();
+
+        if (hasRealEmail && isConfiguredAdminEmail(normalizedEmail)) {
+          await tx
+            .insert(userRoles)
+            .values({ profileId: profId, role: 'super_admin' })
+            .onConflictDoNothing();
+        }
+
+        return profId;
+      });
+
+      const authUser = await loadAuthUserByProfileId(profileId);
+      if (!authUser) {
+        return res
+          .status(500)
+          .send(
+            renderMetaCallbackHtml(
+              { type: 'META_OAUTH_ERROR', error: 'Unable to initialize your RideMitra profile.' },
+              'Meta Sign-In Failed'
+            )
+          );
+      }
+
+      const token = signSessionToken({
+        uid: authUser.uid,
+        profileId: authUser.profileId,
+        email: authUser.email,
+      });
+
+      await writeAuditLog({
+        actorProfileId: authUser.profileId,
+        actorEmail: authUser.email,
+        actorRole: authUser.roles.includes('super_admin') ? 'super_admin' : 'passenger',
+        action: 'USER_META_LOGIN',
+        entityType: 'profiles',
+        entityId: authUser.profileId,
+        details: { metaId },
+      });
+
+      return res.send(
+        renderMetaCallbackHtml(
+          { type: 'META_OAUTH_SUCCESS', token, user: authUser },
+          'Signed In with Meta'
+        )
+      );
+    } catch (err) {
+      console.error('Meta OAuth callback failed:', err);
+      return res
+        .status(500)
+        .send(
+          renderMetaCallbackHtml(
+            { type: 'META_OAUTH_ERROR', error: 'Unexpected error completing Meta sign-in.' },
+            'Meta Sign-In Failed'
+          )
+        );
     }
   });
 

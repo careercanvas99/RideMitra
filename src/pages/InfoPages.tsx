@@ -20,6 +20,7 @@ export function InfoPage({ page, onNavigate }: { page: AppPage; onNavigate: (p: 
     signInWithCredentials,
     registerWithCredentials,
     claimAdminCredentials,
+    completeOAuthLogin,
     showToast,
     authFetch,
   } = useAuth();
@@ -41,6 +42,9 @@ export function InfoPage({ page, onNavigate }: { page: AppPage; onNavigate: (p: 
   const [adminClaimed, setAdminClaimed] = useState(true);
   const [adminEnvConfigured, setAdminEnvConfigured] = useState(false);
   const [submittingAuth, setSubmittingAuth] = useState(false);
+  const [submittingMeta, setSubmittingMeta] = useState(false);
+  const [metaConfigured, setMetaConfigured] = useState(false);
+  const [showMetaSetupInfo, setShowMetaSetupInfo] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
   const [contactName, setContactName] = useState('');
@@ -48,9 +52,20 @@ export function InfoPage({ page, onNavigate }: { page: AppPage; onNavigate: (p: 
   const [contactMessage, setContactMessage] = useState('');
   const [contactSent, setContactSent] = useState(false);
 
+  const redirectToUserDashboard = (userRoles: string[]) => {
+    if (userRoles.includes('super_admin')) {
+      onNavigate('admin');
+    } else if (userRoles.includes('driver')) {
+      onNavigate('driver');
+    } else {
+      onNavigate('passenger');
+    }
+  };
+
   useEffect(() => {
     setAuthMode(page === 'register' ? 'register' : 'login');
     setAuthError(null);
+    setShowMetaSetupInfo(false);
   }, [page]);
 
   useEffect(() => {
@@ -65,9 +80,115 @@ export function InfoPage({ page, onNavigate }: { page: AppPage; onNavigate: (p: 
         }
       })
       .catch(() => {});
+
+    fetch('/api/auth/meta/status')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d && typeof d.configured === 'boolean') {
+          setMetaConfigured(d.configured);
+        }
+      })
+      .catch(() => {});
   }, [page]);
 
+  useEffect(() => {
+    if (page !== 'login' && page !== 'register') return;
+    const handleMetaMessage = async (event: MessageEvent) => {
+      const origin = event.origin || '';
+      const isTrustedOrigin =
+        origin === window.location.origin ||
+        origin.endsWith('.run.app') ||
+        origin.includes('localhost');
+      if (!isTrustedOrigin) return;
+
+      const payload = event.data as
+        | { type?: string; token?: string; user?: Record<string, any>; error?: unknown }
+        | undefined;
+      if (!payload || typeof payload.type !== 'string') return;
+
+      if (payload.type === 'META_OAUTH_SUCCESS' && typeof payload.token === 'string') {
+        setSubmittingMeta(true);
+        const res = await completeOAuthLogin(payload.token, payload.user);
+        setSubmittingMeta(false);
+        if (res.ok) {
+          redirectToUserDashboard(res.roles || []);
+        } else if (res.error) {
+          setAuthError(extractErrorMessage(res.error, 'Meta sign-in failed.'));
+        }
+      } else if (payload.type === 'META_OAUTH_ERROR') {
+        setSubmittingMeta(false);
+        const msg = extractErrorMessage(payload.error, 'Meta sign-in was cancelled or failed.');
+        setAuthError(msg);
+        showToast(msg, 'error');
+      }
+    };
+
+    window.addEventListener('message', handleMetaMessage);
+    return () => window.removeEventListener('message', handleMetaMessage);
+  }, [page, completeOAuthLogin, showToast]);
+
   if (page === 'login' || page === 'register') {
+    const handleMetaLogin = async () => {
+      setAuthError(null);
+      setShowMetaSetupInfo(false);
+      if (!metaConfigured) {
+        setShowMetaSetupInfo(true);
+        return;
+      }
+
+      setSubmittingMeta(true);
+      const popup = window.open(
+        'about:blank',
+        'ridemitra_meta_oauth',
+        'width=560,height=680,menubar=no,toolbar=no,status=no'
+      );
+
+      if (!popup) {
+        setSubmittingMeta(false);
+        const msg = 'Please allow popups for this site to sign in with Meta.';
+        setAuthError(msg);
+        showToast(msg, 'error');
+        return;
+      }
+
+      try {
+        const redirectUri = `${window.location.origin}/auth/meta/callback`;
+        const res = await fetch(
+          `/api/auth/meta/url?redirectUri=${encodeURIComponent(redirectUri)}`,
+          { cache: 'no-store' }
+        );
+        const data = (await res.json().catch(() => ({}))) as { url?: string; error?: unknown };
+        if (!res.ok || !data.url) {
+          popup.close();
+          setSubmittingMeta(false);
+          if (res.status === 503) {
+            setMetaConfigured(false);
+            setShowMetaSetupInfo(true);
+            return;
+          }
+          const msg = extractErrorMessage(data.error ?? data, 'Unable to start Meta sign-in.');
+          setAuthError(msg);
+          showToast(msg, 'error');
+          return;
+        }
+
+        popup.location.href = data.url;
+        const pollClosed = window.setInterval(() => {
+          if (popup.closed) {
+            window.clearInterval(pollClosed);
+            setSubmittingMeta(false);
+          }
+        }, 500);
+      } catch (err) {
+        console.error('Meta OAuth URL error:', err);
+        popup.close();
+        setSubmittingMeta(false);
+        const msg = 'Unable to connect to Meta Login right now.';
+        setAuthError(msg);
+        showToast(msg, 'error');
+      }
+    };
+
     const handleCredentialLogin = async (e: React.FormEvent) => {
       e.preventDefault();
       setAuthError(null);
@@ -75,14 +196,7 @@ export function InfoPage({ page, onNavigate }: { page: AppPage; onNavigate: (p: 
       const res = await signInWithCredentials(identifier.trim(), password);
       setSubmittingAuth(false);
       if (res.ok) {
-        const userRoles = res.roles || [];
-        if (userRoles.includes('super_admin')) {
-          onNavigate('admin');
-        } else if (userRoles.includes('driver')) {
-          onNavigate('driver');
-        } else {
-          onNavigate('passenger');
-        }
+        redirectToUserDashboard(res.roles || []);
       } else if (res.error) {
         setAuthError(extractErrorMessage(res.error, 'Invalid credentials.'));
       }
@@ -102,7 +216,7 @@ export function InfoPage({ page, onNavigate }: { page: AppPage; onNavigate: (p: 
       });
       setSubmittingAuth(false);
       if (res.ok) {
-        onNavigate('passenger');
+        redirectToUserDashboard(res.roles || ['passenger']);
       } else if (res.error) {
         setAuthError(res.error);
       }
@@ -120,7 +234,7 @@ export function InfoPage({ page, onNavigate }: { page: AppPage; onNavigate: (p: 
       setSubmittingAuth(false);
       if (res.ok) {
         setAdminClaimed(true);
-        onNavigate('admin');
+        redirectToUserDashboard(res.roles || ['super_admin']);
       } else if (res.error) {
         setAuthError(res.error);
       }
@@ -180,6 +294,42 @@ export function InfoPage({ page, onNavigate }: { page: AppPage; onNavigate: (p: 
             </div>
           ) : (
             <>
+              <div className="space-y-2.5">
+                <button
+                  type="button"
+                  onClick={handleMetaLogin}
+                  disabled={submittingMeta || submittingAuth}
+                  className="w-full h-11 rounded-xl bg-[#0866FF] hover:bg-[#0756D6] disabled:opacity-60 text-white text-sm font-semibold inline-flex items-center justify-center gap-2.5 transition cursor-pointer shadow-sm"
+                >
+                  <svg viewBox="0 0 24 24" className="w-4 h-4 fill-current shrink-0" aria-hidden="true">
+                    <path d="M12 2.04c-5.5 0-10 4.49-10 10.02 0 5 3.66 9.15 8.44 9.9v-7H7.9v-2.9h2.54V9.85c0-2.51 1.49-3.89 3.78-3.89 1.09 0 2.23.19 2.23.19v2.47h-1.26c-1.24 0-1.63.77-1.63 1.56v1.88h2.78l-.45 2.9h-2.33v7a10 10 0 0 0 8.44-9.9c0-5.53-4.5-10.02-10-10.02Z" />
+                  </svg>
+                  {submittingMeta ? 'Connecting to Meta...' : 'Continue with Meta (Free)'}
+                </button>
+
+                {showMetaSetupInfo && (
+                  <div className="rounded-xl bg-blue-50 border border-blue-200 p-3 text-xs text-slate-700 space-y-1.5">
+                    <div className="font-semibold text-[#14213D]">Meta Login Setup Required (Free)</div>
+                    <p>
+                      Create a free Meta app at <span className="font-medium">developers.facebook.com</span>, add{' '}
+                      <code className="bg-white px-1 py-0.5 rounded border border-blue-200 text-[11px] break-all">
+                        {`${window.location.origin}/auth/meta/callback`}
+                      </code>{' '}
+                      as a Valid OAuth Redirect URI, and set <code className="font-mono">META_APP_ID</code> &amp;{' '}
+                      <code className="font-mono">META_APP_SECRET</code> in Secrets.
+                    </p>
+                  </div>
+                )}
+              </div>
+
+              <div className="relative flex items-center py-0.5">
+                <div className="flex-grow border-t border-slate-200" />
+                <span className="shrink mx-3 text-[11px] font-medium text-slate-400 uppercase tracking-wider">
+                  or with credentials
+                </span>
+                <div className="flex-grow border-t border-slate-200" />
+              </div>
+
               <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-xl text-xs">
                 <button
                   type="button"

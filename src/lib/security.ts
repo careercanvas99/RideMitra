@@ -127,3 +127,51 @@ export function verifySessionToken(token: string): SessionTokenPayload | null {
     return null;
   }
 }
+
+export interface OAuthStatePayload {
+  redirectUri: string;
+  origin: string;
+  nonce: string;
+  exp: number;
+}
+
+export function signOAuthState(
+  payload: { redirectUri: string; origin: string },
+  ttlMs = 10 * 60 * 1000
+): string {
+  const full: OAuthStatePayload = {
+    redirectUri: payload.redirectUri,
+    origin: payload.origin,
+    nonce: crypto.randomBytes(16).toString('hex'),
+    exp: Date.now() + ttlMs,
+  };
+  const encoded = Buffer.from(JSON.stringify(full), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(`oauth:${encoded}`)
+    .digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+export function verifyOAuthState(state: string): OAuthStatePayload | null {
+  if (!state || typeof state !== 'string') return null;
+  const dotIdx = state.indexOf('.');
+  if (dotIdx <= 0) return null;
+  const encoded = state.slice(0, dotIdx);
+  const sig = state.slice(dotIdx + 1);
+  const expectedSig = crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(`oauth:${encoded}`)
+    .digest('base64url');
+  const a = Buffer.from(sig, 'utf8');
+  const b = Buffer.from(expectedSig, 'utf8');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as OAuthStatePayload;
+    if (!parsed.exp || Date.now() > parsed.exp || !parsed.redirectUri) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+

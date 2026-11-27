@@ -59,6 +59,7 @@ interface AuthContextValue {
   signInWithCredentials: (identifier: string, password: string) => Promise<AuthActionResult>;
   registerWithCredentials: (input: RegisterCredentialInput) => Promise<AuthActionResult>;
   claimAdminCredentials: (input: { email: string; username?: string; password: string }) => Promise<AuthActionResult>;
+  completeOAuthLogin: (token: string, user?: Record<string, any>) => Promise<AuthActionResult>;
   logout: () => Promise<void>;
   refreshProfile: () => Promise<void>;
   authFetch: (url: string, init?: RequestInit) => Promise<Response>;
@@ -325,6 +326,27 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     [formatAuthHttpError, hydrateSession, showToast]
   );
 
+  const completeOAuthLogin = useCallback(
+    async (token: string, user?: Record<string, any>): Promise<AuthActionResult> => {
+      if (!token) {
+        const msg = 'Missing session token from Meta sign-in.';
+        showToast(msg, 'error');
+        return { ok: false, error: msg };
+      }
+      try {
+        const resolvedRoles = await hydrateSession({ token, user });
+        showToast('Signed in with Meta successfully!', 'success');
+        return { ok: true, roles: resolvedRoles };
+      } catch (err) {
+        console.error('Meta session hydration failed:', err);
+        const msg = 'Signed in with Meta, but failed to load your dashboard profile.';
+        showToast(msg, 'error');
+        return { ok: false, error: msg };
+      }
+    },
+    [hydrateSession, showToast]
+  );
+
   const logout = useCallback(async () => {
     tokenRef.current = null;
     setProfile(null);
@@ -347,6 +369,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         signInWithCredentials,
         registerWithCredentials,
         claimAdminCredentials,
+        completeOAuthLogin,
         logout,
         refreshProfile,
         authFetch,
