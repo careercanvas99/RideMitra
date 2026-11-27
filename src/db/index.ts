@@ -6,13 +6,27 @@ declare global {
   var _postgresPool: Pool | undefined;
 }
 
+function pickPostgresConnectionUrl(): string {
+  const candidates = [
+    { name: 'DATABASE_URL', value: process.env.DATABASE_URL },
+    { name: 'POSTGRES_URL', value: process.env.POSTGRES_URL },
+    { name: 'SUPABASE_DB_URL', value: process.env.SUPABASE_DB_URL },
+  ];
+  for (const candidate of candidates) {
+    const trimmed = (candidate.value || '').trim();
+    if (!trimmed) continue;
+    if (/^postgres(?:ql)?:\/\//i.test(trimmed)) {
+      return trimmed;
+    }
+    console.warn(
+      `Ignoring ${candidate.name}: expected a postgresql:// or postgres:// URI; falling back to next valid database config.`
+    );
+  }
+  return '';
+}
+
 function buildPoolConfig(): ConstructorParameters<typeof Pool>[0] {
-  const rawConn = (
-    process.env.DATABASE_URL ||
-    process.env.POSTGRES_URL ||
-    process.env.SUPABASE_DB_URL ||
-    ''
-  ).trim();
+  const rawConn = pickPostgresConnectionUrl();
 
   if (rawConn) {
     let cleanConn = rawConn;

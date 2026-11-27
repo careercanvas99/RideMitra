@@ -56,8 +56,10 @@ import {
   hashCredentialLookup,
   hashPassword,
   signOAuthState,
+  signOtpChallenge,
   signSessionToken,
   verifyOAuthState,
+  verifyOtpChallenge,
   verifyPassword,
 } from './src/lib/security.ts';
 import {
@@ -1076,6 +1078,342 @@ export async function createExpressApp(options?: {
             'Meta Sign-In Failed'
           )
         );
+    }
+  });
+
+  // =========================================================================
+  // TWILIO MOBILE OTP LOGIN & VERIFICATION
+  // =========================================================================
+
+  function normalizeMobileE164(raw: string): string | null {
+    const cleaned = (raw || '').replace(/[\s\-().]/g, '').trim();
+    if (!cleaned) return null;
+    if (/^[6-9]\d{9}$/.test(cleaned)) {
+      return `+91${cleaned}`;
+    }
+    if (/^0[6-9]\d{9}$/.test(cleaned)) {
+      return `+91${cleaned.slice(1)}`;
+    }
+    if (/^91[6-9]\d{9}$/.test(cleaned)) {
+      return `+${cleaned}`;
+    }
+    if (/^\+[1-9]\d{7,14}$/.test(cleaned)) {
+      return cleaned;
+    }
+    return null;
+  }
+
+  function maskMobileNumber(e164: string): string {
+    if (e164.length <= 6) return e164;
+    const prefix = e164.slice(0, 3);
+    const suffix = e164.slice(-4);
+    return `${prefix}••••${suffix}`;
+  }
+
+  function getTwilioConfig() {
+    const accountSid = (process.env.TWILIO_ACCOUNT_SID || '').trim();
+    const authToken = (process.env.TWILIO_AUTH_TOKEN || '').trim();
+    const verifyServiceSid = (process.env.TWILIO_VERIFY_SERVICE_SID || '').trim();
+    const fromNumber = (process.env.TWILIO_PHONE_NUMBER || process.env.TWILIO_FROM_NUMBER || '').trim();
+
+    const validSid = /^AC[a-fA-F0-9]{10,64}$/.test(accountSid) || /^[A-Za-z0-9]{10,64}$/.test(accountSid);
+    const validVerifySid =
+      Boolean(verifyServiceSid) && /^[A-Za-z0-9]{10,64}$/.test(verifyServiceSid);
+
+    if (accountSid && authToken && validSid && validVerifySid) {
+      return {
+        configured: true as const,
+        mode: 'verify' as const,
+        accountSid,
+        authToken,
+        verifyServiceSid,
+        fromNumber: '',
+      };
+    }
+    if (accountSid && authToken && validSid && fromNumber) {
+      return {
+        configured: true as const,
+        mode: 'sms' as const,
+        accountSid,
+        authToken,
+        verifyServiceSid: '',
+        fromNumber,
+      };
+    }
+    return {
+      configured: false as const,
+      mode: 'unconfigured' as const,
+      accountSid: '',
+      authToken: '',
+      verifyServiceSid: '',
+      fromNumber: '',
+    };
+  }
+
+  app.get('/api/auth/mobile/status', (_req, res) => {
+    const cfg = getTwilioConfig();
+    res.json({
+      configured: cfg.configured,
+      mode: cfg.mode,
+      provider: 'Twilio SMS',
+    });
+  });
+
+  app.post('/api/auth/mobile/send-otp', rateLimit(8, 60000), async (req, res) => {
+    try {
+      const cfg = getTwilioConfig();
+      if (!cfg.configured) {
+        return res.status(503).json({
+          error:
+            'Twilio Mobile OTP is not configured yet. Add TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, and TWILIO_VERIFY_SERVICE_SID (or TWILIO_PHONE_NUMBER) in Secrets.',
+        });
+      }
+
+      const { phone } = (req.body || {}) as { phone?: string };
+      const e164Phone = normalizeMobileE164(phone || '');
+      if (!e164Phone) {
+        return res.status(400).json({
+          error: 'Please enter a valid 10-digit Indian mobile number or international number with +country code.',
+        });
+      }
+
+      const basicAuth = Buffer.from(`${cfg.accountSid}:${cfg.authToken}`).toString('base64');
+
+      if (cfg.mode === 'verify') {
+        const twilioRes = await fetch(
+          `https://verify.twilio.com/v2/Services/${encodeURIComponent(cfg.verifyServiceSid)}/Verifications`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Basic ${basicAuth}`,
+              'Content-Type': 'application/x-www-form-urlencoded',
+            },
+            body: new URLSearchParams({
+              To: e164Phone,
+              Channel: 'sms',
+            }).toString(),
+          }
+        );
+
+        const twilioJson = (await twilioRes.json().catch(() => ({}))) as {
+          status?: string;
+          message?: string;
+        };
+
+        if (!twilioRes.ok) {
+          console.error('Twilio Verify send error:', twilioRes.status, twilioJson.message);
+          return res.status(502).json({
+            error: twilioJson.message || 'Twilio could not send the verification SMS. Please check the mobile number.',
+          });
+        }
+
+        return res.json({
+          ok: true,
+          mode: 'verify',
+          maskedPhone: maskMobileNumber(e164Phone),
+          expiresInSeconds: 300,
+        });
+      }
+
+      // Twilio Programmable Messaging SMS mode
+      const otpCode = String(crypto.randomInt(100000, 1000000));
+      const challengeToken = signOtpChallenge(e164Phone, otpCode);
+      const twilioRes = await fetch(
+        `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(cfg.accountSid)}/Messages.json`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Basic ${basicAuth}`,
+            'Content-Type': 'application/x-www-form-urlencoded',
+          },
+          body: new URLSearchParams({
+            To: e164Phone,
+            From: cfg.fromNumber,
+            Body: `Your RideMitra login verification OTP is ${otpCode}. It expires in 5 minutes.`,
+          }).toString(),
+        }
+      );
+
+      const twilioJson = (await twilioRes.json().catch(() => ({}))) as {
+        sid?: string;
+        message?: string;
+      };
+
+      if (!twilioRes.ok || !twilioJson.sid) {
+        console.error('Twilio SMS send error:', twilioRes.status, twilioJson.message);
+        return res.status(502).json({
+          error: twilioJson.message || 'Twilio could not deliver the SMS OTP. Please verify your number.',
+        });
+      }
+
+      return res.json({
+        ok: true,
+        mode: 'sms',
+        maskedPhone: maskMobileNumber(e164Phone),
+        challengeToken,
+        expiresInSeconds: 300,
+      });
+    } catch (err) {
+      console.error('Mobile send-otp error:', err);
+      res.status(500).json({ error: 'Failed to send mobile verification OTP.' });
+    }
+  });
+
+  app.post('/api/auth/mobile/verify-otp', rateLimit(12, 60000), async (req, res) => {
+    try {
+      const cfg = getTwilioConfig();
+      if (!cfg.configured) {
+        return res.status(503).json({
+          error: 'Twilio Mobile OTP is not configured on the server.',
+        });
+      }
+
+      const { phone, otp, fullName, challengeToken } = (req.body || {}) as {
+        phone?: string;
+        otp?: string;
+        fullName?: string;
+        challengeToken?: string;
+      };
+
+      const e164Phone = normalizeMobileE164(phone || '');
+      if (!e164Phone) {
+        return res.status(400).json({ error: 'Invalid mobile number.' });
+      }
+      const cleanOtp = (otp || '').trim();
+      if (!/^\d{4,8}$/.test(cleanOtp)) {
+        return res.status(400).json({ error: 'Please enter the numeric OTP code sent to your mobile.' });
+      }
+
+      if (cfg.mode === 'verify') {
+        const basicAuth = Buffer.from(`${cfg.accountSid}:${cfg.authToken}`).toString('base64');
+        const checkRes = await fetch(
+          `https://verify.twilio.com/v2/Services/${encodeURIComponent(cfg.verifyServiceSid)}/VerificationCheck`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Basic ${basicAuth}`,
+              'Content-Type': 'application/x-www-form-urlencoded',
+            },
+            body: new URLSearchParams({
+              To: e164Phone,
+              Code: cleanOtp,
+            }).toString(),
+          }
+        );
+
+        const checkJson = (await checkRes.json().catch(() => ({}))) as {
+          status?: string;
+          valid?: boolean;
+          message?: string;
+        };
+
+        if (!checkRes.ok || (checkJson.status !== 'approved' && checkJson.valid !== true)) {
+          return res.status(401).json({
+            error: checkJson.message || 'Invalid or expired OTP code. Please try again.',
+          });
+        }
+      } else {
+        const check = verifyOtpChallenge(challengeToken || '', e164Phone, cleanOtp);
+        if (!check.valid) {
+          return res.status(401).json({ error: check.reason || 'Invalid or expired OTP code.' });
+        }
+      }
+
+      const mobileUid = `mobile-${e164Phone.replace(/\+/g, '')}`;
+      const local10 = e164Phone.startsWith('+91') ? e164Phone.slice(3) : e164Phone;
+      const phoneCandidates = Array.from(
+        new Set([e164Phone, local10, `+91 ${local10}`, `+91-${local10}`, `0${local10}`])
+      );
+      const cleanName = (fullName || '').trim();
+      const syntheticEmail = `mobile_${e164Phone.replace(/\+/g, '')}@mobile.ridemitra.local`;
+      const encEmail = encryptCredentialField(syntheticEmail);
+      const encPhone = encryptCredentialField(e164Phone);
+
+      const profileId = await db.transaction(async (tx) => {
+        let [existingProf] = await tx.select().from(profiles).where(eq(profiles.uid, mobileUid));
+        if (!existingProf) {
+          [existingProf] = await tx
+            .select()
+            .from(profiles)
+            .where(inArray(profiles.phone, phoneCandidates))
+            .limit(1);
+        }
+
+        let profId: string;
+        if (existingProf) {
+          await tx
+            .update(profiles)
+            .set({
+              phone: e164Phone,
+              mobileVerified: true,
+              fullName:
+                existingProf.fullName && !existingProf.fullName.startsWith('RideMitra Rider')
+                  ? existingProf.fullName
+                  : cleanName || existingProf.fullName || `RideMitra Rider ${e164Phone.slice(-4)}`,
+              updatedAt: new Date(),
+            })
+            .where(eq(profiles.id, existingProf.id));
+          profId = existingProf.id;
+        } else {
+          const [created] = await tx
+            .insert(profiles)
+            .values({
+              uid: mobileUid,
+              fullName: cleanName || `RideMitra Rider ${e164Phone.slice(-4)}`,
+              email: syntheticEmail,
+              encryptedEmail: encEmail,
+              encryptedUsername: encPhone,
+              phone: e164Phone,
+              city: 'Hyderabad',
+              state: 'Telangana',
+              mobileVerified: true,
+              emailVerified: false,
+              isDemo: false,
+            })
+            .returning();
+          profId = created.id;
+        }
+
+        await tx
+          .insert(userRoles)
+          .values({ profileId: profId, role: 'passenger' })
+          .onConflictDoNothing();
+
+        if (isConfiguredAdminEmail(existingProf?.email || syntheticEmail)) {
+          await tx
+            .insert(userRoles)
+            .values({ profileId: profId, role: 'super_admin' })
+            .onConflictDoNothing();
+        }
+
+        return profId;
+      });
+
+      const authUser = await loadAuthUserByProfileId(profileId);
+      if (!authUser) {
+        return res.status(500).json({ error: 'Unable to initialize your RideMitra account.' });
+      }
+
+      const token = signSessionToken({
+        uid: authUser.uid,
+        profileId: authUser.profileId,
+        email: authUser.email,
+      });
+
+      await writeAuditLog({
+        actorProfileId: authUser.profileId,
+        actorEmail: authUser.email,
+        actorRole: authUser.roles.includes('super_admin') ? 'super_admin' : 'passenger',
+        action: 'USER_MOBILE_OTP_LOGIN',
+        entityType: 'profiles',
+        entityId: authUser.profileId,
+        details: { phone: maskMobileNumber(e164Phone), mode: cfg.mode },
+      });
+
+      res.json({ token, user: authUser });
+    } catch (err) {
+      console.error('Mobile verify-otp error:', err);
+      res.status(500).json({ error: 'OTP verification failed. Please try again.' });
     }
   });
 

@@ -3,11 +3,11 @@ import {
   AlertCircle,
   CheckCircle2,
   KeyRound,
-  Lock,
   Mail,
   MapPin,
   Shield,
   ShieldCheck,
+  Smartphone,
   UserPlus,
 } from 'lucide-react';
 import { extractErrorMessage, useAuth } from '../context/AuthContext';
@@ -21,11 +21,13 @@ export function InfoPage({ page, onNavigate }: { page: AppPage; onNavigate: (p: 
     registerWithCredentials,
     claimAdminCredentials,
     completeOAuthLogin,
+    sendMobileOtp,
+    verifyMobileOtp,
     showToast,
     authFetch,
   } = useAuth();
 
-  const [authMode, setAuthMode] = useState<'login' | 'register' | 'admin-claim'>(
+  const [authMode, setAuthMode] = useState<'login' | 'mobile-otp' | 'register' | 'admin-claim'>(
     page === 'register' ? 'register' : 'login'
   );
   const [identifier, setIdentifier] = useState('');
@@ -46,6 +48,15 @@ export function InfoPage({ page, onNavigate }: { page: AppPage; onNavigate: (p: 
   const [metaConfigured, setMetaConfigured] = useState(false);
   const [metaApiUnreachable, setMetaApiUnreachable] = useState(false);
   const [showMetaSetupInfo, setShowMetaSetupInfo] = useState(false);
+  const [mobileConfigured, setMobileConfigured] = useState(false);
+  const [showMobileSetupInfo, setShowMobileSetupInfo] = useState(false);
+  const [otpPhone, setOtpPhone] = useState('');
+  const [otpFullName, setOtpFullName] = useState('');
+  const [otpCode, setOtpCode] = useState('');
+  const [otpMaskedPhone, setOtpMaskedPhone] = useState('');
+  const [otpChallengeToken, setOtpChallengeToken] = useState<string | undefined>(undefined);
+  const [otpStep, setOtpStep] = useState<'phone' | 'verify'>('phone');
+  const [otpResendWait, setOtpResendWait] = useState(0);
   const [authError, setAuthError] = useState<string | null>(null);
 
   const [contactName, setContactName] = useState('');
@@ -67,7 +78,16 @@ export function InfoPage({ page, onNavigate }: { page: AppPage; onNavigate: (p: 
     setAuthMode(page === 'register' ? 'register' : 'login');
     setAuthError(null);
     setShowMetaSetupInfo(false);
+    setShowMobileSetupInfo(false);
+    setOtpStep('phone');
+    setOtpCode('');
   }, [page]);
+
+  useEffect(() => {
+    if (otpResendWait <= 0) return;
+    const t = window.setTimeout(() => setOtpResendWait((w) => Math.max(0, w - 1)), 1000);
+    return () => window.clearTimeout(t);
+  }, [otpResendWait]);
 
   useEffect(() => {
     if (page !== 'login' && page !== 'register') return;
@@ -99,6 +119,15 @@ export function InfoPage({ page, onNavigate }: { page: AppPage; onNavigate: (p: 
       .catch(() => {
         setMetaApiUnreachable(true);
       });
+
+    fetch('/api/auth/mobile/status', { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d && typeof d.configured === 'boolean') {
+          setMobileConfigured(d.configured);
+        }
+      })
+      .catch(() => {});
   }, [page]);
 
   useEffect(() => {
@@ -257,6 +286,49 @@ export function InfoPage({ page, onNavigate }: { page: AppPage; onNavigate: (p: 
       }
     };
 
+    const handleSendMobileOtp = async (e?: React.FormEvent) => {
+      if (e) e.preventDefault();
+      setAuthError(null);
+      setShowMobileSetupInfo(false);
+      if (!otpPhone.trim()) {
+        setAuthError('Please enter your mobile number.');
+        return;
+      }
+      setSubmittingAuth(true);
+      const res = await sendMobileOtp(otpPhone.trim());
+      setSubmittingAuth(false);
+      if (res.ok) {
+        setMobileConfigured(true);
+        setOtpMaskedPhone(res.maskedPhone || otpPhone.trim());
+        setOtpChallengeToken(res.challengeToken);
+        setOtpStep('verify');
+        setOtpResendWait(30);
+      } else if (res.status === 503) {
+        setMobileConfigured(false);
+        setShowMobileSetupInfo(true);
+      } else if (res.error) {
+        setAuthError(res.error);
+      }
+    };
+
+    const handleVerifyMobileOtp = async (e: React.FormEvent) => {
+      e.preventDefault();
+      setAuthError(null);
+      setSubmittingAuth(true);
+      const res = await verifyMobileOtp({
+        phone: otpPhone.trim(),
+        otp: otpCode.trim(),
+        fullName: otpFullName.trim() || undefined,
+        challengeToken: otpChallengeToken,
+      });
+      setSubmittingAuth(false);
+      if (res.ok) {
+        redirectToUserDashboard(res.roles || ['passenger']);
+      } else if (res.error) {
+        setAuthError(res.error);
+      }
+    };
+
     return (
       <div className="max-w-md mx-auto px-4 py-12 pb-24">
         <div className="bg-white rounded-2xl border border-slate-200 p-6 sm:p-8 space-y-6">
@@ -362,7 +434,20 @@ export function InfoPage({ page, onNavigate }: { page: AppPage; onNavigate: (p: 
                     authMode === 'login' ? 'bg-white text-[#14213D] shadow-sm' : 'text-slate-600'
                   }`}
                 >
-                  Sign In
+                  Password
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthMode('mobile-otp');
+                    setAuthError(null);
+                  }}
+                  className={`flex-1 py-2 rounded-lg font-semibold cursor-pointer inline-flex items-center justify-center gap-1 ${
+                    authMode === 'mobile-otp' ? 'bg-white text-[#14213D] shadow-sm' : 'text-slate-600'
+                  }`}
+                >
+                  <Smartphone className="w-3.5 h-3.5 text-[#20A66A]" />
+                  Mobile OTP
                 </button>
                 <button
                   type="button"
@@ -387,7 +472,7 @@ export function InfoPage({ page, onNavigate }: { page: AppPage; onNavigate: (p: 
                       authMode === 'admin-claim' ? 'bg-white text-[#14213D] shadow-sm' : 'text-slate-600'
                     }`}
                   >
-                    Admin Setup
+                    Admin
                   </button>
                 )}
               </div>
@@ -438,6 +523,110 @@ export function InfoPage({ page, onNavigate }: { page: AppPage; onNavigate: (p: 
                     {submittingAuth ? 'Signing In...' : 'Sign In with Password'}
                   </button>
                 </form>
+              )}
+
+              {authMode === 'mobile-otp' && (
+                <div className="space-y-3">
+                  {(showMobileSetupInfo || !mobileConfigured) && otpStep === 'phone' && (
+                    <div className="rounded-xl bg-amber-50 border border-amber-200 p-3 text-xs text-slate-700 space-y-1">
+                      <div className="font-semibold text-[#14213D]">Twilio SMS Configuration Needed</div>
+                      <p>
+                        Set <code className="font-mono">TWILIO_ACCOUNT_SID</code>,{' '}
+                        <code className="font-mono">TWILIO_AUTH_TOKEN</code>, and{' '}
+                        <code className="font-mono">TWILIO_VERIFY_SERVICE_SID</code> (or{' '}
+                        <code className="font-mono">TWILIO_PHONE_NUMBER</code>) in Secrets to deliver real SMS OTPs.
+                      </p>
+                    </div>
+                  )}
+
+                  {otpStep === 'phone' ? (
+                    <form onSubmit={handleSendMobileOtp} className="space-y-3">
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-600 mb-1">
+                          Mobile Number (+91 India or E.164)
+                        </label>
+                        <input
+                          type="tel"
+                          required
+                          value={otpPhone}
+                          onChange={(e) => setOtpPhone(e.target.value)}
+                          placeholder="+91 98480 12345"
+                          className="w-full h-11 px-3 rounded-xl border border-slate-200 text-sm"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-600 mb-1">
+                          Your Name (optional for new accounts)
+                        </label>
+                        <input
+                          type="text"
+                          value={otpFullName}
+                          onChange={(e) => setOtpFullName(e.target.value)}
+                          placeholder="Aarav Reddy"
+                          className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm"
+                        />
+                      </div>
+                      <button
+                        type="submit"
+                        disabled={submittingAuth}
+                        className="w-full h-11 rounded-xl bg-[#14213D] hover:bg-[#1e2f54] disabled:opacity-60 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
+                      >
+                        <Smartphone className="w-4 h-4 text-[#20A66A]" />
+                        {submittingAuth ? 'Sending OTP...' : 'Send Verification OTP'}
+                      </button>
+                    </form>
+                  ) : (
+                    <form onSubmit={handleVerifyMobileOtp} className="space-y-3">
+                      <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-3 py-2 text-xs text-emerald-900">
+                        OTP sent via Twilio SMS to <span className="font-semibold">{otpMaskedPhone}</span>
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-600 mb-1">
+                          Enter SMS Verification OTP
+                        </label>
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          autoComplete="one-time-code"
+                          required
+                          maxLength={8}
+                          value={otpCode}
+                          onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, ''))}
+                          placeholder="6-digit OTP"
+                          className="w-full h-11 px-3 rounded-xl border border-slate-200 text-center text-base font-mono tracking-[0.3em]"
+                        />
+                      </div>
+                      <button
+                        type="submit"
+                        disabled={submittingAuth || otpCode.length < 4}
+                        className="w-full h-11 rounded-xl bg-[#20A66A] hover:bg-[#1a8d59] disabled:opacity-60 text-white text-sm font-semibold cursor-pointer"
+                      >
+                        {submittingAuth ? 'Verifying...' : 'Verify OTP & Open Dashboard'}
+                      </button>
+                      <div className="flex items-center justify-between text-xs pt-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOtpStep('phone');
+                            setOtpCode('');
+                            setAuthError(null);
+                          }}
+                          className="text-slate-600 hover:text-[#14213D] underline cursor-pointer"
+                        >
+                          Change Mobile Number
+                        </button>
+                        <button
+                          type="button"
+                          disabled={otpResendWait > 0 || submittingAuth}
+                          onClick={() => handleSendMobileOtp()}
+                          className="text-[#14213D] font-semibold disabled:text-slate-400 cursor-pointer"
+                        >
+                          {otpResendWait > 0 ? `Resend in ${otpResendWait}s` : 'Resend OTP'}
+                        </button>
+                      </div>
+                    </form>
+                  )}
+                </div>
               )}
 
               {authMode === 'register' && (

@@ -49,6 +49,15 @@ export function extractErrorMessage(value: unknown, fallback = 'Something went w
   return fallback;
 }
 
+export interface MobileOtpSendResult {
+  ok: boolean;
+  status?: number;
+  mode?: 'verify' | 'sms';
+  maskedPhone?: string;
+  challengeToken?: string;
+  error?: string;
+}
+
 interface AuthContextValue {
   profile: UserProfile | null;
   roles: string[];
@@ -60,6 +69,13 @@ interface AuthContextValue {
   registerWithCredentials: (input: RegisterCredentialInput) => Promise<AuthActionResult>;
   claimAdminCredentials: (input: { email: string; username?: string; password: string }) => Promise<AuthActionResult>;
   completeOAuthLogin: (token: string, user?: Record<string, any>) => Promise<AuthActionResult>;
+  sendMobileOtp: (phone: string) => Promise<MobileOtpSendResult>;
+  verifyMobileOtp: (input: {
+    phone: string;
+    otp: string;
+    fullName?: string;
+    challengeToken?: string;
+  }) => Promise<AuthActionResult>;
   logout: () => Promise<void>;
   refreshProfile: () => Promise<void>;
   authFetch: (url: string, init?: RequestInit) => Promise<Response>;
@@ -347,6 +363,72 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     [hydrateSession, showToast]
   );
 
+  const sendMobileOtp = useCallback(
+    async (phone: string): Promise<MobileOtpSendResult> => {
+      try {
+        const { ok, status, data } = await postAuthWithRetry('/api/auth/mobile/send-otp', { phone });
+        if (!ok) {
+          const msg = formatAuthHttpError(
+            '/api/auth/mobile/send-otp',
+            status,
+            data,
+            'Could not send SMS verification code.'
+          );
+          if (status !== 503) {
+            showToast(msg, 'error');
+          }
+          return { ok: false, status, error: msg };
+        }
+        showToast(`OTP sent via SMS to ${String(data.maskedPhone || phone)}.`, 'success');
+        return {
+          ok: true,
+          status,
+          mode: data.mode === 'sms' ? 'sms' : 'verify',
+          maskedPhone: typeof data.maskedPhone === 'string' ? data.maskedPhone : phone,
+          challengeToken: typeof data.challengeToken === 'string' ? data.challengeToken : undefined,
+        };
+      } catch (err) {
+        console.error('Send mobile OTP failed:', err);
+        const msg = 'Unable to reach the SMS verification server. Please check your connection.';
+        showToast(msg, 'error');
+        return { ok: false, error: msg };
+      }
+    },
+    [formatAuthHttpError, showToast]
+  );
+
+  const verifyMobileOtp = useCallback(
+    async (input: {
+      phone: string;
+      otp: string;
+      fullName?: string;
+      challengeToken?: string;
+    }): Promise<AuthActionResult> => {
+      try {
+        const { ok, status, data } = await postAuthWithRetry('/api/auth/mobile/verify-otp', input);
+        if (!ok || typeof data?.token !== 'string' || !data.token) {
+          const msg = formatAuthHttpError(
+            '/api/auth/mobile/verify-otp',
+            status,
+            data,
+            'Invalid or expired OTP code.'
+          );
+          showToast(msg, 'error');
+          return { ok: false, error: msg };
+        }
+        const resolvedRoles = await hydrateSession(data);
+        showToast('Mobile verified! Opening your dashboard...', 'success');
+        return { ok: true, roles: resolvedRoles };
+      } catch (err) {
+        console.error('Verify mobile OTP failed:', err);
+        const msg = 'Unable to verify OTP right now. Please try again.';
+        showToast(msg, 'error');
+        return { ok: false, error: msg };
+      }
+    },
+    [formatAuthHttpError, hydrateSession, showToast]
+  );
+
   const logout = useCallback(async () => {
     tokenRef.current = null;
     setProfile(null);
@@ -370,6 +452,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         registerWithCredentials,
         claimAdminCredentials,
         completeOAuthLogin,
+        sendMobileOtp,
+        verifyMobileOtp,
         logout,
         refreshProfile,
         authFetch,

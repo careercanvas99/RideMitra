@@ -175,3 +175,110 @@ export function verifyOAuthState(state: string): OAuthStatePayload | null {
   }
 }
 
+export interface OtpChallengePayload {
+  phoneE164: string;
+  otpHash: string;
+  nonce: string;
+  exp: number;
+}
+
+const consumedOtpNonces = new Map<string, number>();
+const failedOtpAttempts = new Map<string, number>();
+
+export function signOtpChallenge(
+  phoneE164: string,
+  otpCode: string,
+  ttlMs = 5 * 60 * 1000
+): string {
+  const nonce = crypto.randomBytes(16).toString('hex');
+  const otpHash = crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(`otp:${nonce}:${phoneE164}:${otpCode}`)
+    .digest('hex');
+
+  const payload: OtpChallengePayload = {
+    phoneE164,
+    otpHash,
+    nonce,
+    exp: Date.now() + ttlMs,
+  };
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(`otp_tok:${encoded}`)
+    .digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+export function verifyOtpChallenge(
+  challengeToken: string,
+  phoneE164: string,
+  otpCode: string
+): { valid: boolean; reason?: string } {
+  if (!challengeToken || typeof challengeToken !== 'string') {
+    return { valid: false, reason: 'OTP session expired. Please request a new code.' };
+  }
+  const dotIdx = challengeToken.indexOf('.');
+  if (dotIdx <= 0) {
+    return { valid: false, reason: 'Invalid OTP session token.' };
+  }
+  const encoded = challengeToken.slice(0, dotIdx);
+  const sig = challengeToken.slice(dotIdx + 1);
+  const expectedSig = crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(`otp_tok:${encoded}`)
+    .digest('base64url');
+
+  const a = Buffer.from(sig, 'utf8');
+  const b = Buffer.from(expectedSig, 'utf8');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return { valid: false, reason: 'Invalid OTP session signature.' };
+  }
+
+  let parsed: OtpChallengePayload;
+  try {
+    parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as OtpChallengePayload;
+  } catch {
+    return { valid: false, reason: 'Malformed OTP session.' };
+  }
+
+  const now = Date.now();
+  if (!parsed.exp || now > parsed.exp) {
+    return { valid: false, reason: 'OTP has expired. Please request a new code.' };
+  }
+  if (parsed.phoneE164 !== phoneE164) {
+    return { valid: false, reason: 'Mobile number does not match the OTP request.' };
+  }
+  if (consumedOtpNonces.has(parsed.nonce)) {
+    return { valid: false, reason: 'This OTP has already been used. Please request a new code.' };
+  }
+
+  const attempts = failedOtpAttempts.get(parsed.nonce) || 0;
+  if (attempts >= 5) {
+    return { valid: false, reason: 'Too many incorrect OTP attempts. Please request a new code.' };
+  }
+
+  const candidateHash = crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(`otp:${parsed.nonce}:${phoneE164}:${otpCode}`)
+    .digest('hex');
+
+  const h1 = Buffer.from(candidateHash, 'utf8');
+  const h2 = Buffer.from(parsed.otpHash, 'utf8');
+  if (h1.length !== h2.length || !crypto.timingSafeEqual(h1, h2)) {
+    failedOtpAttempts.set(parsed.nonce, attempts + 1);
+    return { valid: false, reason: 'Incorrect OTP code. Please check the SMS and try again.' };
+  }
+
+  // Prune expired entries occasionally and mark nonce consumed
+  if (consumedOtpNonces.size > 500) {
+    for (const [k, expTs] of consumedOtpNonces.entries()) {
+      if (now > expTs) consumedOtpNonces.delete(k);
+    }
+  }
+  consumedOtpNonces.set(parsed.nonce, parsed.exp);
+  failedOtpAttempts.delete(parsed.nonce);
+  return { valid: true };
+}
+
+
