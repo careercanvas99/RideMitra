@@ -228,6 +228,24 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     [refreshProfile]
   );
 
+  const formatAuthHttpError = useCallback(
+    (endpoint: string, status: number, data: Record<string, any>, fallback: string): string => {
+      const rawMsg = extractErrorMessage(data?.error ?? data, '');
+      console.error(`[RideMitra Auth] ${endpoint} returned HTTP ${status}:`, data);
+      if (status === 404) {
+        if (!rawMsg || /page could not be found/i.test(rawMsg)) {
+          return 'Backend login API could not be found (HTTP 404). If you opened a Shared App link, please re-share/republish the app so the full-stack server runs with the latest build.';
+        }
+        return rawMsg;
+      }
+      if (status >= 500) {
+        return rawMsg || `Server is temporarily unavailable (HTTP ${status}). Please try again in a moment.`;
+      }
+      return rawMsg || fallback;
+    },
+    []
+  );
+
   const signInWithCredentials = useCallback(
     async (identifier: string, password: string): Promise<AuthActionResult> => {
       try {
@@ -236,11 +254,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           password,
         });
         if (!ok || typeof data?.token !== 'string' || !data.token) {
-          const fallback =
-            status >= 500
-              ? `Server is temporarily unavailable (HTTP ${status}). Please try again in a moment.`
-              : 'Invalid username/email or password.';
-          const msg = extractErrorMessage(data?.error ?? data, fallback);
+          const msg = formatAuthHttpError(
+            '/api/auth/login',
+            status,
+            data,
+            'Invalid username/email or password.'
+          );
           showToast(msg, 'error');
           return { ok: false, error: msg };
         }
@@ -254,7 +273,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         return { ok: false, error: msg };
       }
     },
-    [hydrateSession, showToast]
+    [formatAuthHttpError, hydrateSession, showToast]
   );
 
   const registerWithCredentials = useCallback(
@@ -262,11 +281,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       try {
         const { ok, status, data } = await postAuthWithRetry('/api/auth/register', input);
         if (!ok || typeof data?.token !== 'string' || !data.token) {
-          const fallback =
-            status >= 500
-              ? `Server is temporarily unavailable (HTTP ${status}). Please try again in a moment.`
-              : 'Registration failed.';
-          const msg = extractErrorMessage(data?.error ?? data, fallback);
+          const msg = formatAuthHttpError('/api/auth/register', status, data, 'Registration failed.');
           showToast(msg, 'error');
           return { ok: false, error: msg };
         }
@@ -280,7 +295,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         return { ok: false, error: msg };
       }
     },
-    [hydrateSession, showToast]
+    [formatAuthHttpError, hydrateSession, showToast]
   );
 
   const claimAdminCredentials = useCallback(
@@ -288,11 +303,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       try {
         const { ok, status, data } = await postAuthWithRetry('/api/auth/admin-claim', input);
         if (!ok || typeof data?.token !== 'string' || !data.token) {
-          const fallback =
-            status >= 500
-              ? `Server is temporarily unavailable (HTTP ${status}). Please try again in a moment.`
-              : 'Admin credential setup failed.';
-          const msg = extractErrorMessage(data?.error ?? data, fallback);
+          const msg = formatAuthHttpError(
+            '/api/auth/admin-claim',
+            status,
+            data,
+            'Admin credential setup failed.'
+          );
           showToast(msg, 'error');
           return { ok: false, error: msg };
         }
@@ -306,7 +322,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         return { ok: false, error: msg };
       }
     },
-    [hydrateSession, showToast]
+    [formatAuthHttpError, hydrateSession, showToast]
   );
 
   const logout = useCallback(async () => {

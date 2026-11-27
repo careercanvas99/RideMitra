@@ -4,7 +4,6 @@ import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { and, desc, eq, gte, ilike, inArray, lte, or, sql } from 'drizzle-orm';
-import { createServer as createViteServer } from 'vite';
 import { db } from './src/db/index.ts';
 import {
   auditLogs,
@@ -34,7 +33,6 @@ import {
 } from './src/db/schema.ts';
 import { ensureSeedData, generatePlatformUpiQr } from './src/db/seed.ts';
 import {
-  AuthRequest,
   DEFAULT_OWNER_ADMIN_EMAIL,
   isConfiguredAdminEmail,
   loadAuthUserByProfileId,
@@ -43,15 +41,15 @@ import {
   requireAuth,
   requireRole,
 } from './src/middleware/auth.ts';
+import type { AuthRequest } from './src/middleware/auth.ts';
 import {
   calculateTripCommission,
-  CommissionRuleInput,
-  CommissionType,
   DEFAULT_PLATFORM_COMMISSION_RULE,
   DRIVER_RESTRICTION_MESSAGE,
   DRIVER_VERIFICATION_MESSAGE,
   DRIVER_WARNING_MESSAGE,
 } from './src/lib/commission.ts';
+import type { CommissionRuleInput, CommissionType } from './src/lib/commission.ts';
 import { findCityCoordinates, haversineDistanceKm } from './src/lib/indianCities.ts';
 import {
   encryptCredentialField,
@@ -6342,9 +6340,15 @@ async function startServer() {
     res.status(status).json({ error: message });
   });
 
+  // Explicit /api 404 JSON fallback so unknown API routes never fall through to SPA HTML
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
   // Vite dev middleware or static dist serving
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
