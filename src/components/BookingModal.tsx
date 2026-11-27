@@ -1,8 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
-  AlertTriangle,
   CheckCircle2,
-  Copy,
   CreditCard,
   ShieldCheck,
   X,
@@ -23,9 +21,6 @@ export function BookingModal({ ride, onClose, onSuccess, onNavigate }: BookingMo
   const {
     profile,
     authFetch,
-    signInWithGoogle,
-    authDomainError,
-    clearAuthDomainError,
     showToast,
   } = useAuth();
   const [seatsBooked, setSeatsBooked] = useState(1);
@@ -68,20 +63,11 @@ export function BookingModal({ ride, onClose, onSuccess, onNavigate }: BookingMo
     return calculateTripCommission(subtotalPaise);
   }, [ride, seatsBooked]);
 
-  const handleCopyHostname = async () => {
-    if (!authDomainError?.hostname) return;
-    try {
-      await navigator.clipboard.writeText(authDomainError.hostname);
-      showToast(`Copied domain: ${authDomainError.hostname}`, 'success');
-    } catch {
-      showToast(`Domain: ${authDomainError.hostname}`, 'info');
-    }
-  };
-
   const handleInitiatePaytmBooking = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!profile) {
-      await signInWithGoogle();
+      onClose();
+      onNavigate?.('login');
       return;
     }
     setSubmitting(true);
@@ -185,36 +171,6 @@ export function BookingModal({ ride, onClose, onSuccess, onNavigate }: BookingMo
 
         {step === 'review' && (
           <form onSubmit={handleInitiatePaytmBooking} className="p-6 space-y-5">
-            {authDomainError && !profile && (
-              <div className="rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-xs text-amber-950 space-y-2">
-                <div className="flex items-start gap-2 font-bold">
-                  <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
-                  <span>Google Sign-In Domain Authorization Needed</span>
-                </div>
-                <p className="text-amber-900">
-                  Add <span className="font-mono font-semibold">{authDomainError.hostname}</span> in
-                  Firebase Console ({authDomainError.projectId}) → Authentication → Settings →
-                  Authorized domains, or sign in directly with Email &amp; Password below.
-                </p>
-                <div className="flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    onClick={handleCopyHostname}
-                    className="px-2.5 py-1 rounded-lg bg-white border border-amber-300 font-semibold inline-flex items-center gap-1 cursor-pointer"
-                  >
-                    <Copy className="w-3 h-3" /> Copy Domain
-                  </button>
-                  <button
-                    type="button"
-                    onClick={clearAuthDomainError}
-                    className="px-2.5 py-1 rounded-lg text-amber-800 underline cursor-pointer"
-                  >
-                    Dismiss
-                  </button>
-                </div>
-              </div>
-            )}
-
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
                 <label className="block text-xs font-semibold text-slate-600 mb-1.5">
@@ -331,36 +287,31 @@ export function BookingModal({ ride, onClose, onSuccess, onNavigate }: BookingMo
 
             {!profile ? (
               <div className="space-y-2.5">
-                {onNavigate && (
-                  <div className="grid grid-cols-2 gap-2.5">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onClose();
-                        onNavigate('login');
-                      }}
-                      className="h-11 rounded-xl bg-[#20A66A] hover:bg-[#1a8d59] text-white font-semibold text-xs cursor-pointer"
-                    >
-                      Sign In with Password
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onClose();
-                        onNavigate('register');
-                      }}
-                      className="h-11 rounded-xl border border-slate-200 hover:bg-slate-50 text-[#14213D] font-semibold text-xs cursor-pointer"
-                    >
-                      Create Account
-                    </button>
-                  </div>
-                )}
-                <button
-                  type="submit"
-                  className="w-full h-11 rounded-xl bg-[#14213D] hover:bg-[#1e2f54] text-white font-semibold text-xs cursor-pointer"
-                >
-                  Continue with Google to Pay via Paytm PG
-                </button>
+                <p className="text-xs text-slate-600 text-center">
+                  Sign in or register on RideMitra to complete your booking via Paytm PG.
+                </p>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onNavigate?.('login');
+                    }}
+                    className="h-11 rounded-xl bg-[#20A66A] hover:bg-[#1a8d59] text-white font-semibold text-xs cursor-pointer"
+                  >
+                    Sign In
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onNavigate?.('register');
+                    }}
+                    className="h-11 rounded-xl bg-[#14213D] hover:bg-[#1e2f54] text-white font-semibold text-xs cursor-pointer"
+                  >
+                    Register
+                  </button>
+                </div>
               </div>
             ) : (
               <button

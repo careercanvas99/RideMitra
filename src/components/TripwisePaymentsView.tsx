@@ -177,9 +177,6 @@ export function TripwisePaymentsView({
                     >
                       · {trip.rideStatus}
                     </span>
-                    {trip.isDemo && (
-                      <span className="text-[11px] font-semibold text-slate-500">(Demo)</span>
-                    )}
                   </div>
                   <div className="text-xs text-slate-500 flex flex-wrap items-center gap-2 tabular-nums">
                     <span className="inline-flex items-center gap-1">

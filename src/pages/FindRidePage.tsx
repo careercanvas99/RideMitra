@@ -243,8 +243,17 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
               <Car className="w-10 h-10 text-slate-300 mx-auto" />
               <h3 className="font-bold text-[#14213D]">No matching rides right now</h3>
               <p className="text-xs text-slate-500 max-w-sm mx-auto">
-                Try clearing the date filter, expanding your max price, or searching popular corridors like Hyderabad to Bengaluru.
+                Try clearing the date filter, expanding your max price, or publish your own trip to share empty seats.
               </p>
+              {onNavigate && (
+                <button
+                  type="button"
+                  onClick={() => onNavigate('offer')}
+                  className="px-4 py-2 rounded-xl bg-[#20A66A] hover:bg-[#1a8d59] text-white text-xs font-semibold cursor-pointer"
+                >
+                  Offer a Ride
+                </button>
+              )}
             </div>
           ) : (
             <div className="space-y-3">

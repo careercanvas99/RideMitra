@@ -1,6 +1,5 @@
 import { NextFunction, Request, Response } from 'express';
 import { eq } from 'drizzle-orm';
-import { adminAuth } from '../lib/firebase-admin.ts';
 import { db } from '../db/index.ts';
 import {
   driverProfiles,
@@ -8,7 +7,7 @@ import {
   profiles,
   userRoles,
 } from '../db/schema.ts';
-import { encryptCredentialField, verifySessionToken } from '../lib/security.ts';
+import { verifySessionToken } from '../lib/security.ts';
 
 export interface AuthUserContext {
   uid: string;
@@ -79,87 +78,11 @@ export async function loadAuthUserByProfileId(profileId: string): Promise<AuthUs
   };
 }
 
-export async function syncFirebaseUser(
-  uid: string,
-  email: string,
-  displayName?: string,
-  picture?: string
-): Promise<AuthUserContext> {
-  const normalizedEmail = email.trim().toLowerCase();
-  const safeName = displayName?.trim() || normalizedEmail.split('@')[0] || 'RideMitra User';
-  const encEmail = encryptCredentialField(normalizedEmail);
-  const encUsername = encryptCredentialField(safeName);
-
-  // Check if a credential-created profile already exists for this email
-  const [existingByEmail] = await db
-    .select()
-    .from(profiles)
-    .where(eq(profiles.email, normalizedEmail));
-
-  let profile: typeof profiles.$inferSelect;
-  if (existingByEmail) {
-    const [updated] = await db
-      .update(profiles)
-      .set({
-        encryptedEmail: encEmail || existingByEmail.encryptedEmail,
-        encryptedUsername: existingByEmail.encryptedUsername || encUsername,
-        avatarUrl: existingByEmail.avatarUrl || picture || '',
-        emailVerified: true,
-        updatedAt: new Date(),
-      })
-      .where(eq(profiles.id, existingByEmail.id))
-      .returning();
-    profile = updated;
-  } else {
-    const [inserted] = await db
-      .insert(profiles)
-      .values({
-        uid,
-        email: normalizedEmail,
-        encryptedEmail: encEmail,
-        encryptedUsername: encUsername,
-        fullName: safeName,
-        avatarUrl: picture || '',
-        emailVerified: true,
-        isDemo: false,
-      })
-      .onConflictDoUpdate({
-        target: profiles.uid,
-        set: {
-          email: normalizedEmail,
-          encryptedEmail: encEmail,
-          updatedAt: new Date(),
-        },
-      })
-      .returning();
-    profile = inserted;
-  }
-
-  // Grant super_admin role strictly to verified owner/configured admin email
-  if (isConfiguredAdminEmail(normalizedEmail)) {
-    await db
-      .insert(userRoles)
-      .values({
-        profileId: profile.id,
-        role: 'super_admin',
-      })
-      .onConflictDoNothing();
-  }
-
-  const ctx = await loadAuthUserByProfileId(profile.id);
-  return ctx!;
-}
-
 async function resolveAuthToken(token: string): Promise<AuthUserContext | null> {
-  if (token.startsWith('rm_tok_')) {
-    const payload = verifySessionToken(token);
-    if (!payload) return null;
-    return loadAuthUserByProfileId(payload.profileId);
-  }
-
-  const decoded = await adminAuth.verifyIdToken(token);
-  const email = decoded.email || `${decoded.uid}@ridemitra.user`;
-  return syncFirebaseUser(decoded.uid, email, decoded.name, decoded.picture);
+  if (!token.startsWith('rm_tok_')) return null;
+  const payload = verifySessionToken(token);
+  if (!payload) return null;
+  return loadAuthUserByProfileId(payload.profileId);
 }
 
 export const requireAuth = async (

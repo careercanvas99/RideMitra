@@ -1,8 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
-  AlertTriangle,
   CheckCircle2,
-  Copy,
   KeyRound,
   Lock,
   Mail,
@@ -18,9 +16,6 @@ export function InfoPage({ page, onNavigate }: { page: AppPage; onNavigate: (p: 
   const {
     profile,
     roles,
-    authDomainError,
-    clearAuthDomainError,
-    signInWithGoogle,
     signInWithCredentials,
     registerWithCredentials,
     claimAdminCredentials,
@@ -127,7 +122,7 @@ export function InfoPage({ page, onNavigate }: { page: AppPage; onNavigate: (p: 
                 : 'Sign In to RideMitra'}
             </h1>
             <p className="text-xs sm:text-sm text-slate-600">
-              Travel as a Passenger or host seats as a Driver with encrypted credentials or Google Sign-In.
+              Sign in or register directly on RideMitra as a Passenger, Driver, or Super Admin with encrypted credentials.
             </p>
           </div>
 
@@ -365,56 +360,6 @@ export function InfoPage({ page, onNavigate }: { page: AppPage; onNavigate: (p: 
                     {submittingAuth ? 'Activating...' : 'Claim Super Admin Credentials'}
                   </button>
                 </form>
-              )}
-
-              <div className="relative flex items-center py-1">
-                <div className="flex-grow border-t border-slate-200" />
-                <span className="shrink mx-3 text-[11px] font-semibold text-slate-400">OR</span>
-                <div className="flex-grow border-t border-slate-200" />
-              </div>
-
-              <button
-                type="button"
-                onClick={signInWithGoogle}
-                className="w-full h-11 rounded-xl bg-[#14213D] hover:bg-[#1e2f54] text-white text-sm font-semibold transition-colors cursor-pointer"
-              >
-                Continue with Google
-              </button>
-
-              {authDomainError && (
-                <div className="rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-left text-xs text-amber-950 space-y-2">
-                  <div className="flex items-start gap-2 font-bold">
-                    <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
-                    <span>Firebase Google Sign-In: Unauthorized Domain</span>
-                  </div>
-                  <p className="text-amber-900 leading-relaxed">
-                    Use <strong>Sign In with Password</strong> or <strong>Register</strong> right above — both work immediately without Google popup. To enable Google Sign-In on this preview URL, add{' '}
-                    <span className="font-mono font-semibold break-all">{authDomainError.hostname}</span> in Firebase Console ({authDomainError.projectId}) → Authentication → Settings → Authorized domains.
-                  </p>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        try {
-                          await navigator.clipboard.writeText(authDomainError.hostname);
-                          showToast(`Copied domain: ${authDomainError.hostname}`, 'success');
-                        } catch {
-                          showToast(`Domain: ${authDomainError.hostname}`, 'info');
-                        }
-                      }}
-                      className="px-2.5 py-1 rounded-lg bg-white border border-amber-300 font-semibold inline-flex items-center gap-1 cursor-pointer"
-                    >
-                      <Copy className="w-3 h-3" /> Copy Hostname
-                    </button>
-                    <button
-                      type="button"
-                      onClick={clearAuthDomainError}
-                      className="text-amber-800 underline cursor-pointer"
-                    >
-                      Dismiss
-                    </button>
-                  </div>
-                </div>
               )}
             </>
           )}
@@ -658,7 +603,7 @@ export function InfoPage({ page, onNavigate }: { page: AppPage; onNavigate: (p: 
         {page === 'privacy' && (
           <>
             <p>
-              We collect your verified Google account email, display name, and optional mobile number & emergency contact strictly for trip coordination and safety compliance.
+              We collect your registered account email, display name, and optional mobile number &amp; emergency contact strictly for trip coordination and safety compliance.
             </p>
             <p>
               Phone numbers and identity verification identifiers (driving licence number, vehicle RC) are never exposed on public ride cards and are protected by server-side access control. Location permission is requested only with explicit user consent.

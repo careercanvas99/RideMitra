@@ -158,7 +158,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
   const { profile, roles, authFetch, showToast } = useAuth();
   const [activeTab, setActiveTab] = useState<AdminTab>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [scope, setScope] = useState<'live_and_demo' | 'live' | 'demo'>('live_and_demo');
+  const scope = 'live' as const;
   const [chartPeriod, setChartPeriod] = useState<'daily' | 'weekly' | 'monthly'>('daily');
 
   const [overview, setOverview] = useState<AdminOverview | null>(null);
@@ -1103,9 +1103,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
   const passengersList = users.filter((u) => u.roles.includes('passenger'));
 
   const matchesScopeFilter = (isDemo: boolean) => {
-    if (scope === 'live') return !isDemo;
-    if (scope === 'demo') return isDemo;
-    return true;
+    return !isDemo;
   };
 
   const filteredUsers = (activeTab === 'users' ? users : passengersList).filter((u) => {
@@ -1239,43 +1237,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
               </p>
             </div>
           </div>
-
-          <div className="flex items-center gap-1 p-1 bg-white border border-slate-200 rounded-xl text-xs self-start">
-            {[
-              { id: 'live_and_demo', label: 'All (Separated)' },
-              { id: 'live', label: 'Live Only' },
-              { id: 'demo', label: 'Demo Only' },
-            ].map((sc) => (
-              <button
-                key={sc.id}
-                type="button"
-                onClick={() => setScope(sc.id as typeof scope)}
-                className={`px-3 py-1.5 rounded-lg font-semibold cursor-pointer ${
-                  scope === sc.id ? 'bg-[#14213D] text-white' : 'text-slate-600 hover:bg-slate-50'
-                }`}
-              >
-                {sc.label}
-              </button>
-            ))}
-          </div>
         </div>
-
-        {/* Financial Isolation Strip */}
-        {overview && (
-          <div className="bg-white rounded-xl border border-slate-200 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
-            <span className="text-slate-600">
-              Financial Isolation Active: Demo records are flagged (`isDemo=true`) separately from live revenue totals.
-            </span>
-            <div className="flex items-center gap-4 font-mono tabular-nums">
-              <span className="text-[#20A66A] font-semibold">
-                Live Commission: {formatINR(overview.stats.liveCommissionPaise)}
-              </span>
-              <span className="text-slate-500">
-                Demo Commission: {formatINR(overview.stats.demoCommissionPaise)}
-              </span>
-            </div>
-          </div>
-        )}
 
         {/* TAB: DASHBOARD */}
         {activeTab === 'dashboard' && overview && (
@@ -1326,7 +1288,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
                   <h2 className="text-base font-bold text-[#14213D]">Completed Trip Value vs 10% Platform Commission</h2>
-                  <p className="text-xs text-slate-500">Ledger across {scope.replace('_', ' ')}</p>
+                  <p className="text-xs text-slate-500">Live platform revenue ledger (INR ₹)</p>
                 </div>
                 <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg text-xs">
                   {(['daily', 'weekly', 'monthly'] as const).map((p) => (
@@ -1694,7 +1656,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
                       <tr key={d.id}>
                         <td className="py-2.5 pr-4">
                           <div className="font-semibold text-[#14213D]">
-                            {d.fullName} {d.isDemo ? '(Demo)' : ''}
+                            {d.fullName}
                           </div>
                           <div className="text-slate-500">{d.phone || d.email} · {d.city}</div>
                         </td>
@@ -1783,7 +1745,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
                         </td>
                         <td className="py-2.5 pr-4">
                           <div>
-                            {c.originCity} → {c.destinationCity} {c.isDemo ? '(Demo)' : ''}
+                            {c.originCity} → {c.destinationCity}
                           </div>
                           <div className="font-mono text-[10px] text-slate-400">{c.rideId.slice(0, 8)}</div>
                         </td>
@@ -2723,7 +2685,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
                             {fullyVerified ? 'Approved' : 'Pending'}
                           </span>
                         </td>
-                        <td className="py-2.5 pr-4">{u.isDemo ? 'Demo Account' : 'Live Account'}</td>
+                        <td className="py-2.5 pr-4">Verified Live</td>
                         <td className="py-2.5 text-right space-x-1.5 whitespace-nowrap">
                           <button
                             type="button"

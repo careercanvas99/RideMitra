@@ -1,18 +1,9 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
-import { onAuthStateChanged, signInWithPopup, signOut, User } from 'firebase/auth';
-import { auth, googleAuthProvider } from '../lib/firebase';
-import firebaseConfig from '../../firebase-applet-config.json';
 import { DriverProfile, NotificationItem, UserProfile, Vehicle } from '../types/ridemitra';
 
 export interface ToastItem {
   id: string;
   type: 'success' | 'error' | 'info';
-  message: string;
-}
-
-export interface AuthDomainErrorInfo {
-  hostname: string;
-  projectId: string;
   message: string;
 }
 
@@ -26,16 +17,12 @@ interface RegisterCredentialInput {
 }
 
 interface AuthContextValue {
-  firebaseUser: User | null;
   profile: UserProfile | null;
   roles: string[];
   driverProfile: DriverProfile | null;
   vehicles: Vehicle[];
   notifications: NotificationItem[];
   loading: boolean;
-  authDomainError: AuthDomainErrorInfo | null;
-  clearAuthDomainError: () => void;
-  signInWithGoogle: () => Promise<void>;
   signInWithCredentials: (identifier: string, password: string) => Promise<boolean>;
   registerWithCredentials: (input: RegisterCredentialInput) => Promise<boolean>;
   claimAdminCredentials: (input: { email: string; username?: string; password: string }) => Promise<boolean>;
@@ -50,22 +37,16 @@ interface AuthContextValue {
 const AuthContext = createContext<AuthContextValue | null>(null);
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
-  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [roles, setRoles] = useState<string[]>([]);
   const [driverProfile, setDriverProfile] = useState<DriverProfile | null>(null);
   const [vehicles, setVehicles] = useState<Vehicle[]>([]);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [loading, setLoading] = useState(true);
-  const [authDomainError, setAuthDomainError] = useState<AuthDomainErrorInfo | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   // In-memory auth token reference (never persisted to localStorage/sessionStorage)
   const tokenRef = useRef<string | null>(null);
-
-  const clearAuthDomainError = useCallback(() => {
-    setAuthDomainError(null);
-  }, []);
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -84,13 +65,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const authFetch = useCallback(async (url: string, init: RequestInit = {}) => {
     const headers = new Headers(init.headers || {});
-    if (tokenRef.current && tokenRef.current.startsWith('rm_tok_')) {
-      headers.set('Authorization', `Bearer ${tokenRef.current}`);
-    } else if (auth.currentUser) {
-      const freshToken = await auth.currentUser.getIdToken();
-      tokenRef.current = freshToken;
-      headers.set('Authorization', `Bearer ${freshToken}`);
-    } else if (tokenRef.current) {
+    if (tokenRef.current) {
       headers.set('Authorization', `Bearer ${tokenRef.current}`);
     }
     if (init.body && !headers.has('Content-Type')) {
@@ -100,7 +75,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const refreshProfile = useCallback(async () => {
-    if (!auth.currentUser && !tokenRef.current) {
+    if (!tokenRef.current) {
       setProfile(null);
       setRoles([]);
       setDriverProfile(null);
@@ -117,24 +92,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setDriverProfile(data.driverProfile || null);
         setVehicles(data.vehicles || []);
         setNotifications(data.notifications || []);
-      }
-    } catch (err) {
-      console.error('Failed to sync user profile:', err);
-    }
-  }, [authFetch]);
-
-  useEffect(() => {
-    const unsub = onAuthStateChanged(auth, async (user) => {
-      setFirebaseUser(user);
-      if (user) {
-        try {
-          tokenRef.current = await user.getIdToken();
-          setAuthDomainError(null);
-          await refreshProfile();
-        } catch (err) {
-          console.error('Auth sync error:', err);
-        }
-      } else if (!tokenRef.current || !tokenRef.current.startsWith('rm_tok_')) {
+      } else if (res.status === 401) {
         tokenRef.current = null;
         setProfile(null);
         setRoles([]);
@@ -142,38 +100,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setVehicles([]);
         setNotifications([]);
       }
-      setLoading(false);
-    });
-    return () => unsub();
-  }, [refreshProfile]);
-
-  const signInWithGoogle = useCallback(async () => {
-    try {
-      const cred = await signInWithPopup(auth, googleAuthProvider);
-      tokenRef.current = await cred.user.getIdToken();
-      setAuthDomainError(null);
-      await refreshProfile();
-      showToast('Signed in to RideMitra successfully.', 'success');
-    } catch (err: unknown) {
-      const code = (err as { code?: string })?.code || '';
-      const rawMsg = err instanceof Error ? err.message : 'Sign-in was cancelled or failed.';
-      if (code === 'auth/unauthorized-domain' || rawMsg.includes('unauthorized-domain')) {
-        const hostname = typeof window !== 'undefined' ? window.location.hostname : '';
-        const projectId = firebaseConfig.projectId || 'alert-pride-lg33w';
-        setAuthDomainError({
-          hostname,
-          projectId,
-          message: `Google Sign-In is blocked because "${hostname}" is not added to Firebase Authorized Domains yet. Use Email/Password Sign-In right here, or add this domain in Firebase Console.`,
-        });
-        showToast(
-          `Domain "${hostname}" needs to be authorized in Firebase Console for Google Sign-In. You can sign in immediately using Email/Username & Password.`,
-          'error'
-        );
-        return;
-      }
-      showToast(rawMsg, 'error');
+    } catch (err) {
+      console.error('Failed to sync user profile:', err);
     }
-  }, [refreshProfile, showToast]);
+  }, [authFetch]);
+
+  useEffect(() => {
+    setLoading(false);
+  }, []);
 
   const signInWithCredentials = useCallback(
     async (identifier: string, password: string): Promise<boolean> => {
@@ -189,7 +123,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           return false;
         }
         tokenRef.current = data.token;
-        setAuthDomainError(null);
         await refreshProfile();
         showToast('Signed in successfully.', 'success');
         return true;
@@ -215,7 +148,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           return false;
         }
         tokenRef.current = data.token;
-        setAuthDomainError(null);
         await refreshProfile();
         showToast('Account created and credentials encrypted securely!', 'success');
         return true;
@@ -241,7 +173,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           return false;
         }
         tokenRef.current = data.token;
-        setAuthDomainError(null);
         await refreshProfile();
         showToast('Super Admin credentials configured & signed in!', 'success');
         return true;
@@ -254,11 +185,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
 
   const logout = useCallback(async () => {
-    try {
-      await signOut(auth);
-    } catch {
-      // Ignore if not signed in via Firebase
-    }
     tokenRef.current = null;
     setProfile(null);
     setRoles([]);
@@ -271,16 +197,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   return (
     <AuthContext.Provider
       value={{
-        firebaseUser,
         profile,
         roles,
         driverProfile,
         vehicles,
         notifications,
         loading,
-        authDomainError,
-        clearAuthDomainError,
-        signInWithGoogle,
         signInWithCredentials,
         registerWithCredentials,
         claimAdminCredentials,
