@@ -19,6 +19,34 @@ interface RegisterCredentialInput {
 export interface AuthActionResult {
   ok: boolean;
   error?: string;
+  roles?: string[];
+}
+
+export function extractErrorMessage(value: unknown, fallback = 'Something went wrong.'): string {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return trimmed || fallback;
+  }
+  if (value && typeof value === 'object') {
+    const obj = value as Record<string, unknown>;
+    if (obj.error !== undefined && obj.error !== value) {
+      const nested = extractErrorMessage(obj.error, '');
+      if (nested) return nested;
+    }
+    if (typeof obj.message === 'string' && obj.message.trim()) {
+      return obj.message.trim();
+    }
+    if (typeof obj.detail === 'string' && obj.detail.trim()) {
+      return obj.detail.trim();
+    }
+    try {
+      const serialized = JSON.stringify(value);
+      return serialized && serialized !== '{}' ? serialized : fallback;
+    } catch {
+      return fallback;
+    }
+  }
+  return fallback;
 }
 
 interface AuthContextValue {
@@ -35,7 +63,7 @@ interface AuthContextValue {
   refreshProfile: () => Promise<void>;
   authFetch: (url: string, init?: RequestInit) => Promise<Response>;
   toasts: ToastItem[];
-  showToast: (message: string, type?: 'success' | 'error' | 'info') => void;
+  showToast: (message: unknown, type?: 'success' | 'error' | 'info') => void;
   dismissToast: (id: string) => void;
 }
 
@@ -63,7 +91,8 @@ async function postAuthWithRetry(
       let data: Record<string, any> = {};
       if (rawText) {
         try {
-          data = JSON.parse(rawText);
+          const parsed = JSON.parse(rawText);
+          data = parsed && typeof parsed === 'object' ? parsed : {};
         } catch {
           data = {};
         }
@@ -103,9 +132,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const showToast = useCallback(
-    (message: string, type: 'success' | 'error' | 'info' = 'info') => {
+    (message: unknown, type: 'success' | 'error' | 'info' = 'info') => {
+      const safeMessage = extractErrorMessage(message, 'Notification');
       const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-      setToasts((prev) => [...prev.slice(-3), { id, type, message }]);
+      setToasts((prev) => [...prev.slice(-3), { id, type, message: safeMessage }]);
       setTimeout(() => {
         dismissToast(id);
       }, 4500);
@@ -137,11 +167,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const res = await authFetch('/api/auth/me');
       if (res.ok) {
         const data = await res.json();
-        if (data.profile) setProfile(data.profile);
-        setRoles(Array.isArray(data.roles) ? data.roles : ['passenger']);
-        setDriverProfile(data.driverProfile || null);
-        setVehicles(Array.isArray(data.vehicles) ? data.vehicles : []);
-        setNotifications(Array.isArray(data.notifications) ? data.notifications : []);
+        if (data?.profile && typeof data.profile === 'object') {
+          setProfile(data.profile);
+        }
+        setRoles(
+          Array.isArray(data?.roles)
+            ? data.roles.filter((r: unknown): r is string => typeof r === 'string')
+            : ['passenger']
+        );
+        setDriverProfile(data?.driverProfile || null);
+        setVehicles(Array.isArray(data?.vehicles) ? data.vehicles : []);
+        setNotifications(Array.isArray(data?.notifications) ? data.notifications : []);
       } else if (res.status === 401) {
         tokenRef.current = null;
         setProfile(null);
@@ -160,16 +196,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const hydrateSession = useCallback(
-    async (data: Record<string, any>) => {
-      tokenRef.current = data.token;
-      if (data.user) {
-        setRoles(Array.isArray(data.user.roles) ? data.user.roles : ['passenger']);
+    async (data: Record<string, any>): Promise<string[]> => {
+      tokenRef.current = String(data.token);
+      const initialRoles = Array.isArray(data.user?.roles)
+        ? data.user.roles.filter((r: unknown): r is string => typeof r === 'string')
+        : ['passenger'];
+      if (data.user && typeof data.user === 'object') {
+        setRoles(initialRoles);
         setProfile((prev) =>
           prev || {
-            id: data.user.profileId,
-            uid: data.user.uid,
-            fullName: data.user.fullName || 'RideMitra User',
-            email: data.user.email || '',
+            id: String(data.user.profileId || ''),
+            uid: String(data.user.uid || ''),
+            fullName: String(data.user.fullName || 'RideMitra User'),
+            email: String(data.user.email || ''),
             phone: '',
             city: 'Hyderabad',
             state: 'Telangana',
@@ -184,6 +223,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         );
       }
       await refreshProfile();
+      return initialRoles;
     },
     [refreshProfile]
   );
@@ -195,18 +235,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           identifier,
           password,
         });
-        if (!ok || !data?.token) {
-          const msg =
-            data?.error ||
-            (status >= 500
+        if (!ok || typeof data?.token !== 'string' || !data.token) {
+          const fallback =
+            status >= 500
               ? `Server is temporarily unavailable (HTTP ${status}). Please try again in a moment.`
-              : 'Invalid username/email or password.');
+              : 'Invalid username/email or password.';
+          const msg = extractErrorMessage(data?.error ?? data, fallback);
           showToast(msg, 'error');
           return { ok: false, error: msg };
         }
-        await hydrateSession(data);
+        const resolvedRoles = await hydrateSession(data);
         showToast('Signed in successfully.', 'success');
-        return { ok: true };
+        return { ok: true, roles: resolvedRoles };
       } catch (err) {
         console.error('Sign-in request failed:', err);
         const msg = 'Unable to reach the sign-in server. Please check your connection and try again.';
@@ -221,18 +261,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     async (input: RegisterCredentialInput): Promise<AuthActionResult> => {
       try {
         const { ok, status, data } = await postAuthWithRetry('/api/auth/register', input);
-        if (!ok || !data?.token) {
-          const msg =
-            data?.error ||
-            (status >= 500
+        if (!ok || typeof data?.token !== 'string' || !data.token) {
+          const fallback =
+            status >= 500
               ? `Server is temporarily unavailable (HTTP ${status}). Please try again in a moment.`
-              : 'Registration failed.');
+              : 'Registration failed.';
+          const msg = extractErrorMessage(data?.error ?? data, fallback);
           showToast(msg, 'error');
           return { ok: false, error: msg };
         }
-        await hydrateSession(data);
+        const resolvedRoles = await hydrateSession(data);
         showToast('Account created and credentials encrypted securely!', 'success');
-        return { ok: true };
+        return { ok: true, roles: resolvedRoles };
       } catch (err) {
         console.error('Registration request failed:', err);
         const msg = 'Unable to reach the registration server. Please check your connection and try again.';
@@ -247,18 +287,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     async (input: { email: string; username?: string; password: string }): Promise<AuthActionResult> => {
       try {
         const { ok, status, data } = await postAuthWithRetry('/api/auth/admin-claim', input);
-        if (!ok || !data?.token) {
-          const msg =
-            data?.error ||
-            (status >= 500
+        if (!ok || typeof data?.token !== 'string' || !data.token) {
+          const fallback =
+            status >= 500
               ? `Server is temporarily unavailable (HTTP ${status}). Please try again in a moment.`
-              : 'Admin credential setup failed.');
+              : 'Admin credential setup failed.';
+          const msg = extractErrorMessage(data?.error ?? data, fallback);
           showToast(msg, 'error');
           return { ok: false, error: msg };
         }
-        await hydrateSession(data);
+        const resolvedRoles = await hydrateSession(data);
         showToast('Super Admin credentials configured & signed in!', 'success');
-        return { ok: true };
+        return { ok: true, roles: resolvedRoles };
       } catch (err) {
         console.error('Admin setup request failed:', err);
         const msg = 'Unable to reach the server during admin setup. Please try again.';

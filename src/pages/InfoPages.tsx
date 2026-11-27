@@ -10,7 +10,7 @@ import {
   ShieldCheck,
   UserPlus,
 } from 'lucide-react';
-import { useAuth } from '../context/AuthContext';
+import { extractErrorMessage, useAuth } from '../context/AuthContext';
 import { AppPage } from '../types/ridemitra';
 
 export function InfoPage({ page, onNavigate }: { page: AppPage; onNavigate: (p: AppPage) => void }) {
@@ -75,9 +75,16 @@ export function InfoPage({ page, onNavigate }: { page: AppPage; onNavigate: (p: 
       const res = await signInWithCredentials(identifier.trim(), password);
       setSubmittingAuth(false);
       if (res.ok) {
-        onNavigate('home');
+        const userRoles = res.roles || [];
+        if (userRoles.includes('super_admin')) {
+          onNavigate('admin');
+        } else if (userRoles.includes('driver')) {
+          onNavigate('driver');
+        } else {
+          onNavigate('passenger');
+        }
       } else if (res.error) {
-        setAuthError(res.error);
+        setAuthError(extractErrorMessage(res.error, 'Invalid credentials.'));
       }
     };
 
@@ -141,7 +148,7 @@ export function InfoPage({ page, onNavigate }: { page: AppPage; onNavigate: (p: 
           {profile ? (
             <div className="space-y-3 text-center">
               <p className="text-sm font-semibold text-[#20A66A]">
-                Signed in as {profile.fullName} ({profile.email})
+                Signed in as {String(profile.fullName || 'RideMitra User')} ({String(profile.email || '')})
               </p>
               <div className="flex flex-col gap-2">
                 <button
@@ -220,7 +227,7 @@ export function InfoPage({ page, onNavigate }: { page: AppPage; onNavigate: (p: 
                   className="rounded-xl bg-rose-50 border border-rose-200 px-3.5 py-2.5 text-xs text-rose-800 flex items-start gap-2"
                 >
                   <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
-                  <span>{authError}</span>
+                  <span>{extractErrorMessage(authError, 'Sign-in error.')}</span>
                 </div>
               )}
 

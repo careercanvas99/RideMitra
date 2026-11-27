@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { APIProvider } from '@vis.gl/react-google-maps';
 import { CheckCircle2, Info, ShieldAlert, X } from 'lucide-react';
-import { AuthProvider, useAuth } from './context/AuthContext';
+import { AuthProvider, extractErrorMessage, useAuth } from './context/AuthContext';
 import { Navbar } from './components/Navbar';
 import { HomePage } from './pages/HomePage';
 import { FindRidePage } from './pages/FindRidePage';
@@ -227,7 +227,7 @@ function AppShell({
                 ) : (
                   <Info className="w-4 h-4 text-[#FFB703] shrink-0 mt-0.5" />
                 )}
-                <span>{t.message}</span>
+                <span>{extractErrorMessage(t.message, 'Notification')}</span>
               </div>
               <button
                 type="button"
