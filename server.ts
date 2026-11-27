@@ -286,7 +286,9 @@ async function getOrInitPlatformPaymentSettings() {
   return created;
 }
 
-async function startServer() {
+export async function createExpressApp(options?: {
+  includeFrontendMiddleware?: boolean;
+}): Promise<express.Express> {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '4mb' }));
@@ -301,8 +303,20 @@ async function startServer() {
     }
   });
 
-  app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, service: 'RideMitra API', timestamp: new Date().toISOString() });
+  app.get('/api/health', async (_req, res) => {
+    let dbConnected = false;
+    try {
+      await db.execute(sql`SELECT 1`);
+      dbConnected = true;
+    } catch {
+      dbConnected = false;
+    }
+    res.json({
+      ok: true,
+      dbConnected,
+      service: 'RideMitra API',
+      timestamp: new Date().toISOString(),
+    });
   });
 
   app.get('/api/config/public', async (_req, res) => {
@@ -720,7 +734,10 @@ async function startServer() {
   // META (FACEBOOK) FREE OAUTH LOGIN
   // =========================================================================
 
-  function resolveValidatedMetaRedirectUri(rawRedirectUri?: string): string | null {
+  function resolveValidatedMetaRedirectUri(
+    rawRedirectUri?: string,
+    req?: express.Request
+  ): string | null {
     const appUrlEnv = (process.env.APP_URL || '').trim();
     let appUrlHost = '';
     if (appUrlEnv && appUrlEnv !== 'MY_APP_URL') {
@@ -731,6 +748,12 @@ async function startServer() {
       }
     }
 
+    const rawReqHost = (req?.get('x-forwarded-host') || req?.get('host') || '')
+      .split(',')[0]
+      .trim()
+      .split(':')[0]
+      .toLowerCase();
+
     if (rawRedirectUri && rawRedirectUri.trim()) {
       try {
         const parsed = new URL(rawRedirectUri.trim());
@@ -740,7 +763,9 @@ async function startServer() {
         const isAllowedHost =
           isLocal ||
           host.endsWith('.run.app') ||
-          (Boolean(appUrlHost) && host === appUrlHost);
+          host.endsWith('.vercel.app') ||
+          (Boolean(appUrlHost) && host === appUrlHost) ||
+          (Boolean(rawReqHost) && host === rawReqHost);
         const cleanPath = parsed.pathname.replace(/\/+$/, '');
         if (!isAllowedProtocol || !isAllowedHost || cleanPath !== '/auth/meta/callback') {
           return null;
@@ -753,6 +778,10 @@ async function startServer() {
 
     if (appUrlEnv && appUrlEnv !== 'MY_APP_URL') {
       return `${appUrlEnv.replace(/\/+$/, '')}/auth/meta/callback`;
+    }
+    if (rawReqHost) {
+      const proto = req?.get('x-forwarded-proto') || req?.protocol || 'https';
+      return `${proto}://${rawReqHost}/auth/meta/callback`;
     }
     const port = Number(process.env.PORT || 3000);
     return `http://localhost:${port}/auth/meta/callback`;
@@ -822,7 +851,7 @@ async function startServer() {
     }
 
     const rawRedirect = typeof req.query.redirectUri === 'string' ? req.query.redirectUri : undefined;
-    const redirectUri = resolveValidatedMetaRedirectUri(rawRedirect);
+    const redirectUri = resolveValidatedMetaRedirectUri(rawRedirect, req);
     if (!redirectUri) {
       return res.status(400).json({ error: 'Invalid Meta OAuth redirect URI.' });
     }
@@ -6681,30 +6710,39 @@ async function startServer() {
     res.status(404).json({ error: 'API endpoint not found.' });
   });
 
-  // Vite dev middleware or static dist serving
-  const isProd = process.env.NODE_ENV === 'production';
-  if (!isProd) {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distPath = path.resolve(__dirname, 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
-    });
+  // Vite dev middleware or static dist serving (skipped in Vercel serverless mode)
+  const includeFrontendMiddleware = options?.includeFrontendMiddleware !== false;
+  if (includeFrontendMiddleware) {
+    const isProd = process.env.NODE_ENV === 'production';
+    if (!isProd) {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    } else {
+      const distPath = path.resolve(__dirname, 'dist');
+      app.use(express.static(distPath));
+      app.get('*', (_req, res) => {
+        res.sendFile(path.join(distPath, 'index.html'));
+      });
+    }
   }
 
-  const PORT = Number(process.env.PORT || 3000);
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`RideMitra server listening on http://0.0.0.0:${PORT}`);
-  });
+  return app;
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start RideMitra server:', err);
-  process.exit(1);
-});
+if (!process.env.VERCEL) {
+  createExpressApp({ includeFrontendMiddleware: true })
+    .then((app) => {
+      const PORT = Number(process.env.PORT || 3000);
+      app.listen(PORT, '0.0.0.0', () => {
+        console.log(`RideMitra server listening on http://0.0.0.0:${PORT}`);
+      });
+    })
+    .catch((err) => {
+      console.error('Failed to start RideMitra server:', err);
+      process.exit(1);
+    });
+}

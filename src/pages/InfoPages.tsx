@@ -44,6 +44,7 @@ export function InfoPage({ page, onNavigate }: { page: AppPage; onNavigate: (p: 
   const [submittingAuth, setSubmittingAuth] = useState(false);
   const [submittingMeta, setSubmittingMeta] = useState(false);
   const [metaConfigured, setMetaConfigured] = useState(false);
+  const [metaApiUnreachable, setMetaApiUnreachable] = useState(false);
   const [showMetaSetupInfo, setShowMetaSetupInfo] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
@@ -81,14 +82,23 @@ export function InfoPage({ page, onNavigate }: { page: AppPage; onNavigate: (p: 
       })
       .catch(() => {});
 
-    fetch('/api/auth/meta/status')
-      .then((r) => (r.ok ? r.json() : null))
+    fetch('/api/auth/meta/status', { cache: 'no-store' })
+      .then(async (r) => {
+        if (!r.ok) {
+          setMetaApiUnreachable(r.status === 404);
+          return null;
+        }
+        setMetaApiUnreachable(false);
+        return r.json();
+      })
       .then((d) => {
         if (d && typeof d.configured === 'boolean') {
           setMetaConfigured(d.configured);
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        setMetaApiUnreachable(true);
+      });
   }, [page]);
 
   useEffect(() => {
@@ -131,6 +141,13 @@ export function InfoPage({ page, onNavigate }: { page: AppPage; onNavigate: (p: 
     const handleMetaLogin = async () => {
       setAuthError(null);
       setShowMetaSetupInfo(false);
+      if (metaApiUnreachable) {
+        const msg =
+          'Backend API (/api/auth/meta/status) returned 404. Please redeploy this site with the backend serverless config (vercel.json + api/index.ts) and add META_APP_ID & META_APP_SECRET.';
+        setAuthError(msg);
+        showToast(msg, 'error');
+        return;
+      }
       if (!metaConfigured) {
         setShowMetaSetupInfo(true);
         return;
@@ -243,9 +260,13 @@ export function InfoPage({ page, onNavigate }: { page: AppPage; onNavigate: (p: 
     return (
       <div className="max-w-md mx-auto px-4 py-12 pb-24">
         <div className="bg-white rounded-2xl border border-slate-200 p-6 sm:p-8 space-y-6">
-          <div className="text-center space-y-2">
-            <div className="w-12 h-12 rounded-2xl bg-[#14213D] text-white flex items-center justify-center mx-auto">
-              <Lock className="w-6 h-6 text-[#20A66A]" />
+          <div className="text-center space-y-2.5">
+            <div className="w-48 h-12 rounded-xl overflow-hidden mx-auto bg-white">
+              <img
+                src="/assets/aistudio/Gemini_Generated_Image_u2okrnu2okrnu2ok_9c4a15cb.png"
+                alt="RideMitra"
+                className="w-full h-full object-cover object-center scale-[1.28] mix-blend-multiply"
+              />
             </div>
             <h1 className="text-2xl font-bold text-[#14213D]">
               {authMode === 'register'

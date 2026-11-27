@@ -1,4 +1,4 @@
-import { Car, Compass, Home, PlusCircle, ShieldCheck, User } from 'lucide-react';
+import { Compass, Home, PlusCircle, ShieldCheck, User } from 'lucide-react';
 import { AppPage } from '../types/ridemitra';
 import { useAuth } from '../context/AuthContext';
 
@@ -18,14 +18,18 @@ export function Navbar({ currentPage, onNavigate }: NavbarProps) {
       {/* Desktop & Tablet 3-Zone Top Bar Contract */}
       <header className="sticky top-0 z-40 bg-white/95 backdrop-blur-md border-b border-slate-200">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-8">
-          {/* Zone 1: Single clean wordmark */}
+          {/* Zone 1: Brand Logo */}
           <button
             type="button"
             onClick={() => onNavigate('home')}
-            className="text-xl font-extrabold tracking-tight text-[#14213D] whitespace-nowrap shrink-0 flex items-center gap-2 cursor-pointer focus-visible:outline-2 focus-visible:outline-[#20A66A] rounded"
+            aria-label="RideMitra Home"
+            className="shrink-0 flex items-center cursor-pointer focus-visible:outline-2 focus-visible:outline-[#20A66A] rounded-lg overflow-hidden h-12 w-44 sm:w-48 bg-white"
           >
-            <Car className="w-5 h-5 text-[#20A66A]" aria-hidden="true" />
-            <span>RideMitra</span>
+            <img
+              src="/assets/aistudio/Gemini_Generated_Image_u2okrnu2okrnu2ok_9c4a15cb.png"
+              alt="RideMitra — Share Journeys, Save Costs, Go Green"
+              className="w-full h-full object-cover object-center scale-[1.28] mix-blend-multiply"
+            />
           </button>
 
           {/* Zone 2: 4-5 concise single-line text links */}

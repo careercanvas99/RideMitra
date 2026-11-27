@@ -103,8 +103,19 @@ function AppShell({
 
       <footer className="bg-[#14213D] text-slate-300 border-t border-slate-800 pb-20 md:pb-10">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 py-10 grid grid-cols-2 md:grid-cols-4 gap-8 text-xs">
-          <div className="col-span-2 md:col-span-1 space-y-2">
-            <div className="text-lg font-extrabold text-white tracking-tight">RideMitra</div>
+          <div className="col-span-2 md:col-span-1 space-y-2.5">
+            <button
+              type="button"
+              onClick={() => navigate('home')}
+              aria-label="RideMitra Home"
+              className="inline-flex items-center rounded-xl bg-white overflow-hidden h-11 w-44 cursor-pointer"
+            >
+              <img
+                src="/assets/aistudio/Gemini_Generated_Image_u2okrnu2okrnu2ok_9c4a15cb.png"
+                alt="RideMitra"
+                className="w-full h-full object-cover object-center scale-[1.28]"
+              />
+            </button>
             <p className="text-slate-400 leading-relaxed">
               Your Journey. Your People. Your Savings. Built for India from Hyderabad, Telangana.
             </p>
