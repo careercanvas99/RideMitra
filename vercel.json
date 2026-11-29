@@ -3,8 +3,6 @@
   "outputDirectory": "dist",
   "rewrites": [
     { "source": "/api/(.*)", "destination": "/api/index" },
-    { "source": "/auth/meta/callback", "destination": "/api/index" },
-    { "source": "/auth/meta/callback/", "destination": "/api/index" },
     { "source": "/(.*)", "destination": "/index.html" }
   ]
 }

@@ -4,6 +4,9 @@ export interface UserProfile {
   fullName: string;
   email: string;
   phone: string;
+  dateOfBirth?: string;
+  address?: string;
+  gender?: string;
   city: string;
   state: string;
   avatarUrl: string;

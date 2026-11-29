@@ -58,7 +58,7 @@ interface PassengerBookingItem {
 }
 
 export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage) => void }) {
-  const { profile, roles, notifications, authFetch, refreshProfile, logout, showToast } = useAuth();
+  const { profile, roles, notifications, authFetch, refreshProfile, updateUserProfile, logout, showToast } = useAuth();
   const [bookings, setBookings] = useState<PassengerBookingItem[]>([]);
   const [tripwiseData, setTripwiseData] = useState<TripwisePaymentsResponse | null>(null);
   const [paySearch, setPaySearch] = useState('');
@@ -72,7 +72,11 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
   const [inspectReceipt, setInspectReceipt] = useState<PassengerBookingItem | null>(null);
 
   // Profile form state
+  const [fullName, setFullName] = useState(profile?.fullName || '');
   const [phone, setPhone] = useState(profile?.phone || '');
+  const [dateOfBirth, setDateOfBirth] = useState(profile?.dateOfBirth || '');
+  const [gender, setGender] = useState(profile?.gender || '');
+  const [address, setAddress] = useState(profile?.address || '');
   const [city, setCity] = useState(profile?.city || 'Hyderabad');
   const [emergencyName, setEmergencyName] = useState(profile?.emergencyContactName || '');
   const [emergencyPhone, setEmergencyPhone] = useState(profile?.emergencyContactPhone || '');
@@ -129,7 +133,11 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
 
   useEffect(() => {
     if (profile) {
+      setFullName(profile.fullName || '');
       setPhone(profile.phone || '');
+      setDateOfBirth(profile.dateOfBirth || '');
+      setGender(profile.gender || '');
+      setAddress(profile.address || '');
       setCity(profile.city || 'Hyderabad');
       setEmergencyName(profile.emergencyContactName || '');
       setEmergencyPhone(profile.emergencyContactPhone || '');
@@ -233,25 +241,21 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
     e.preventDefault();
     setSavingProfile(true);
     try {
-      const res = await authFetch('/api/profile', {
-        method: 'PATCH',
-        body: JSON.stringify({
-          phone,
-          city,
-          emergencyContactName: emergencyName,
-          emergencyContactPhone: emergencyPhone,
-          verifyMobileOtp: verifyOtp,
-        }),
+      const result = await updateUserProfile({
+        fullName,
+        phone,
+        dateOfBirth: dateOfBirth || undefined,
+        gender: gender || undefined,
+        address,
+        city,
+        emergencyContactName: emergencyName,
+        emergencyContactPhone: emergencyPhone,
+        verifyMobileOtp: verifyOtp,
       });
-      if (!res.ok) {
-        const d = await res.json();
-        showToast(d.error || 'Could not update profile.', 'error');
+      if (!result.ok) {
         return;
       }
-      await refreshProfile();
       showToast(verifyOtp ? 'Mobile number verified!' : 'Profile updated.', 'success');
-    } catch {
-      showToast('Network error saving profile.', 'error');
     } finally {
       setSavingProfile(false);
     }
@@ -512,6 +516,16 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                 <h2 className="text-lg font-bold text-[#14213D]">Account &amp; Emergency Contact</h2>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1">Full Name</label>
+                    <input
+                      type="text"
+                      value={fullName}
+                      onChange={(e) => setFullName(e.target.value)}
+                      placeholder="Your full name"
+                      className="w-full h-11 px-3 rounded-xl border border-slate-200 text-sm"
+                    />
+                  </div>
+                  <div>
                     <label className="block text-xs font-semibold text-slate-600 mb-1">Mobile Number (+91)</label>
                     <div className="flex gap-2">
                       <input
@@ -540,6 +554,39 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                         'Verify your number for trip coordination.'
                       )}
                     </p>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1">Date of Birth</label>
+                    <input
+                      type="date"
+                      value={dateOfBirth}
+                      onChange={(e) => setDateOfBirth(e.target.value)}
+                      className="w-full h-11 px-3 rounded-xl border border-slate-200 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1">Gender</label>
+                    <select
+                      value={gender}
+                      onChange={(e) => setGender(e.target.value)}
+                      className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-white text-sm"
+                    >
+                      <option value="">Select gender</option>
+                      <option value="male">Male</option>
+                      <option value="female">Female</option>
+                      <option value="other">Other</option>
+                      <option value="prefer_not_to_say">Prefer not to say</option>
+                    </select>
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="block text-xs font-semibold text-slate-600 mb-1">Residential Address</label>
+                    <input
+                      type="text"
+                      value={address}
+                      onChange={(e) => setAddress(e.target.value)}
+                      placeholder="House/Flat No., Street, Area, Landmark"
+                      className="w-full h-11 px-3 rounded-xl border border-slate-200 text-sm"
+                    />
                   </div>
                   <div>
                     <label className="block text-xs font-semibold text-slate-600 mb-1">Home City</label>

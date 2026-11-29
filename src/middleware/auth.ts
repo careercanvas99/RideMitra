@@ -14,6 +14,11 @@ export interface AuthUserContext {
   email: string;
   profileId: string;
   fullName: string;
+  phone: string;
+  dateOfBirth: string;
+  address: string;
+  gender: string;
+  city: string;
   roles: string[];
   driverProfileId: string | null;
   passengerProfileId: string | null;
@@ -72,6 +77,11 @@ export async function loadAuthUserByProfileId(profileId: string): Promise<AuthUs
     email: profile.email,
     profileId: profile.id,
     fullName: profile.fullName,
+    phone: profile.phone || '',
+    dateOfBirth: profile.dateOfBirth || '',
+    address: profile.address || '',
+    gender: profile.gender || '',
+    city: profile.city || 'Hyderabad',
     roles: roleRows.map((r) => r.role),
     driverProfileId: driverProfile ? driverProfile.id : null,
     passengerProfileId: passengerProfile.id,

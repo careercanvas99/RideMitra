@@ -288,30 +288,18 @@ export function BookingModal({ ride, onClose, onSuccess, onNavigate }: BookingMo
             {!profile ? (
               <div className="space-y-2.5">
                 <p className="text-xs text-slate-600 text-center">
-                  Sign in or register on RideMitra to complete your booking via Paytm PG.
+                  Verify your mobile number via OTP to complete your booking via Paytm PG.
                 </p>
-                <div className="grid grid-cols-2 gap-2.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onClose();
-                      onNavigate?.('login');
-                    }}
-                    className="h-11 rounded-xl bg-[#20A66A] hover:bg-[#1a8d59] text-white font-semibold text-xs cursor-pointer"
-                  >
-                    Sign In
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onClose();
-                      onNavigate?.('register');
-                    }}
-                    className="h-11 rounded-xl bg-[#14213D] hover:bg-[#1e2f54] text-white font-semibold text-xs cursor-pointer"
-                  >
-                    Register
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onNavigate?.('login');
+                  }}
+                  className="w-full h-11 rounded-xl bg-[#14213D] hover:bg-[#1e2f54] text-white font-semibold text-xs cursor-pointer"
+                >
+                  Sign In with Mobile OTP
+                </button>
               </div>
             ) : (
               <button

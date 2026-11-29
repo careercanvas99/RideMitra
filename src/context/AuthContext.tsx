@@ -7,19 +7,13 @@ export interface ToastItem {
   message: string;
 }
 
-interface RegisterCredentialInput {
-  fullName: string;
-  username: string;
-  email: string;
-  password: string;
-  phone?: string;
-  city?: string;
-}
-
 export interface AuthActionResult {
   ok: boolean;
   error?: string;
   roles?: string[];
+  isNewUser?: boolean;
+  redirectTo?: 'passenger' | 'driver' | 'admin';
+  requiresRegistration?: boolean;
 }
 
 export function extractErrorMessage(value: unknown, fallback = 'Something went wrong.'): string {
@@ -49,12 +43,109 @@ export function extractErrorMessage(value: unknown, fallback = 'Something went w
   return fallback;
 }
 
+export const ALLOWED_GENDERS = ['male', 'female', 'other', 'prefer_not_to_say'] as const;
+export type AllowedGender = (typeof ALLOWED_GENDERS)[number];
+
+export interface RegistrationFieldsInput {
+  fullName?: string;
+  dateOfBirth?: string;
+  address?: string;
+  gender?: string;
+  city?: string;
+}
+
+export interface RegistrationValidationResult {
+  ok: boolean;
+  error?: string;
+  sanitized: {
+    fullName: string;
+    dateOfBirth: string;
+    address: string;
+    gender: string;
+    city: string;
+  };
+}
+
+export function validateRegistrationFields(
+  input: RegistrationFieldsInput,
+  options?: { minAge?: number; maxAge?: number }
+): RegistrationValidationResult {
+  const minAge = options?.minAge ?? 13;
+  const maxAge = options?.maxAge ?? 110;
+
+  const fullName = (input.fullName || '').trim().slice(0, 120);
+  const dateOfBirth = (input.dateOfBirth || '').trim();
+  const address = (input.address || '').trim().slice(0, 300);
+  const gender = (input.gender || '').trim().toLowerCase();
+  const city = (input.city || '').trim().slice(0, 80) || 'Hyderabad';
+
+  if (fullName.length < 2) {
+    return {
+      ok: false,
+      error: 'Please enter your full name (at least 2 characters) to register.',
+      sanitized: { fullName, dateOfBirth, address, gender, city },
+    };
+  }
+
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateOfBirth)) {
+    return {
+      ok: false,
+      error: 'Please enter a valid date of birth (YYYY-MM-DD).',
+      sanitized: { fullName, dateOfBirth, address, gender, city },
+    };
+  }
+
+  const dobDate = new Date(`${dateOfBirth}T00:00:00Z`);
+  if (Number.isNaN(dobDate.getTime()) || dobDate.toISOString().slice(0, 10) !== dateOfBirth) {
+    return {
+      ok: false,
+      error: 'Please enter a valid calendar date of birth.',
+      sanitized: { fullName, dateOfBirth, address, gender, city },
+    };
+  }
+
+  const now = new Date();
+  let age = now.getUTCFullYear() - dobDate.getUTCFullYear();
+  const m = now.getUTCMonth() - dobDate.getUTCMonth();
+  if (m < 0 || (m === 0 && now.getUTCDate() < dobDate.getUTCDate())) {
+    age -= 1;
+  }
+  if (dobDate > now || age < minAge || age > maxAge) {
+    return {
+      ok: false,
+      error: `Date of birth must belong to a user aged between ${minAge} and ${maxAge} years.`,
+      sanitized: { fullName, dateOfBirth, address, gender, city },
+    };
+  }
+
+  if (!ALLOWED_GENDERS.includes(gender as AllowedGender)) {
+    return {
+      ok: false,
+      error: 'Please select your gender to complete registration.',
+      sanitized: { fullName, dateOfBirth, address, gender, city },
+    };
+  }
+
+  if (address.length < 4) {
+    return {
+      ok: false,
+      error: 'Please enter your residential address (at least 4 characters).',
+      sanitized: { fullName, dateOfBirth, address, gender, city },
+    };
+  }
+
+  return {
+    ok: true,
+    sanitized: { fullName, dateOfBirth, address, gender, city },
+  };
+}
+
 export interface MobileOtpSendResult {
   ok: boolean;
   status?: number;
-  mode?: 'verify' | 'sms';
+  mode?: 'supabase';
   maskedPhone?: string;
-  challengeToken?: string;
+  isNewUser?: boolean;
   error?: string;
 }
 
@@ -65,17 +156,29 @@ interface AuthContextValue {
   vehicles: Vehicle[];
   notifications: NotificationItem[];
   loading: boolean;
-  signInWithCredentials: (identifier: string, password: string) => Promise<AuthActionResult>;
-  registerWithCredentials: (input: RegisterCredentialInput) => Promise<AuthActionResult>;
-  claimAdminCredentials: (input: { email: string; username?: string; password: string }) => Promise<AuthActionResult>;
-  completeOAuthLogin: (token: string, user?: Record<string, any>) => Promise<AuthActionResult>;
+  validateRegistrationFields: typeof validateRegistrationFields;
   sendMobileOtp: (phone: string) => Promise<MobileOtpSendResult>;
   verifyMobileOtp: (input: {
     phone: string;
     otp: string;
+    isNewUser?: boolean;
     fullName?: string;
-    challengeToken?: string;
+    dateOfBirth?: string;
+    address?: string;
+    gender?: string;
+    city?: string;
   }) => Promise<AuthActionResult>;
+  updateUserProfile: (updates: {
+    fullName?: string;
+    phone?: string;
+    dateOfBirth?: string;
+    address?: string;
+    gender?: string;
+    city?: string;
+    emergencyContactName?: string;
+    emergencyContactPhone?: string;
+    verifyMobileOtp?: boolean;
+  }) => Promise<{ ok: boolean; error?: string; profile?: UserProfile }>;
   logout: () => Promise<void>;
   refreshProfile: () => Promise<void>;
   authFetch: (url: string, init?: RequestInit) => Promise<Response>;
@@ -226,13 +329,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             uid: String(data.user.uid || ''),
             fullName: String(data.user.fullName || 'RideMitra User'),
             email: String(data.user.email || ''),
-            phone: '',
-            city: 'Hyderabad',
+            phone: String(data.user.phone || ''),
+            dateOfBirth: String(data.user.dateOfBirth || ''),
+            address: String(data.user.address || ''),
+            gender: String(data.user.gender || ''),
+            city: String(data.user.city || 'Hyderabad'),
             state: 'Telangana',
             avatarUrl: '',
             bio: '',
-            mobileVerified: false,
-            emailVerified: true,
+            mobileVerified: true,
+            emailVerified: false,
             emergencyContactName: '',
             emergencyContactPhone: '',
             isDemo: false,
@@ -263,106 +369,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     []
   );
 
-  const signInWithCredentials = useCallback(
-    async (identifier: string, password: string): Promise<AuthActionResult> => {
-      try {
-        const { ok, status, data } = await postAuthWithRetry('/api/auth/login', {
-          identifier,
-          password,
-        });
-        if (!ok || typeof data?.token !== 'string' || !data.token) {
-          const msg = formatAuthHttpError(
-            '/api/auth/login',
-            status,
-            data,
-            'Invalid username/email or password.'
-          );
-          showToast(msg, 'error');
-          return { ok: false, error: msg };
-        }
-        const resolvedRoles = await hydrateSession(data);
-        showToast('Signed in successfully.', 'success');
-        return { ok: true, roles: resolvedRoles };
-      } catch (err) {
-        console.error('Sign-in request failed:', err);
-        const msg = 'Unable to reach the sign-in server. Please check your connection and try again.';
-        showToast(msg, 'error');
-        return { ok: false, error: msg };
-      }
-    },
-    [formatAuthHttpError, hydrateSession, showToast]
-  );
-
-  const registerWithCredentials = useCallback(
-    async (input: RegisterCredentialInput): Promise<AuthActionResult> => {
-      try {
-        const { ok, status, data } = await postAuthWithRetry('/api/auth/register', input);
-        if (!ok || typeof data?.token !== 'string' || !data.token) {
-          const msg = formatAuthHttpError('/api/auth/register', status, data, 'Registration failed.');
-          showToast(msg, 'error');
-          return { ok: false, error: msg };
-        }
-        const resolvedRoles = await hydrateSession(data);
-        showToast('Account created and credentials encrypted securely!', 'success');
-        return { ok: true, roles: resolvedRoles };
-      } catch (err) {
-        console.error('Registration request failed:', err);
-        const msg = 'Unable to reach the registration server. Please check your connection and try again.';
-        showToast(msg, 'error');
-        return { ok: false, error: msg };
-      }
-    },
-    [formatAuthHttpError, hydrateSession, showToast]
-  );
-
-  const claimAdminCredentials = useCallback(
-    async (input: { email: string; username?: string; password: string }): Promise<AuthActionResult> => {
-      try {
-        const { ok, status, data } = await postAuthWithRetry('/api/auth/admin-claim', input);
-        if (!ok || typeof data?.token !== 'string' || !data.token) {
-          const msg = formatAuthHttpError(
-            '/api/auth/admin-claim',
-            status,
-            data,
-            'Admin credential setup failed.'
-          );
-          showToast(msg, 'error');
-          return { ok: false, error: msg };
-        }
-        const resolvedRoles = await hydrateSession(data);
-        showToast('Super Admin credentials configured & signed in!', 'success');
-        return { ok: true, roles: resolvedRoles };
-      } catch (err) {
-        console.error('Admin setup request failed:', err);
-        const msg = 'Unable to reach the server during admin setup. Please try again.';
-        showToast(msg, 'error');
-        return { ok: false, error: msg };
-      }
-    },
-    [formatAuthHttpError, hydrateSession, showToast]
-  );
-
-  const completeOAuthLogin = useCallback(
-    async (token: string, user?: Record<string, any>): Promise<AuthActionResult> => {
-      if (!token) {
-        const msg = 'Missing session token from Meta sign-in.';
-        showToast(msg, 'error');
-        return { ok: false, error: msg };
-      }
-      try {
-        const resolvedRoles = await hydrateSession({ token, user });
-        showToast('Signed in with Meta successfully!', 'success');
-        return { ok: true, roles: resolvedRoles };
-      } catch (err) {
-        console.error('Meta session hydration failed:', err);
-        const msg = 'Signed in with Meta, but failed to load your dashboard profile.';
-        showToast(msg, 'error');
-        return { ok: false, error: msg };
-      }
-    },
-    [hydrateSession, showToast]
-  );
-
   const sendMobileOtp = useCallback(
     async (phone: string): Promise<MobileOtpSendResult> => {
       try {
@@ -383,9 +389,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         return {
           ok: true,
           status,
-          mode: data.mode === 'sms' ? 'sms' : 'verify',
+          mode: 'supabase',
           maskedPhone: typeof data.maskedPhone === 'string' ? data.maskedPhone : phone,
-          challengeToken: typeof data.challengeToken === 'string' ? data.challengeToken : undefined,
+          isNewUser: Boolean(data.isNewUser),
         };
       } catch (err) {
         console.error('Send mobile OTP failed:', err);
@@ -401,11 +407,58 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     async (input: {
       phone: string;
       otp: string;
+      isNewUser?: boolean;
       fullName?: string;
-      challengeToken?: string;
+      dateOfBirth?: string;
+      address?: string;
+      gender?: string;
+      city?: string;
     }): Promise<AuthActionResult> => {
+      const cleanPhone = (input.phone || '').trim();
+      const cleanOtp = (input.otp || '').trim();
+      if (!cleanPhone) {
+        const msg = 'Please enter a valid mobile number.';
+        showToast(msg, 'error');
+        return { ok: false, error: msg };
+      }
+      if (!/^\d{4,8}$/.test(cleanOtp)) {
+        const msg = 'Please enter the numeric OTP code sent to your mobile.';
+        showToast(msg, 'error');
+        return { ok: false, error: msg };
+      }
+
+      let payload: Record<string, unknown> = {
+        phone: cleanPhone,
+        otp: cleanOtp,
+        city: (input.city || '').trim() || 'Hyderabad',
+      };
+
+      if (input.isNewUser) {
+        const regCheck = validateRegistrationFields({
+          fullName: input.fullName,
+          dateOfBirth: input.dateOfBirth,
+          address: input.address,
+          gender: input.gender,
+          city: input.city,
+        });
+        if (!regCheck.ok) {
+          const msg = regCheck.error || 'Please complete all required registration fields.';
+          showToast(msg, 'error');
+          return { ok: false, error: msg, requiresRegistration: true };
+        }
+        payload = {
+          ...payload,
+          ...regCheck.sanitized,
+        };
+      } else {
+        if (input.fullName?.trim()) payload.fullName = input.fullName.trim();
+        if (input.dateOfBirth?.trim()) payload.dateOfBirth = input.dateOfBirth.trim();
+        if (input.address?.trim()) payload.address = input.address.trim();
+        if (input.gender?.trim()) payload.gender = input.gender.trim();
+      }
+
       try {
-        const { ok, status, data } = await postAuthWithRetry('/api/auth/mobile/verify-otp', input);
+        const { ok, status, data } = await postAuthWithRetry('/api/auth/mobile/verify-otp', payload);
         if (!ok || typeof data?.token !== 'string' || !data.token) {
           const msg = formatAuthHttpError(
             '/api/auth/mobile/verify-otp',
@@ -414,11 +467,27 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             'Invalid or expired OTP code.'
           );
           showToast(msg, 'error');
-          return { ok: false, error: msg };
+          return {
+            ok: false,
+            error: msg,
+            requiresRegistration: Boolean(data?.requiresRegistration),
+          };
         }
         const resolvedRoles = await hydrateSession(data);
-        showToast('Mobile verified! Opening your dashboard...', 'success');
-        return { ok: true, roles: resolvedRoles };
+        const isNew = Boolean(data.isNewUser);
+        const target: 'passenger' | 'driver' | 'admin' =
+          data.redirectTo === 'admin' || resolvedRoles.includes('super_admin')
+            ? 'admin'
+            : data.redirectTo === 'driver' || resolvedRoles.includes('driver')
+            ? 'driver'
+            : 'passenger';
+        showToast(
+          isNew
+            ? 'Mobile registered & verified! Redirecting to your dashboard...'
+            : 'Mobile verified! Redirecting to your dashboard...',
+          'success'
+        );
+        return { ok: true, roles: resolvedRoles, isNewUser: isNew, redirectTo: target };
       } catch (err) {
         console.error('Verify mobile OTP failed:', err);
         const msg = 'Unable to verify OTP right now. Please try again.';
@@ -427,6 +496,62 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
     },
     [formatAuthHttpError, hydrateSession, showToast]
+  );
+
+  const updateUserProfile = useCallback(
+    async (updates: {
+      fullName?: string;
+      phone?: string;
+      dateOfBirth?: string;
+      address?: string;
+      gender?: string;
+      city?: string;
+      emergencyContactName?: string;
+      emergencyContactPhone?: string;
+      verifyMobileOtp?: boolean;
+    }) => {
+      if (
+        updates.fullName !== undefined ||
+        updates.dateOfBirth !== undefined ||
+        updates.address !== undefined ||
+        updates.gender !== undefined
+      ) {
+        const regCheck = validateRegistrationFields({
+          fullName: updates.fullName ?? profile?.fullName ?? '',
+          dateOfBirth: updates.dateOfBirth ?? profile?.dateOfBirth ?? '',
+          address: updates.address ?? profile?.address ?? '',
+          gender: updates.gender ?? profile?.gender ?? '',
+          city: updates.city ?? profile?.city ?? 'Hyderabad',
+        });
+        if (!regCheck.ok) {
+          const msg = regCheck.error || 'Please check your profile details.';
+          showToast(msg, 'error');
+          return { ok: false, error: msg };
+        }
+      }
+      try {
+        const res = await authFetch('/api/profile', {
+          method: 'PATCH',
+          body: JSON.stringify(updates),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          const msg = extractErrorMessage(data?.error, 'Could not update profile.');
+          showToast(msg, 'error');
+          return { ok: false, error: msg };
+        }
+        if (data?.profile) {
+          setProfile(data.profile);
+        }
+        await refreshProfile();
+        return { ok: true, profile: data?.profile };
+      } catch {
+        const msg = 'Network error saving profile.';
+        showToast(msg, 'error');
+        return { ok: false, error: msg };
+      }
+    },
+    [authFetch, profile, refreshProfile, showToast]
   );
 
   const logout = useCallback(async () => {
@@ -448,12 +573,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         vehicles,
         notifications,
         loading,
-        signInWithCredentials,
-        registerWithCredentials,
-        claimAdminCredentials,
-        completeOAuthLogin,
+        validateRegistrationFields,
         sendMobileOtp,
         verifyMobileOtp,
+        updateUserProfile,
         logout,
         refreshProfile,
         authFetch,

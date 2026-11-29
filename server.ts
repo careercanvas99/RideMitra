@@ -33,7 +33,6 @@ import {
 } from './src/db/schema.ts';
 import { ensureSeedData, generatePlatformUpiQr } from './src/db/seed.ts';
 import {
-  DEFAULT_OWNER_ADMIN_EMAIL,
   isConfiguredAdminEmail,
   loadAuthUserByProfileId,
   optionalAuth,
@@ -53,14 +52,7 @@ import type { CommissionRuleInput, CommissionType } from './src/lib/commission.t
 import { findCityCoordinates, haversineDistanceKm } from './src/lib/indianCities.ts';
 import {
   encryptCredentialField,
-  hashCredentialLookup,
-  hashPassword,
-  signOAuthState,
-  signOtpChallenge,
   signSessionToken,
-  verifyOAuthState,
-  verifyOtpChallenge,
-  verifyPassword,
 } from './src/lib/security.ts';
 import {
   createPaytmDigitalReceiptSvg,
@@ -73,13 +65,6 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 type DbTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
-
-function maskEmailHint(email: string): string {
-  const [local, domain] = email.split('@');
-  if (!local || !domain) return email;
-  const visible = local.slice(0, 3);
-  return `${visible}***@${domain}`;
-}
 
 function escapeCsvCell(val: unknown): string {
   const str = String(val ?? '');
@@ -342,747 +327,7 @@ export async function createExpressApp(options?: {
   });
 
   // =========================================================================
-  // ENCRYPTED CREDENTIAL AUTHENTICATION & ADMIN CLAIM
-  // =========================================================================
-
-  app.get('/api/auth/admin-claim-status', async (_req, res) => {
-    try {
-      const adminEmail = (process.env.ADMIN_EMAIL || DEFAULT_OWNER_ADMIN_EMAIL).trim().toLowerCase();
-      const adminHash = hashCredentialLookup(adminEmail);
-      const [existing] = await db
-        .select({ id: userCredentials.id })
-        .from(userCredentials)
-        .where(eq(userCredentials.emailHash, adminHash));
-
-      res.json({
-        claimed: Boolean(existing),
-        adminEmailHint: maskEmailHint(adminEmail),
-      });
-    } catch (err) {
-      console.error('Admin claim status error:', err);
-      res.status(500).json({ error: 'Failed to check admin setup status' });
-    }
-  });
-
-  app.post('/api/auth/admin-claim', rateLimit(10, 60000), async (req, res) => {
-    try {
-      const { email, username, password } = (req.body || {}) as {
-        email?: string;
-        username?: string;
-        password?: string;
-      };
-      const normalizedEmail = (email || '').trim().toLowerCase();
-      if (!normalizedEmail || !isConfiguredAdminEmail(normalizedEmail)) {
-        return res.status(403).json({
-          error: 'Only the configured platform owner email can claim Super Admin credentials.',
-        });
-      }
-      if (!password || password.length < 8) {
-        return res.status(400).json({ error: 'Password must be at least 8 characters long.' });
-      }
-
-      const envPasscode = (process.env.ADMIN_PASSCODE || '').trim();
-      const emailHash = hashCredentialLookup(normalizedEmail);
-
-      const [existingCred] = await db
-        .select()
-        .from(userCredentials)
-        .where(eq(userCredentials.emailHash, emailHash));
-
-      // If admin credentials already exist, require env passcode or refuse duplicate claim
-      if (existingCred) {
-        if (!envPasscode || password !== envPasscode) {
-          return res.status(409).json({
-            error: 'Super Admin credentials are already configured. Please sign in with your email and password.',
-          });
-        }
-      }
-
-      const safeUsername = (username || normalizedEmail.split('@')[0] || 'Admin').trim();
-      const usernameHash = hashCredentialLookup(safeUsername);
-      const encEmail = encryptCredentialField(normalizedEmail);
-      const encUsername = encryptCredentialField(safeUsername);
-      const pwHash = hashPassword(password);
-
-      const profileId = await db.transaction(async (tx) => {
-        const [existingProf] = await tx
-          .select()
-          .from(profiles)
-          .where(eq(profiles.email, normalizedEmail));
-
-        let profId: string;
-        if (existingProf) {
-          await tx
-            .update(profiles)
-            .set({
-              encryptedEmail: encEmail,
-              encryptedUsername: encUsername,
-              emailVerified: true,
-              updatedAt: new Date(),
-            })
-            .where(eq(profiles.id, existingProf.id));
-          profId = existingProf.id;
-        } else {
-          const [inserted] = await tx
-            .insert(profiles)
-            .values({
-              uid: `cred-${crypto.randomUUID()}`,
-              fullName: safeUsername,
-              email: normalizedEmail,
-              encryptedEmail: encEmail,
-              encryptedUsername: encUsername,
-              city: 'Hyderabad',
-              state: 'Telangana',
-              emailVerified: true,
-              isDemo: false,
-            })
-            .returning();
-          profId = inserted.id;
-        }
-
-        await tx
-          .insert(userCredentials)
-          .values({
-            profileId: profId,
-            emailHash,
-            usernameHash,
-            encryptedEmail: encEmail,
-            encryptedUsername: encUsername,
-            passwordHash: pwHash,
-            isAdminCredential: true,
-          })
-          .onConflictDoUpdate({
-            target: userCredentials.profileId,
-            set: {
-              emailHash,
-              usernameHash,
-              encryptedEmail: encEmail,
-              encryptedUsername: encUsername,
-              passwordHash: pwHash,
-              isAdminCredential: true,
-              updatedAt: new Date(),
-            },
-          });
-
-        await tx
-          .insert(userRoles)
-          .values([
-            { profileId: profId, role: 'passenger' },
-            { profileId: profId, role: 'super_admin' },
-          ])
-          .onConflictDoNothing();
-
-        return profId;
-      });
-
-      const authUser = await loadAuthUserByProfileId(profileId);
-      const token = signSessionToken({
-        uid: authUser!.uid,
-        profileId: authUser!.profileId,
-        email: authUser!.email,
-      });
-
-      await writeAuditLog({
-        actorProfileId: authUser!.profileId,
-        actorEmail: authUser!.email,
-        actorRole: 'super_admin',
-        action: 'ADMIN_CREDENTIAL_CONFIGURED',
-        entityType: 'user_credentials',
-        entityId: authUser!.profileId,
-      });
-
-      res.status(201).json({ token, user: authUser });
-    } catch (err) {
-      console.error('Admin claim failed:', err);
-      res.status(500).json({ error: 'Failed to configure admin credentials' });
-    }
-  });
-
-  app.post('/api/auth/register', rateLimit(15, 60000), async (req, res) => {
-    try {
-      const { fullName, username, email, password, phone, city } = (req.body || {}) as Record<string, string>;
-      const cleanEmail = (email || '').trim().toLowerCase();
-      const cleanUsername = (username || cleanEmail.split('@')[0] || '').trim();
-      const cleanName = (fullName || cleanUsername).trim();
-
-      if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-        return res.status(400).json({ error: 'Please enter a valid email address.' });
-      }
-      if (!password || password.length < 8) {
-        return res.status(400).json({ error: 'Password must be at least 8 characters long.' });
-      }
-      if (cleanName.length < 2) {
-        return res.status(400).json({ error: 'Full name is required.' });
-      }
-      if (isConfiguredAdminEmail(cleanEmail)) {
-        return res.status(403).json({
-          error: 'This email is reserved for platform Super Admin. Use Admin Setup or Sign In instead.',
-        });
-      }
-
-      const emailHash = hashCredentialLookup(cleanEmail);
-      const usernameHash = hashCredentialLookup(cleanUsername);
-
-      const [dupEmail] = await db
-        .select({ id: userCredentials.id })
-        .from(userCredentials)
-        .where(eq(userCredentials.emailHash, emailHash));
-      if (dupEmail) {
-        return res.status(409).json({ error: 'An account with this email already exists. Please sign in.' });
-      }
-
-      const [dupUser] = await db
-        .select({ id: userCredentials.id })
-        .from(userCredentials)
-        .where(eq(userCredentials.usernameHash, usernameHash));
-      if (dupUser) {
-        return res.status(409).json({ error: 'This username is already taken. Choose another.' });
-      }
-
-      const encEmail = encryptCredentialField(cleanEmail);
-      const encUsername = encryptCredentialField(cleanUsername);
-      const pwHash = hashPassword(password);
-
-      const profileId = await db.transaction(async (tx) => {
-        const [existingProf] = await tx
-          .select()
-          .from(profiles)
-          .where(eq(profiles.email, cleanEmail));
-
-        let profId: string;
-        if (existingProf) {
-          await tx
-            .update(profiles)
-            .set({
-              fullName: cleanName,
-              encryptedEmail: encEmail,
-              encryptedUsername: encUsername,
-              phone: phone?.trim() || existingProf.phone,
-              city: city?.trim() || existingProf.city,
-              updatedAt: new Date(),
-            })
-            .where(eq(profiles.id, existingProf.id));
-          profId = existingProf.id;
-        } else {
-          const [created] = await tx
-            .insert(profiles)
-            .values({
-              uid: `cred-${crypto.randomUUID()}`,
-              fullName: cleanName,
-              email: cleanEmail,
-              encryptedEmail: encEmail,
-              encryptedUsername: encUsername,
-              phone: phone?.trim() || '',
-              city: city?.trim() || 'Hyderabad',
-              state: 'Telangana',
-              emailVerified: true,
-              isDemo: false,
-            })
-            .returning();
-          profId = created.id;
-        }
-
-        await tx.insert(userCredentials).values({
-          profileId: profId,
-          emailHash,
-          usernameHash,
-          encryptedEmail: encEmail,
-          encryptedUsername: encUsername,
-          passwordHash: pwHash,
-          isAdminCredential: false,
-        });
-
-        await tx
-          .insert(userRoles)
-          .values({ profileId: profId, role: 'passenger' })
-          .onConflictDoNothing();
-
-        return profId;
-      });
-
-      const authUser = await loadAuthUserByProfileId(profileId);
-      const token = signSessionToken({
-        uid: authUser!.uid,
-        profileId: authUser!.profileId,
-        email: authUser!.email,
-      });
-
-      await writeAuditLog({
-        actorProfileId: authUser!.profileId,
-        actorEmail: authUser!.email,
-        actorRole: 'passenger',
-        action: 'USER_REGISTERED_CREDENTIALS',
-        entityType: 'profiles',
-        entityId: authUser!.profileId,
-      });
-
-      res.status(201).json({ token, user: authUser });
-    } catch (err) {
-      console.error('Register error:', err);
-      res.status(500).json({ error: 'Registration failed' });
-    }
-  });
-
-  app.post('/api/auth/login', rateLimit(20, 60000), async (req, res) => {
-    try {
-      const { identifier, email, password } = (req.body || {}) as {
-        identifier?: string;
-        email?: string;
-        password?: string;
-      };
-      const loginKey = (identifier || email || '').trim().toLowerCase();
-      if (!loginKey || !password) {
-        return res.status(400).json({ error: 'Email/username and password are required.' });
-      }
-
-      const lookupHash = hashCredentialLookup(loginKey);
-      let [cred] = await db
-        .select()
-        .from(userCredentials)
-        .where(or(eq(userCredentials.emailHash, lookupHash), eq(userCredentials.usernameHash, lookupHash)));
-
-      // Support env-configured ADMIN_PASSCODE for first-time login if no credential row exists yet
-      if (!cred && isConfiguredAdminEmail(loginKey)) {
-        const envPasscode = (process.env.ADMIN_PASSCODE || '').trim();
-        if (envPasscode && password === envPasscode) {
-          const encEmail = encryptCredentialField(loginKey);
-          const encUsername = encryptCredentialField('RideMitra Super Admin');
-          const pwHash = hashPassword(password);
-          const profId = await db.transaction(async (tx) => {
-            const [existingProf] = await tx
-              .select()
-              .from(profiles)
-              .where(eq(profiles.email, loginKey));
-            let pid = existingProf?.id;
-            if (!pid) {
-              const [created] = await tx
-                .insert(profiles)
-                .values({
-                  uid: `cred-${crypto.randomUUID()}`,
-                  fullName: 'RideMitra Super Admin',
-                  email: loginKey,
-                  encryptedEmail: encEmail,
-                  encryptedUsername: encUsername,
-                  city: 'Hyderabad',
-                  state: 'Telangana',
-                  emailVerified: true,
-                  isDemo: false,
-                })
-                .returning();
-              pid = created.id;
-            }
-            const [insertedCred] = await tx
-              .insert(userCredentials)
-              .values({
-                profileId: pid,
-                emailHash: hashCredentialLookup(loginKey),
-                usernameHash: hashCredentialLookup('ridemitra_admin'),
-                encryptedEmail: encEmail,
-                encryptedUsername: encUsername,
-                passwordHash: pwHash,
-                isAdminCredential: true,
-              })
-              .returning();
-            cred = insertedCred;
-            await tx
-              .insert(userRoles)
-              .values([
-                { profileId: pid, role: 'passenger' },
-                { profileId: pid, role: 'super_admin' },
-              ])
-              .onConflictDoNothing();
-            return pid;
-          });
-          const authUser = await loadAuthUserByProfileId(profId);
-          const token = signSessionToken({
-            uid: authUser!.uid,
-            profileId: authUser!.profileId,
-            email: authUser!.email,
-          });
-          return res.json({ token, user: authUser });
-        }
-      }
-
-      if (!cred || !verifyPassword(password, cred.passwordHash)) {
-        return res.status(401).json({ error: 'Invalid username/email or password.' });
-      }
-
-      if (cred.isAdminCredential) {
-        await db
-          .insert(userRoles)
-          .values({ profileId: cred.profileId, role: 'super_admin' })
-          .onConflictDoNothing();
-      }
-
-      const authUser = await loadAuthUserByProfileId(cred.profileId);
-      if (!authUser) {
-        return res.status(401).json({ error: 'Account profile not found.' });
-      }
-
-      const token = signSessionToken({
-        uid: authUser.uid,
-        profileId: authUser.profileId,
-        email: authUser.email,
-      });
-
-      res.json({ token, user: authUser });
-    } catch (err) {
-      console.error('Login error:', err);
-      res.status(500).json({ error: 'Sign in failed' });
-    }
-  });
-
-  // =========================================================================
-  // META (FACEBOOK) FREE OAUTH LOGIN
-  // =========================================================================
-
-  function resolveValidatedMetaRedirectUri(
-    rawRedirectUri?: string,
-    req?: express.Request
-  ): string | null {
-    const appUrlEnv = (process.env.APP_URL || '').trim();
-    let appUrlHost = '';
-    if (appUrlEnv && appUrlEnv !== 'MY_APP_URL') {
-      try {
-        appUrlHost = new URL(appUrlEnv).hostname.toLowerCase();
-      } catch {
-        appUrlHost = '';
-      }
-    }
-
-    const rawReqHost = (req?.get('x-forwarded-host') || req?.get('host') || '')
-      .split(',')[0]
-      .trim()
-      .split(':')[0]
-      .toLowerCase();
-
-    if (rawRedirectUri && rawRedirectUri.trim()) {
-      try {
-        const parsed = new URL(rawRedirectUri.trim());
-        const host = parsed.hostname.toLowerCase();
-        const isLocal = host === 'localhost' || host === '127.0.0.1';
-        const isAllowedProtocol = parsed.protocol === 'https:' || (parsed.protocol === 'http:' && isLocal);
-        const isAllowedHost =
-          isLocal ||
-          host.endsWith('.run.app') ||
-          host.endsWith('.vercel.app') ||
-          (Boolean(appUrlHost) && host === appUrlHost) ||
-          (Boolean(rawReqHost) && host === rawReqHost);
-        const cleanPath = parsed.pathname.replace(/\/+$/, '');
-        if (!isAllowedProtocol || !isAllowedHost || cleanPath !== '/auth/meta/callback') {
-          return null;
-        }
-        return `${parsed.origin}/auth/meta/callback`;
-      } catch {
-        return null;
-      }
-    }
-
-    if (appUrlEnv && appUrlEnv !== 'MY_APP_URL') {
-      return `${appUrlEnv.replace(/\/+$/, '')}/auth/meta/callback`;
-    }
-    if (rawReqHost) {
-      const proto = req?.get('x-forwarded-proto') || req?.protocol || 'https';
-      return `${proto}://${rawReqHost}/auth/meta/callback`;
-    }
-    const port = Number(process.env.PORT || 3000);
-    return `http://localhost:${port}/auth/meta/callback`;
-  }
-
-  function renderMetaCallbackHtml(payload: Record<string, unknown>, titleText: string): string {
-    const safeJson = JSON.stringify(payload)
-      .replace(/</g, '\\u003c')
-      .replace(/>/g, '\\u003e')
-      .replace(/&/g, '\\u0026');
-    const safeTitle = titleText.replace(/[<>&"']/g, '');
-    return `<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>RideMitra Meta Sign-In</title>
-    <style>
-      body { font-family: system-ui, -apple-system, sans-serif; background: #f8fafc; color: #14213d; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 24px; }
-      .card { max-width: 420px; width: 100%; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 16px; padding: 24px; text-align: center; box-shadow: 0 4px 20px rgba(20, 33, 61, 0.08); }
-      h1 { font-size: 18px; margin: 0 0 8px; }
-      p { font-size: 13px; color: #475569; margin: 0 0 16px; }
-      button { background: #20a66a; color: #ffffff; border: 0; border-radius: 10px; padding: 10px 18px; font-weight: 600; font-size: 13px; cursor: pointer; }
-    </style>
-  </head>
-  <body>
-    <div class="card">
-      <h1>${safeTitle}</h1>
-      <p>Returning to your RideMitra dashboard...</p>
-      <button type="button" onclick="window.close()">Close Window</button>
-    </div>
-    <script>
-      (function () {
-        var data = ${safeJson};
-        try {
-          if (window.opener && !window.opener.closed) {
-            window.opener.postMessage(data, '*');
-            setTimeout(function () { window.close(); }, 250);
-          } else {
-            window.location.replace('/');
-          }
-        } catch (err) {
-          window.location.replace('/');
-        }
-      })();
-    </script>
-  </body>
-</html>`;
-  }
-
-  app.get('/api/auth/meta/status', (_req, res) => {
-    const appId = (process.env.META_APP_ID || '').trim();
-    const appSecret = (process.env.META_APP_SECRET || '').trim();
-    res.json({
-      configured: Boolean(appId && appSecret),
-      provider: 'Meta (Facebook) Login',
-    });
-  });
-
-  app.get('/api/auth/meta/url', rateLimit(30, 60000), (req, res) => {
-    const appId = (process.env.META_APP_ID || '').trim();
-    const appSecret = (process.env.META_APP_SECRET || '').trim();
-    if (!appId || !appSecret) {
-      return res.status(503).json({
-        error: 'Meta Login is not configured on the server yet. Add META_APP_ID and META_APP_SECRET in AI Studio Secrets.',
-      });
-    }
-
-    const rawRedirect = typeof req.query.redirectUri === 'string' ? req.query.redirectUri : undefined;
-    const redirectUri = resolveValidatedMetaRedirectUri(rawRedirect, req);
-    if (!redirectUri) {
-      return res.status(400).json({ error: 'Invalid Meta OAuth redirect URI.' });
-    }
-
-    const state = signOAuthState({
-      redirectUri,
-      origin: new URL(redirectUri).origin,
-    });
-
-    const params = new URLSearchParams({
-      client_id: appId,
-      redirect_uri: redirectUri,
-      state,
-      scope: 'public_profile,email',
-      response_type: 'code',
-    });
-
-    res.json({
-      url: `https://www.facebook.com/v21.0/dialog/oauth?${params.toString()}`,
-      redirectUri,
-    });
-  });
-
-  app.get(['/auth/meta/callback', '/auth/meta/callback/'], rateLimit(30, 60000), async (req, res) => {
-    const appId = (process.env.META_APP_ID || '').trim();
-    const appSecret = (process.env.META_APP_SECRET || '').trim();
-    const oauthError = typeof req.query.error === 'string' ? req.query.error : '';
-    const oauthErrorDesc =
-      typeof req.query.error_description === 'string' ? req.query.error_description : '';
-
-    if (oauthError) {
-      return res
-        .status(400)
-        .send(
-          renderMetaCallbackHtml(
-            { type: 'META_OAUTH_ERROR', error: oauthErrorDesc || 'Meta sign-in was cancelled.' },
-            'Meta Sign-In Cancelled'
-          )
-        );
-    }
-
-    if (!appId || !appSecret) {
-      return res
-        .status(503)
-        .send(
-          renderMetaCallbackHtml(
-            { type: 'META_OAUTH_ERROR', error: 'Meta OAuth credentials are not configured on the server.' },
-            'Meta Sign-In Unavailable'
-          )
-        );
-    }
-
-    const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
-    const rawState = typeof req.query.state === 'string' ? req.query.state.trim() : '';
-    const parsedState = verifyOAuthState(rawState);
-
-    if (!code || !parsedState) {
-      return res
-        .status(400)
-        .send(
-          renderMetaCallbackHtml(
-            { type: 'META_OAUTH_ERROR', error: 'Invalid or expired Meta OAuth session. Please try again.' },
-            'Meta Sign-In Failed'
-          )
-        );
-    }
-
-    try {
-      const tokenBody = new URLSearchParams({
-        client_id: appId,
-        client_secret: appSecret,
-        redirect_uri: parsedState.redirectUri,
-        code,
-      });
-
-      const tokenRes = await fetch('https://graph.facebook.com/v21.0/oauth/access_token', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: tokenBody.toString(),
-      });
-      const tokenJson = (await tokenRes.json()) as {
-        access_token?: string;
-        error?: { message?: string };
-      };
-
-      if (!tokenRes.ok || !tokenJson.access_token) {
-        const errMsg = tokenJson.error?.message || 'Failed to verify Meta authorization code.';
-        return res
-          .status(401)
-          .send(renderMetaCallbackHtml({ type: 'META_OAUTH_ERROR', error: errMsg }, 'Meta Sign-In Failed'));
-      }
-
-      const meRes = await fetch(
-        'https://graph.facebook.com/v21.0/me?fields=id,name,email,picture.type(large)',
-        {
-          headers: { Authorization: `Bearer ${tokenJson.access_token}` },
-        }
-      );
-      const meJson = (await meRes.json()) as {
-        id?: string;
-        name?: string;
-        email?: string;
-        picture?: { data?: { url?: string } };
-        error?: { message?: string };
-      };
-
-      if (!meRes.ok || !meJson.id) {
-        const errMsg = meJson.error?.message || 'Unable to load your Meta profile.';
-        return res
-          .status(401)
-          .send(renderMetaCallbackHtml({ type: 'META_OAUTH_ERROR', error: errMsg }, 'Meta Sign-In Failed'));
-      }
-
-      const metaId = String(meJson.id).trim();
-      const metaUid = `meta-${metaId}`;
-      const hasRealEmail = Boolean(meJson.email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(meJson.email.trim()));
-      const normalizedEmail = hasRealEmail
-        ? meJson.email!.trim().toLowerCase()
-        : `meta_${metaId}@meta.ridemitra.local`;
-      const displayName = (meJson.name || 'RideMitra Member').trim();
-      const rawPic = meJson.picture?.data?.url || '';
-      const safeAvatar = rawPic.startsWith('https://') ? rawPic : '';
-
-      const encEmail = encryptCredentialField(normalizedEmail);
-      const encUsername = encryptCredentialField(displayName);
-
-      const profileId = await db.transaction(async (tx) => {
-        let [existingProf] = await tx.select().from(profiles).where(eq(profiles.uid, metaUid));
-        if (!existingProf && hasRealEmail) {
-          [existingProf] = await tx.select().from(profiles).where(eq(profiles.email, normalizedEmail));
-        }
-
-        let profId: string;
-        if (existingProf) {
-          await tx
-            .update(profiles)
-            .set({
-              fullName: existingProf.fullName || displayName,
-              encryptedEmail: existingProf.encryptedEmail || encEmail,
-              encryptedUsername: existingProf.encryptedUsername || encUsername,
-              avatarUrl: existingProf.avatarUrl || safeAvatar,
-              emailVerified: hasRealEmail ? true : existingProf.emailVerified,
-              updatedAt: new Date(),
-            })
-            .where(eq(profiles.id, existingProf.id));
-          profId = existingProf.id;
-        } else {
-          const [created] = await tx
-            .insert(profiles)
-            .values({
-              uid: metaUid,
-              fullName: displayName,
-              email: normalizedEmail,
-              encryptedEmail: encEmail,
-              encryptedUsername: encUsername,
-              avatarUrl: safeAvatar,
-              city: 'Hyderabad',
-              state: 'Telangana',
-              emailVerified: hasRealEmail,
-              isDemo: false,
-            })
-            .returning();
-          profId = created.id;
-        }
-
-        await tx
-          .insert(userRoles)
-          .values({ profileId: profId, role: 'passenger' })
-          .onConflictDoNothing();
-
-        if (hasRealEmail && isConfiguredAdminEmail(normalizedEmail)) {
-          await tx
-            .insert(userRoles)
-            .values({ profileId: profId, role: 'super_admin' })
-            .onConflictDoNothing();
-        }
-
-        return profId;
-      });
-
-      const authUser = await loadAuthUserByProfileId(profileId);
-      if (!authUser) {
-        return res
-          .status(500)
-          .send(
-            renderMetaCallbackHtml(
-              { type: 'META_OAUTH_ERROR', error: 'Unable to initialize your RideMitra profile.' },
-              'Meta Sign-In Failed'
-            )
-          );
-      }
-
-      const token = signSessionToken({
-        uid: authUser.uid,
-        profileId: authUser.profileId,
-        email: authUser.email,
-      });
-
-      await writeAuditLog({
-        actorProfileId: authUser.profileId,
-        actorEmail: authUser.email,
-        actorRole: authUser.roles.includes('super_admin') ? 'super_admin' : 'passenger',
-        action: 'USER_META_LOGIN',
-        entityType: 'profiles',
-        entityId: authUser.profileId,
-        details: { metaId },
-      });
-
-      return res.send(
-        renderMetaCallbackHtml(
-          { type: 'META_OAUTH_SUCCESS', token, user: authUser },
-          'Signed In with Meta'
-        )
-      );
-    } catch (err) {
-      console.error('Meta OAuth callback failed:', err);
-      return res
-        .status(500)
-        .send(
-          renderMetaCallbackHtml(
-            { type: 'META_OAUTH_ERROR', error: 'Unexpected error completing Meta sign-in.' },
-            'Meta Sign-In Failed'
-          )
-        );
-    }
-  });
-
-  // =========================================================================
-  // TWILIO MOBILE OTP LOGIN & VERIFICATION
+  // SUPABASE AUTH MOBILE OTP LOGIN & REGISTRATION (ONLY SIGN-IN METHOD)
   // =========================================================================
 
   function normalizeMobileE164(raw: string): string | null {
@@ -1110,62 +355,205 @@ export async function createExpressApp(options?: {
     return `${prefix}••••${suffix}`;
   }
 
-  function getTwilioConfig() {
-    const accountSid = (process.env.TWILIO_ACCOUNT_SID || '').trim();
-    const authToken = (process.env.TWILIO_AUTH_TOKEN || '').trim();
-    const verifyServiceSid = (process.env.TWILIO_VERIFY_SERVICE_SID || '').trim();
-    const fromNumber = (process.env.TWILIO_PHONE_NUMBER || process.env.TWILIO_FROM_NUMBER || '').trim();
+  function getSupabaseAuthConfig() {
+    const explicitUrl = (
+      process.env.SUPABASE_URL ||
+      process.env.NEXT_PUBLIC_SUPABASE_URL ||
+      ''
+    ).trim();
+    const dbUrlFallback = (process.env.DATABASE_URL || '').trim();
+    const candidateUrl =
+      explicitUrl ||
+      (/^https:\/\/[a-z0-9-]+\.supabase\.(?:co|in)/i.test(dbUrlFallback) ? dbUrlFallback : '');
 
-    const validSid = /^AC[a-fA-F0-9]{10,64}$/.test(accountSid) || /^[A-Za-z0-9]{10,64}$/.test(accountSid);
-    const validVerifySid =
-      Boolean(verifyServiceSid) && /^[A-Za-z0-9]{10,64}$/.test(verifyServiceSid);
+    let supabaseUrl = '';
+    if (candidateUrl) {
+      try {
+        const parsed = new URL(candidateUrl);
+        if (parsed.protocol === 'https:') {
+          supabaseUrl = parsed.origin;
+        }
+      } catch {
+        supabaseUrl = '';
+      }
+    }
 
-    if (accountSid && authToken && validSid && validVerifySid) {
-      return {
-        configured: true as const,
-        mode: 'verify' as const,
-        accountSid,
-        authToken,
-        verifyServiceSid,
-        fromNumber: '',
-      };
-    }
-    if (accountSid && authToken && validSid && fromNumber) {
-      return {
-        configured: true as const,
-        mode: 'sms' as const,
-        accountSid,
-        authToken,
-        verifyServiceSid: '',
-        fromNumber,
-      };
-    }
+    const anonKey = (
+      process.env.SUPABASE_ANON_KEY ||
+      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+      process.env.SUPABASE_KEY ||
+      process.env.SUPABASE_SERVICE_ROLE_KEY ||
+      ''
+    ).trim();
+
+    const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+
     return {
-      configured: false as const,
-      mode: 'unconfigured' as const,
-      accountSid: '',
-      authToken: '',
-      verifyServiceSid: '',
-      fromNumber: '',
+      configured: Boolean(supabaseUrl && anonKey),
+      supabaseUrl,
+      anonKey,
+      serviceRoleKey,
     };
   }
 
-  app.get('/api/auth/mobile/status', (_req, res) => {
-    const cfg = getTwilioConfig();
+  const ALLOWED_GENDERS = new Set(['male', 'female', 'other', 'prefer_not_to_say']);
+
+  function validateRegistrationDetails(input: {
+    fullName?: string;
+    dateOfBirth?: string;
+    address?: string;
+    gender?: string;
+  }): {
+    ok: boolean;
+    error?: string;
+    cleanName: string;
+    cleanDob: string;
+    cleanAddress: string;
+    cleanGender: string;
+  } {
+    const cleanName = (input.fullName || '').trim().slice(0, 120);
+    const cleanDob = (input.dateOfBirth || '').trim();
+    const cleanAddress = (input.address || '').trim().slice(0, 300);
+    const cleanGender = (input.gender || '').trim().toLowerCase();
+
+    if (cleanName.length < 2) {
+      return {
+        ok: false,
+        error: 'Please enter your full name (at least 2 characters) to register.',
+        cleanName,
+        cleanDob,
+        cleanAddress,
+        cleanGender,
+      };
+    }
+
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDob)) {
+      return {
+        ok: false,
+        error: 'Please select a valid date of birth (YYYY-MM-DD) to register.',
+        cleanName,
+        cleanDob,
+        cleanAddress,
+        cleanGender,
+      };
+    }
+
+    const dobDate = new Date(`${cleanDob}T00:00:00Z`);
+    if (Number.isNaN(dobDate.getTime()) || dobDate.toISOString().slice(0, 10) !== cleanDob) {
+      return {
+        ok: false,
+        error: 'Please enter a valid calendar date of birth.',
+        cleanName,
+        cleanDob,
+        cleanAddress,
+        cleanGender,
+      };
+    }
+
+    const now = new Date();
+    let age = now.getUTCFullYear() - dobDate.getUTCFullYear();
+    const m = now.getUTCMonth() - dobDate.getUTCMonth();
+    if (m < 0 || (m === 0 && now.getUTCDate() < dobDate.getUTCDate())) {
+      age -= 1;
+    }
+    if (dobDate > now || age < 13 || age > 110) {
+      return {
+        ok: false,
+        error: 'Date of birth must belong to a user aged between 13 and 110 years.',
+        cleanName,
+        cleanDob,
+        cleanAddress,
+        cleanGender,
+      };
+    }
+
+    if (!ALLOWED_GENDERS.has(cleanGender)) {
+      return {
+        ok: false,
+        error: 'Please select your gender to complete registration.',
+        cleanName,
+        cleanDob,
+        cleanAddress,
+        cleanGender,
+      };
+    }
+
+    if (cleanAddress.length < 4) {
+      return {
+        ok: false,
+        error: 'Please enter your residential address (at least 4 characters) to register.',
+        cleanName,
+        cleanDob,
+        cleanAddress,
+        cleanGender,
+      };
+    }
+
+    return { ok: true, cleanName, cleanDob, cleanAddress, cleanGender };
+  }
+
+  function formatSupabaseAuthError(
+    payload: { msg?: string; message?: string; error_description?: string; error_code?: string },
+    fallback: string
+  ): string {
+    const raw = (payload.error_description || payload.msg || payload.message || '').trim();
+    if (/phone logins are disabled|unsupported phone provider/i.test(raw)) {
+      return 'Supabase Phone Auth is disabled on your project. Enable Phone provider and SMS settings in Supabase Dashboard → Authentication → Providers → Phone.';
+    }
+    if (/rate limit|too many/i.test(raw)) {
+      return 'Too many OTP requests right now. Please wait 60 seconds and try again.';
+    }
+    return raw || fallback;
+  }
+
+  async function findProfileByMobile(
+    e164Phone: string,
+    txOrDb: DbTransaction | typeof db = db,
+    supabaseUserId?: string
+  ) {
+    if (supabaseUserId) {
+      const [bySupaUid] = await txOrDb
+        .select()
+        .from(profiles)
+        .where(eq(profiles.uid, `supabase-${supabaseUserId}`))
+        .limit(1);
+      if (bySupaUid) return bySupaUid;
+    }
+
+    const mobileUid = `mobile-${e164Phone.replace(/\+/g, '')}`;
+    const local10 = e164Phone.startsWith('+91') ? e164Phone.slice(3) : e164Phone;
+    const phoneCandidates = Array.from(
+      new Set([e164Phone, local10, `+91 ${local10}`, `+91-${local10}`, `0${local10}`])
+    );
+    let [existingProf] = await txOrDb.select().from(profiles).where(eq(profiles.uid, mobileUid));
+    if (!existingProf) {
+      [existingProf] = await txOrDb
+        .select()
+        .from(profiles)
+        .where(inArray(profiles.phone, phoneCandidates))
+        .limit(1);
+    }
+    return existingProf || null;
+  }
+
+  app.get('/api/auth/mobile/status', async (_req, res) => {
+    const cfg = getSupabaseAuthConfig();
     res.json({
       configured: cfg.configured,
-      mode: cfg.mode,
-      provider: 'Twilio SMS',
+      mode: 'supabase',
+      provider: 'Supabase Auth SMS OTP',
+      supabaseUrlConfigured: Boolean(cfg.supabaseUrl),
+      anonKeyConfigured: Boolean(cfg.anonKey),
     });
   });
 
   app.post('/api/auth/mobile/send-otp', rateLimit(8, 60000), async (req, res) => {
     try {
-      const cfg = getTwilioConfig();
+      const cfg = getSupabaseAuthConfig();
       if (!cfg.configured) {
         return res.status(503).json({
           error:
-            'Twilio Mobile OTP is not configured yet. Add TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, and TWILIO_VERIFY_SERVICE_SID (or TWILIO_PHONE_NUMBER) in Secrets.',
+            'Supabase Auth Mobile OTP is not configured yet. Add SUPABASE_URL and SUPABASE_ANON_KEY in Secrets, and enable the Phone Auth provider in Supabase Dashboard.',
         });
       }
 
@@ -1177,102 +565,70 @@ export async function createExpressApp(options?: {
         });
       }
 
-      const basicAuth = Buffer.from(`${cfg.accountSid}:${cfg.authToken}`).toString('base64');
+      const existingProf = await findProfileByMobile(e164Phone);
+      const isNewUser = !existingProf;
 
-      if (cfg.mode === 'verify') {
-        const twilioRes = await fetch(
-          `https://verify.twilio.com/v2/Services/${encodeURIComponent(cfg.verifyServiceSid)}/Verifications`,
-          {
-            method: 'POST',
-            headers: {
-              Authorization: `Basic ${basicAuth}`,
-              'Content-Type': 'application/x-www-form-urlencoded',
-            },
-            body: new URLSearchParams({
-              To: e164Phone,
-              Channel: 'sms',
-            }).toString(),
-          }
-        );
+      const supaRes = await fetch(`${cfg.supabaseUrl}/auth/v1/otp`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          apikey: cfg.anonKey,
+          Authorization: `Bearer ${cfg.anonKey}`,
+        },
+        body: JSON.stringify({
+          phone: e164Phone,
+          create_user: true,
+        }),
+      });
 
-        const twilioJson = (await twilioRes.json().catch(() => ({}))) as {
-          status?: string;
-          message?: string;
-        };
-
-        if (!twilioRes.ok) {
-          console.error('Twilio Verify send error:', twilioRes.status, twilioJson.message);
-          return res.status(502).json({
-            error: twilioJson.message || 'Twilio could not send the verification SMS. Please check the mobile number.',
-          });
-        }
-
-        return res.json({
-          ok: true,
-          mode: 'verify',
-          maskedPhone: maskMobileNumber(e164Phone),
-          expiresInSeconds: 300,
-        });
-      }
-
-      // Twilio Programmable Messaging SMS mode
-      const otpCode = String(crypto.randomInt(100000, 1000000));
-      const challengeToken = signOtpChallenge(e164Phone, otpCode);
-      const twilioRes = await fetch(
-        `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(cfg.accountSid)}/Messages.json`,
-        {
-          method: 'POST',
-          headers: {
-            Authorization: `Basic ${basicAuth}`,
-            'Content-Type': 'application/x-www-form-urlencoded',
-          },
-          body: new URLSearchParams({
-            To: e164Phone,
-            From: cfg.fromNumber,
-            Body: `Your RideMitra login verification OTP is ${otpCode}. It expires in 5 minutes.`,
-          }).toString(),
-        }
-      );
-
-      const twilioJson = (await twilioRes.json().catch(() => ({}))) as {
-        sid?: string;
+      const supaJson = (await supaRes.json().catch(() => ({}))) as {
+        msg?: string;
         message?: string;
+        error_description?: string;
+        error_code?: string;
       };
 
-      if (!twilioRes.ok || !twilioJson.sid) {
-        console.error('Twilio SMS send error:', twilioRes.status, twilioJson.message);
-        return res.status(502).json({
-          error: twilioJson.message || 'Twilio could not deliver the SMS OTP. Please verify your number.',
+      if (!supaRes.ok) {
+        console.error('Supabase Auth send-otp error:', supaRes.status, supaJson);
+        return res.status(supaRes.status >= 400 && supaRes.status < 500 ? 400 : 502).json({
+          error: formatSupabaseAuthError(
+            supaJson,
+            'Supabase Auth could not send the SMS OTP. Please verify your Phone provider configuration.'
+          ),
         });
       }
 
       return res.json({
         ok: true,
-        mode: 'sms',
+        mode: 'supabase',
         maskedPhone: maskMobileNumber(e164Phone),
-        challengeToken,
+        isNewUser,
         expiresInSeconds: 300,
       });
     } catch (err) {
-      console.error('Mobile send-otp error:', err);
+      console.error('Supabase Mobile send-otp error:', err);
       res.status(500).json({ error: 'Failed to send mobile verification OTP.' });
     }
   });
 
   app.post('/api/auth/mobile/verify-otp', rateLimit(12, 60000), async (req, res) => {
     try {
-      const cfg = getTwilioConfig();
+      const cfg = getSupabaseAuthConfig();
       if (!cfg.configured) {
         return res.status(503).json({
-          error: 'Twilio Mobile OTP is not configured on the server.',
+          error:
+            'Supabase Auth Mobile OTP is not configured on the server. Set SUPABASE_URL and SUPABASE_ANON_KEY in Secrets.',
         });
       }
 
-      const { phone, otp, fullName, challengeToken } = (req.body || {}) as {
+      const { phone, otp, fullName, dateOfBirth, address, gender, city } = (req.body || {}) as {
         phone?: string;
         otp?: string;
         fullName?: string;
-        challengeToken?: string;
+        dateOfBirth?: string;
+        address?: string;
+        gender?: string;
+        city?: string;
       };
 
       const e164Phone = normalizeMobileE164(phone || '');
@@ -1284,62 +640,91 @@ export async function createExpressApp(options?: {
         return res.status(400).json({ error: 'Please enter the numeric OTP code sent to your mobile.' });
       }
 
-      if (cfg.mode === 'verify') {
-        const basicAuth = Buffer.from(`${cfg.accountSid}:${cfg.authToken}`).toString('base64');
-        const checkRes = await fetch(
-          `https://verify.twilio.com/v2/Services/${encodeURIComponent(cfg.verifyServiceSid)}/VerificationCheck`,
-          {
-            method: 'POST',
-            headers: {
-              Authorization: `Basic ${basicAuth}`,
-              'Content-Type': 'application/x-www-form-urlencoded',
-            },
-            body: new URLSearchParams({
-              To: e164Phone,
-              Code: cleanOtp,
-            }).toString(),
-          }
-        );
+      const cleanCity = (city || '').trim().slice(0, 80) || 'Hyderabad';
+      const preCheckProf = await findProfileByMobile(e164Phone);
+      const regValidation = validateRegistrationDetails({
+        fullName,
+        dateOfBirth,
+        address,
+        gender,
+      });
 
-        const checkJson = (await checkRes.json().catch(() => ({}))) as {
-          status?: string;
-          valid?: boolean;
-          message?: string;
-        };
-
-        if (!checkRes.ok || (checkJson.status !== 'approved' && checkJson.valid !== true)) {
-          return res.status(401).json({
-            error: checkJson.message || 'Invalid or expired OTP code. Please try again.',
-          });
-        }
-      } else {
-        const check = verifyOtpChallenge(challengeToken || '', e164Phone, cleanOtp);
-        if (!check.valid) {
-          return res.status(401).json({ error: check.reason || 'Invalid or expired OTP code.' });
-        }
+      // Validate new-user registration fields BEFORE consuming the one-time Supabase SMS OTP
+      if (!preCheckProf && !regValidation.ok) {
+        return res.status(400).json({
+          error: regValidation.error,
+          requiresRegistration: true,
+        });
       }
 
-      const mobileUid = `mobile-${e164Phone.replace(/\+/g, '')}`;
-      const local10 = e164Phone.startsWith('+91') ? e164Phone.slice(3) : e164Phone;
-      const phoneCandidates = Array.from(
-        new Set([e164Phone, local10, `+91 ${local10}`, `+91-${local10}`, `0${local10}`])
-      );
-      const cleanName = (fullName || '').trim();
+      const verifyRes = await fetch(`${cfg.supabaseUrl}/auth/v1/verify`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          apikey: cfg.anonKey,
+          Authorization: `Bearer ${cfg.anonKey}`,
+        },
+        body: JSON.stringify({
+          type: 'sms',
+          phone: e164Phone,
+          token: cleanOtp,
+        }),
+      });
+
+      const verifyJson = (await verifyRes.json().catch(() => ({}))) as {
+        access_token?: string;
+        user?: { id?: string; phone?: string };
+        msg?: string;
+        message?: string;
+        error_description?: string;
+        error_code?: string;
+      };
+
+      if (!verifyRes.ok || !verifyJson.user?.id) {
+        return res.status(401).json({
+          error: formatSupabaseAuthError(
+            verifyJson,
+            'Invalid or expired Supabase OTP code. Please try again.'
+          ),
+        });
+      }
+
+      const supabaseUserId = verifyJson.user.id;
+      const supabaseUid = `supabase-${supabaseUserId}`;
       const syntheticEmail = `mobile_${e164Phone.replace(/\+/g, '')}@mobile.ridemitra.local`;
       const encEmail = encryptCredentialField(syntheticEmail);
       const encPhone = encryptCredentialField(e164Phone);
 
-      const profileId = await db.transaction(async (tx) => {
-        let [existingProf] = await tx.select().from(profiles).where(eq(profiles.uid, mobileUid));
-        if (!existingProf) {
-          [existingProf] = await tx
-            .select()
-            .from(profiles)
-            .where(inArray(profiles.phone, phoneCandidates))
-            .limit(1);
+      // Best-effort sync of user registration metadata into Supabase Auth user_metadata
+      if (verifyJson.access_token && (regValidation.cleanName || regValidation.cleanDob || regValidation.cleanAddress || regValidation.cleanGender)) {
+        try {
+          await fetch(`${cfg.supabaseUrl}/auth/v1/user`, {
+            method: 'PUT',
+            headers: {
+              'Content-Type': 'application/json',
+              apikey: cfg.anonKey,
+              Authorization: `Bearer ${verifyJson.access_token}`,
+            },
+            body: JSON.stringify({
+              data: {
+                ...(regValidation.cleanName ? { full_name: regValidation.cleanName } : {}),
+                ...(regValidation.cleanDob ? { date_of_birth: regValidation.cleanDob } : {}),
+                ...(regValidation.cleanAddress ? { address: regValidation.cleanAddress } : {}),
+                ...(regValidation.cleanGender ? { gender: regValidation.cleanGender } : {}),
+                city: cleanCity,
+              },
+            }),
+          });
+        } catch {
+          // Non-fatal: RideMitra PostgreSQL remains authoritative for profile records
         }
+      }
+
+      const { profileId, isNewUser } = await db.transaction(async (tx) => {
+        const existingProf = await findProfileByMobile(e164Phone, tx, supabaseUserId);
 
         let profId: string;
+        const createdNew = !existingProf;
         if (existingProf) {
           await tx
             .update(profiles)
@@ -1349,7 +734,11 @@ export async function createExpressApp(options?: {
               fullName:
                 existingProf.fullName && !existingProf.fullName.startsWith('RideMitra Rider')
                   ? existingProf.fullName
-                  : cleanName || existingProf.fullName || `RideMitra Rider ${e164Phone.slice(-4)}`,
+                  : regValidation.cleanName || existingProf.fullName,
+              dateOfBirth: existingProf.dateOfBirth || regValidation.cleanDob || '',
+              address: existingProf.address || regValidation.cleanAddress || '',
+              gender: existingProf.gender || regValidation.cleanGender || '',
+              city: existingProf.city || cleanCity,
               updatedAt: new Date(),
             })
             .where(eq(profiles.id, existingProf.id));
@@ -1358,13 +747,16 @@ export async function createExpressApp(options?: {
           const [created] = await tx
             .insert(profiles)
             .values({
-              uid: mobileUid,
-              fullName: cleanName || `RideMitra Rider ${e164Phone.slice(-4)}`,
+              uid: supabaseUid,
+              fullName: regValidation.cleanName,
               email: syntheticEmail,
               encryptedEmail: encEmail,
               encryptedUsername: encPhone,
               phone: e164Phone,
-              city: 'Hyderabad',
+              dateOfBirth: regValidation.cleanDob,
+              address: regValidation.cleanAddress,
+              gender: regValidation.cleanGender,
+              city: cleanCity,
               state: 'Telangana',
               mobileVerified: true,
               emailVerified: false,
@@ -1375,18 +767,27 @@ export async function createExpressApp(options?: {
         }
 
         await tx
+          .insert(passengerProfiles)
+          .values({ profileId: profId, preferredCity: cleanCity })
+          .onConflictDoNothing();
+
+        await tx
           .insert(userRoles)
           .values({ profileId: profId, role: 'passenger' })
           .onConflictDoNothing();
 
-        if (isConfiguredAdminEmail(existingProf?.email || syntheticEmail)) {
+        const configuredAdminPhone = normalizeMobileE164(process.env.ADMIN_PHONE || '');
+        if (
+          isConfiguredAdminEmail(existingProf?.email || syntheticEmail) ||
+          (configuredAdminPhone && configuredAdminPhone === e164Phone)
+        ) {
           await tx
             .insert(userRoles)
             .values({ profileId: profId, role: 'super_admin' })
             .onConflictDoNothing();
         }
 
-        return profId;
+        return { profileId: profId, isNewUser: createdNew };
       });
 
       const authUser = await loadAuthUserByProfileId(profileId);
@@ -1404,15 +805,26 @@ export async function createExpressApp(options?: {
         actorProfileId: authUser.profileId,
         actorEmail: authUser.email,
         actorRole: authUser.roles.includes('super_admin') ? 'super_admin' : 'passenger',
-        action: 'USER_MOBILE_OTP_LOGIN',
+        action: isNewUser ? 'USER_SUPABASE_OTP_REGISTERED' : 'USER_SUPABASE_OTP_LOGIN',
         entityType: 'profiles',
         entityId: authUser.profileId,
-        details: { phone: maskMobileNumber(e164Phone), mode: cfg.mode },
+        details: {
+          phone: maskMobileNumber(e164Phone),
+          provider: 'supabase_auth',
+          supabaseUserId,
+          isNewUser,
+        },
       });
 
-      res.json({ token, user: authUser });
+      const redirectTo = authUser.roles.includes('super_admin')
+        ? 'admin'
+        : authUser.roles.includes('driver')
+        ? 'driver'
+        : 'passenger';
+
+      res.json({ token, user: authUser, isNewUser, redirectTo });
     } catch (err) {
-      console.error('Mobile verify-otp error:', err);
+      console.error('Supabase Mobile verify-otp error:', err);
       res.status(500).json({ error: 'OTP verification failed. Please try again.' });
     }
   });
@@ -1458,6 +870,9 @@ export async function createExpressApp(options?: {
       const {
         fullName,
         phone,
+        dateOfBirth,
+        address,
+        gender,
         city,
         state,
         bio,
@@ -1470,8 +885,12 @@ export async function createExpressApp(options?: {
         updatedAt: new Date(),
       };
 
-      if (typeof fullName === 'string' && fullName.trim().length >= 2) {
-        updates.fullName = fullName.trim().slice(0, 120);
+      if (typeof fullName === 'string') {
+        const cleanedName = fullName.trim();
+        if (cleanedName.length < 2) {
+          return res.status(400).json({ error: 'Full name must be at least 2 characters.' });
+        }
+        updates.fullName = cleanedName.slice(0, 120);
       }
       if (typeof phone === 'string') {
         const cleaned = phone.trim();
@@ -1479,6 +898,40 @@ export async function createExpressApp(options?: {
           return res.status(400).json({ error: 'Please enter a valid Indian mobile number.' });
         }
         updates.phone = cleaned;
+      }
+      if (typeof dateOfBirth === 'string' && dateOfBirth.trim()) {
+        const dobStr = dateOfBirth.trim();
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(dobStr)) {
+          return res.status(400).json({ error: 'Date of birth must be in YYYY-MM-DD format.' });
+        }
+        const dobDate = new Date(`${dobStr}T00:00:00Z`);
+        if (Number.isNaN(dobDate.getTime()) || dobDate.toISOString().slice(0, 10) !== dobStr) {
+          return res.status(400).json({ error: 'Please enter a valid calendar date of birth.' });
+        }
+        const now = new Date();
+        let age = now.getUTCFullYear() - dobDate.getUTCFullYear();
+        const m = now.getUTCMonth() - dobDate.getUTCMonth();
+        if (m < 0 || (m === 0 && now.getUTCDate() < dobDate.getUTCDate())) {
+          age -= 1;
+        }
+        if (dobDate > now || age < 13 || age > 110) {
+          return res.status(400).json({ error: 'Date of birth must belong to a user aged between 13 and 110 years.' });
+        }
+        updates.dateOfBirth = dobStr;
+      }
+      if (typeof address === 'string') {
+        const cleanedAddr = address.trim();
+        if (cleanedAddr && cleanedAddr.length < 4) {
+          return res.status(400).json({ error: 'Address must be at least 4 characters.' });
+        }
+        updates.address = cleanedAddr.slice(0, 300);
+      }
+      if (typeof gender === 'string' && gender.trim()) {
+        const g = gender.trim().toLowerCase();
+        if (!ALLOWED_GENDERS.has(g)) {
+          return res.status(400).json({ error: 'Invalid gender selection.' });
+        }
+        updates.gender = g;
       }
       if (typeof city === 'string' && city.trim()) updates.city = city.trim().slice(0, 80);
       if (typeof state === 'string' && state.trim()) updates.state = state.trim().slice(0, 80);
@@ -1498,6 +951,33 @@ export async function createExpressApp(options?: {
         .set(updates)
         .where(eq(profiles.id, ctx.profileId))
         .returning();
+
+      // Best-effort sync to Supabase Auth user_metadata when Service Role key is configured
+      const supaCfg = getSupabaseAuthConfig();
+      if (supaCfg.supabaseUrl && supaCfg.serviceRoleKey && ctx.uid.startsWith('supabase-')) {
+        const supabaseUserId = ctx.uid.slice('supabase-'.length);
+        try {
+          await fetch(`${supaCfg.supabaseUrl}/auth/v1/admin/users/${encodeURIComponent(supabaseUserId)}`, {
+            method: 'PUT',
+            headers: {
+              'Content-Type': 'application/json',
+              apikey: supaCfg.serviceRoleKey,
+              Authorization: `Bearer ${supaCfg.serviceRoleKey}`,
+            },
+            body: JSON.stringify({
+              user_metadata: {
+                full_name: updated.fullName,
+                date_of_birth: updated.dateOfBirth || '',
+                address: updated.address || '',
+                gender: updated.gender || '',
+                city: updated.city || 'Hyderabad',
+              },
+            }),
+          });
+        } catch {
+          // Non-fatal: PostgreSQL profiles remains authoritative
+        }
+      }
 
       res.json({ profile: updated });
     } catch (err) {
