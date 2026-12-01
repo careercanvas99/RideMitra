@@ -155,7 +155,11 @@ export interface PaytmDetails {
   mid: string;
   checksumVerified: boolean;
   mode: string;
+  paymentUrl?: string;
+  oauthVerified?: boolean;
 }
+
+export type PayuDetails = PaytmDetails;
 
 export interface TripwisePaymentEntry {
   bookingId: string;
@@ -173,6 +177,7 @@ export interface TripwisePaymentEntry {
   commissionStatus: string;
   verifiedServerSide: boolean;
   paytmDetails: PaytmDetails;
+  payuDetails?: PayuDetails;
   createdAt: string;
 }
 
