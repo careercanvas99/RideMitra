@@ -481,7 +481,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             status: res.status,
             code: typeof data.code === 'string' ? data.code : undefined,
             email: typeof data.email === 'string' ? data.email : input.email,
-            error: extractErrorMessage(data.error, 'Sign-in failed.'),
+            error: extractErrorMessage(
+              data.error,
+              res.status >= 500
+                ? 'Authentication service is temporarily unavailable. Please try again.'
+                : 'Sign-in failed. Please verify your email and password.'
+            ),
             redirectTo: data.redirectTo,
           };
         }
@@ -490,6 +495,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         if (typeof data.token === 'string' && data.token) tokenRef.current = data.token;
         if (data.user) setUserAccount(data.user);
 
+        if (typeof data.adminCsrfToken === 'string') adminCsrfRef.current = data.adminCsrfToken;
+        if (data.adminUser) {
+          setAdminUser(data.adminUser);
+          setAdminBootstrapped(true);
+        }
+
+        if (data.redirectTo === 'admin' && data.adminUser) {
+          await refreshProfile();
+          showToast('Signed in to Administrator Console.', 'success');
+          return {
+            ok: true,
+            status: res.status,
+            redirectTo: 'admin',
+          };
+        }
+
         if (data.verified) {
           await refreshProfile();
           showToast('Signed in successfully.', 'success');
@@ -497,7 +518,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             ok: true,
             status: res.status,
             aadhaarStatus: data.aadhaarStatus,
-            redirectTo: 'dashboard',
+            redirectTo: data.adminUser ? 'admin' : 'dashboard',
           };
         }
 
@@ -868,14 +889,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           return {
             ok: false,
             status: res.status,
-            error: extractErrorMessage(data.error, 'Administrator sign-in failed.'),
+            error: extractErrorMessage(
+              data.error,
+              res.status >= 500
+                ? 'Administrator authentication service is temporarily unavailable. Please try again.'
+                : 'Invalid administrator credentials.'
+            ),
           };
         }
+        setAdminBootstrapped(true);
         setAdminUser(data.adminUser);
         if (typeof data.csrfToken === 'string') adminCsrfRef.current = data.csrfToken;
         await refreshProfile();
         showToast('Signed in to Administrator Console.', 'success');
-        return { ok: true };
+        return { ok: true, redirectTo: 'admin' };
       } catch {
         return { ok: false, error: 'Network error signing in.' };
       }

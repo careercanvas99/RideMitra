@@ -22,16 +22,15 @@ export function ComplianceAdminPage({
     roles,
     adminUser,
     adminBootstrapped,
+    loading,
     bootstrapAdmin,
     loginAdmin,
   } = useAuth();
 
   const isSuperAdmin = Array.isArray(roles) && roles.includes('super_admin');
 
-  // Auth form states
-  const [authTab, setAuthTab] = useState<'login' | 'bootstrap'>(
-    adminBootstrapped ? 'login' : 'bootstrap'
-  );
+  // Auth form states (default to 'login' while loading so we never flash First-Run Setup)
+  const [authTab, setAuthTab] = useState<'login' | 'bootstrap'>('login');
   const [email, setEmail] = useState('');
   const [fullName, setFullName] = useState('');
   const [password, setPassword] = useState('');
@@ -41,8 +40,10 @@ export function ComplianceAdminPage({
   const [authError, setAuthError] = useState<string | null>(null);
 
   useEffect(() => {
-    setAuthTab(adminBootstrapped ? 'login' : 'bootstrap');
-  }, [adminBootstrapped]);
+    if (!loading) {
+      setAuthTab(adminBootstrapped ? 'login' : 'bootstrap');
+    }
+  }, [adminBootstrapped, loading]);
 
   const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -55,7 +56,9 @@ export function ComplianceAdminPage({
     setAuthSubmitting(false);
     if (!res.ok) {
       setAuthError(res.error || 'Administrator login failed.');
+      return;
     }
+    onNavigate('admin', requestedTab || 'dashboard');
   };
 
   const handleBootstrapSubmit = async (e: React.FormEvent) => {
@@ -80,12 +83,25 @@ export function ComplianceAdminPage({
     setAuthSubmitting(false);
     if (!res.ok) {
       setAuthError(res.error || 'Could not create initial administrator account.');
+      return;
     }
+    onNavigate('admin', requestedTab || 'dashboard');
   };
 
   // Once signed in as an admin or super_admin, render the full Admin Console with Navigation Menu Bar
   if (adminUser || isSuperAdmin) {
     return <AdminDashboard onNavigate={onNavigate} requestedTab={requestedTab} />;
+  }
+
+  if (loading) {
+    return (
+      <div className="min-h-[calc(100vh-140px)] bg-white py-12 px-4 sm:px-6 flex items-center justify-center">
+        <div className="w-full max-w-md bg-white border border-slate-200 rounded-2xl p-8 text-center space-y-3">
+          <Loader2 className="w-7 h-7 text-blue-600 animate-spin mx-auto" />
+          <p className="text-sm font-medium text-slate-600">Checking administrator session...</p>
+        </div>
+      </div>
+    );
   }
 
   // Unauthenticated Admin Login / First-Run Setup View

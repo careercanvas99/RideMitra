@@ -44,12 +44,12 @@ export function Navbar({ currentPage, currentAdminTab, onNavigate }: NavbarProps
             type="button"
             onClick={() => onNavigate('home')}
             aria-label="RideMitra Home"
-            className="shrink-0 flex items-center cursor-pointer focus-visible:outline-2 focus-visible:outline-blue-600 rounded-lg overflow-hidden h-12 w-44 sm:w-48 bg-white"
+            className="shrink-0 flex items-center cursor-pointer focus-visible:outline-2 focus-visible:outline-blue-600 rounded-lg overflow-hidden h-12 w-40 sm:w-44 bg-white"
           >
             <img
-              src="/assets/aistudio/Gemini_Generated_Image_u2okrnu2okrnu2ok_9c4a15cb.png"
-              alt="RideMitra — Share Journeys, Save Costs, Go Green"
-              className="w-full h-full object-cover object-center scale-[1.28] mix-blend-multiply"
+              src="/assets/aistudio/Gemini_Generated_Image_8vvvwg8vvvwg8vvv_15bf78bf.png"
+              alt="RideMitra — Share Your Ride. Share Your Journey."
+              className="w-full h-full object-contain object-left mix-blend-multiply"
             />
           </button>
 

@@ -59,7 +59,7 @@ const INDIAN_STATES = [
 ];
 
 export function LoginPage({ onNavigate }: { onNavigate: (page: AppPage) => void }) {
-  const { userAccount, loginWithPassword } = useAuth();
+  const { userAccount, adminUser, loginWithPassword } = useAuth();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -69,14 +69,20 @@ export function LoginPage({ onNavigate }: { onNavigate: (page: AppPage) => void 
   const [accountNotFound, setAccountNotFound] = useState(false);
 
   useEffect(() => {
+    if (adminUser && !userAccount) {
+      onNavigate('admin');
+      return;
+    }
     if (userAccount) {
       if (userAccount.aadhaarStatus !== 'VERIFIED') {
         onNavigate('aadhaar-verify');
+      } else if (adminUser) {
+        onNavigate('admin');
       } else {
         onNavigate('dashboard');
       }
     }
-  }, [onNavigate, userAccount]);
+  }, [adminUser, onNavigate, userAccount]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -92,7 +98,9 @@ export function LoginPage({ onNavigate }: { onNavigate: (page: AppPage) => void 
     setSubmitting(false);
 
     if (res.ok) {
-      if (res.redirectTo === 'dashboard') {
+      if (res.redirectTo === 'admin') {
+        onNavigate('admin');
+      } else if (res.redirectTo === 'dashboard') {
         onNavigate('dashboard');
       } else {
         onNavigate('aadhaar-verify');
@@ -113,11 +121,11 @@ export function LoginPage({ onNavigate }: { onNavigate: (page: AppPage) => void 
     <div className="min-h-[calc(100vh-140px)] bg-white py-10 px-4 sm:px-6 flex items-center justify-center">
       <div className="w-full max-w-md bg-white border border-slate-200 rounded-2xl p-6 sm:p-8 space-y-6">
         <div className="space-y-2 text-center">
-          <div className="w-44 h-11 mx-auto overflow-hidden rounded-lg bg-white">
+          <div className="w-48 h-14 mx-auto overflow-hidden rounded-lg bg-white flex items-center justify-center">
             <img
-              src="/assets/aistudio/Gemini_Generated_Image_u2okrnu2okrnu2ok_9c4a15cb.png"
-              alt="RideMitra"
-              className="w-full h-full object-cover object-center scale-[1.28]"
+              src="/assets/aistudio/Gemini_Generated_Image_8vvvwg8vvvwg8vvv_15bf78bf.png"
+              alt="RideMitra — Share Your Ride. Share Your Journey."
+              className="w-full h-full object-contain object-center"
             />
           </div>
           <h1 className="text-2xl font-bold text-slate-900">Sign in to your account</h1>
@@ -230,9 +238,9 @@ export function LoginPage({ onNavigate }: { onNavigate: (page: AppPage) => void 
           </button>
         </form>
 
-        <div className="pt-4 border-t border-slate-200 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-600">
-          <div>
-            New user?{' '}
+        <div className="pt-4 border-t border-slate-200 space-y-3 text-xs text-slate-600">
+          <div className="flex items-center justify-between gap-2">
+            <span>New user?</span>
             <button
               type="button"
               onClick={() => onNavigate('register')}
@@ -244,9 +252,10 @@ export function LoginPage({ onNavigate }: { onNavigate: (page: AppPage) => void 
           <button
             type="button"
             onClick={() => onNavigate('admin-login')}
-            className="text-slate-600 hover:text-slate-900 font-medium underline cursor-pointer"
+            className="w-full h-10 rounded-xl border border-slate-300 bg-slate-50 hover:bg-slate-100 text-slate-800 font-semibold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
           >
-            Administrator Login
+            <ShieldCheck className="w-4 h-4 text-blue-600" />
+            Administrator / Team Staff Login
           </button>
         </div>
       </div>

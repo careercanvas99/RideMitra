@@ -150,12 +150,12 @@ function AppShell({
               type="button"
               onClick={() => navigate('home')}
               aria-label="RideMitra Home"
-              className="inline-flex items-center rounded-xl bg-white overflow-hidden h-11 w-44 cursor-pointer"
+              className="inline-flex items-center rounded-xl bg-white overflow-hidden h-12 w-44 px-2 py-1 cursor-pointer"
             >
               <img
-                src="/assets/aistudio/Gemini_Generated_Image_u2okrnu2okrnu2ok_9c4a15cb.png"
-                alt="RideMitra"
-                className="w-full h-full object-cover object-center scale-[1.28]"
+                src="/assets/aistudio/Gemini_Generated_Image_8vvvwg8vvvwg8vvv_15bf78bf.png"
+                alt="RideMitra — Share Your Ride. Share Your Journey."
+                className="w-full h-full object-contain object-center"
               />
             </button>
             <p className="text-slate-400 leading-relaxed">

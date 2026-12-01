@@ -933,8 +933,34 @@ export async function createExpressApp(options?: {
     }
   });
 
-  // Login (Email ID as username + Argon2id password + Remember Me + Mandatory Aadhaar gate)
-  app.post('/api/auth/login', rateLimit(10, 60000), async (req, res) => {
+  async function safeWriteLoginAudit(params: Parameters<typeof writeAuditLog>[0]) {
+    try {
+      await writeAuditLog(params);
+    } catch (auditErr) {
+      console.warn('Login audit log warning:', auditErr instanceof Error ? auditErr.message : auditErr);
+    }
+  }
+
+  async function runDbWithTransientRetry<T>(fn: () => Promise<T>): Promise<T> {
+    try {
+      return await fn();
+    } catch (err: any) {
+      const msg = String(err?.message || '').toLowerCase();
+      const code = String(err?.code || '');
+      const isTransient =
+        code === 'ECONNRESET' ||
+        code === 'ETIMEDOUT' ||
+        code === '57P01' ||
+        msg.includes('connection terminated') ||
+        msg.includes('econnreset') ||
+        msg.includes('socket');
+      if (!isTransient) throw err;
+      return await fn();
+    }
+  }
+
+  // Login (Email ID as username + Argon2id password + Remember Me + Mandatory Aadhaar gate + Admin/Team Staff support)
+  app.post('/api/auth/login', rateLimit(20, 60000), async (req, res) => {
     try {
       const { email, password, rememberMe } = (req.body || {}) as {
         email?: string;
@@ -950,7 +976,110 @@ export async function createExpressApp(options?: {
         return res.status(400).json({ error: 'Please enter your password.' });
       }
 
-      const [usr] = await db.select().from(users).where(eq(users.email, cleanEmail)).limit(1);
+      try {
+        await ensureEnvAdminUserIfConfigured();
+      } catch (envAdmErr) {
+        console.warn('ensureEnvAdminUserIfConfigured warning:', envAdmErr instanceof Error ? envAdmErr.message : envAdmErr);
+      }
+
+      const [usr, adm] = await runDbWithTransientRetry(async () => {
+        const [u] = await db.select().from(users).where(eq(users.email, cleanEmail)).limit(1);
+        const [a] = await db.select().from(adminUsers).where(eq(adminUsers.email, cleanEmail)).limit(1);
+        return [u, a] as const;
+      });
+
+      if (!usr && !adm) {
+        return res.status(404).json({
+          code: 'ACCOUNT_NOT_FOUND',
+          error: 'Your account is not registered. Please create a new account.',
+        });
+      }
+
+      // Admin-only account (e.g., team role staff or admin without a regular user row)
+      if (!usr && adm) {
+        if (!adm.isActive) {
+          return res.status(403).json({ error: 'This administrator account has been deactivated.' });
+        }
+        if (adm.lockedUntil && adm.lockedUntil > new Date()) {
+          return res.status(423).json({
+            error: 'Administrator account temporarily locked due to repeated failed sign-in attempts.',
+          });
+        }
+        const okAdmin = await verifyPasswordArgon2id(adm.passwordHash, password);
+        if (!okAdmin) {
+          const nextAttempts = adm.failedLoginAttempts + 1;
+          await db
+            .update(adminUsers)
+            .set({
+              failedLoginAttempts: nextAttempts,
+              lockedUntil: nextAttempts >= 5 ? new Date(Date.now() + 15 * 60 * 1000) : null,
+            })
+            .where(eq(adminUsers.id, adm.id));
+          await safeWriteLoginAudit({
+            adminUserId: adm.id,
+            actorEmail: adm.email,
+            actorRole: adm.role,
+            action: 'ADMIN_LOGIN_FAILED',
+            entityType: 'admin_users',
+            entityId: adm.id,
+            ipAddress: req.ip || '',
+          });
+          return res.status(401).json({
+            error: 'Invalid email or password. Please check your credentials and try again.',
+          });
+        }
+
+        await db
+          .update(adminUsers)
+          .set({ failedLoginAttempts: 0, lockedUntil: null, lastLoginAt: new Date() })
+          .where(eq(adminUsers.id, adm.id));
+
+        const rawAdminSession = generateRandomToken(32);
+        const rawAdminCsrf = generateRandomToken(24);
+        const ttlMs = 8 * 3600 * 1000;
+        await db.insert(userSessions).values({
+          adminUserId: adm.id,
+          sessionType: 'admin',
+          sessionTokenHash: hashSecretToken(rawAdminSession),
+          csrfTokenHash: hashSecretToken(rawAdminCsrf),
+          rememberMe: false,
+          ipAddress: req.ip || '',
+          userAgent: String(req.headers['user-agent'] || '').slice(0, 250),
+          expiresAt: new Date(Date.now() + ttlMs),
+        });
+        setAuthCookie(req, res, ADMIN_SESSION_COOKIE, rawAdminSession, ttlMs);
+
+        await safeWriteLoginAudit({
+          adminUserId: adm.id,
+          actorEmail: adm.email,
+          actorRole: adm.role,
+          action: 'ADMIN_LOGIN_SUCCESS',
+          entityType: 'admin_users',
+          entityId: adm.id,
+          ipAddress: req.ip || '',
+        });
+
+        const { roleName, permissions } = await resolveAdminPermissionsAndRole(adm);
+        return res.json({
+          ok: true,
+          authenticated: true,
+          verified: true,
+          redirectTo: 'admin',
+          adminUser: {
+            id: adm.id,
+            email: adm.email,
+            fullName: adm.fullName,
+            role: adm.role,
+            roleName,
+            teamRoleId: adm.teamRoleId || null,
+            permissions,
+            department: adm.department || 'Platform Administration',
+            phone: adm.phone || '',
+          },
+          adminCsrfToken: rawAdminCsrf,
+        });
+      }
+
       if (!usr) {
         return res.status(404).json({
           code: 'ACCOUNT_NOT_FOUND',
@@ -974,6 +1103,59 @@ export async function createExpressApp(options?: {
 
       const validPassword = await verifyPasswordArgon2id(usr.passwordHash, password);
       if (!validPassword) {
+        // Fallback: if an active admin account shares this email and the password matches adminUsers.passwordHash, allow admin session sign-in
+        if (adm && adm.isActive && (!adm.lockedUntil || adm.lockedUntil <= new Date())) {
+          const validAdmPwd = await verifyPasswordArgon2id(adm.passwordHash, password);
+          if (validAdmPwd) {
+            await db
+              .update(adminUsers)
+              .set({ failedLoginAttempts: 0, lockedUntil: null, lastLoginAt: new Date() })
+              .where(eq(adminUsers.id, adm.id));
+            const rawAdminSession = generateRandomToken(32);
+            const rawAdminCsrf = generateRandomToken(24);
+            const ttlMs = 8 * 3600 * 1000;
+            await db.insert(userSessions).values({
+              adminUserId: adm.id,
+              sessionType: 'admin',
+              sessionTokenHash: hashSecretToken(rawAdminSession),
+              csrfTokenHash: hashSecretToken(rawAdminCsrf),
+              rememberMe: false,
+              ipAddress: req.ip || '',
+              userAgent: String(req.headers['user-agent'] || '').slice(0, 250),
+              expiresAt: new Date(Date.now() + ttlMs),
+            });
+            setAuthCookie(req, res, ADMIN_SESSION_COOKIE, rawAdminSession, ttlMs);
+            const { roleName, permissions } = await resolveAdminPermissionsAndRole(adm);
+            await safeWriteLoginAudit({
+              adminUserId: adm.id,
+              actorEmail: adm.email,
+              actorRole: adm.role,
+              action: 'ADMIN_LOGIN_SUCCESS',
+              entityType: 'admin_users',
+              entityId: adm.id,
+              ipAddress: req.ip || '',
+            });
+            return res.json({
+              ok: true,
+              authenticated: true,
+              verified: true,
+              redirectTo: 'admin',
+              adminUser: {
+                id: adm.id,
+                email: adm.email,
+                fullName: adm.fullName,
+                role: adm.role,
+                roleName,
+                teamRoleId: adm.teamRoleId || null,
+                permissions,
+                department: adm.department || 'Platform Administration',
+                phone: adm.phone || '',
+              },
+              adminCsrfToken: rawAdminCsrf,
+            });
+          }
+        }
+
         const nextAttempts = usr.failedLoginAttempts + 1;
         const shouldLock = nextAttempts >= 5;
         await db
@@ -984,7 +1166,7 @@ export async function createExpressApp(options?: {
           })
           .where(eq(users.id, usr.id));
 
-        await writeAuditLog({
+        await safeWriteLoginAudit({
           userId: usr.id,
           actorEmail: cleanEmail,
           actorRole: 'user',
@@ -1002,15 +1184,17 @@ export async function createExpressApp(options?: {
       }
 
       // Reset failed attempt counter
-      const [updatedUser] = await db
-        .update(users)
-        .set({
-          failedLoginAttempts: 0,
-          lockedUntil: null,
-          lastLoginAt: new Date(),
-        })
-        .where(eq(users.id, usr.id))
-        .returning();
+      const [updatedUser] = await runDbWithTransientRetry(() =>
+        db
+          .update(users)
+          .set({
+            failedLoginAttempts: 0,
+            lockedUntil: null,
+            lastLoginAt: new Date(),
+          })
+          .where(eq(users.id, usr.id))
+          .returning()
+      );
 
       const session = await createUserCookieSession({
         req,
@@ -1020,20 +1204,79 @@ export async function createExpressApp(options?: {
       });
 
       const verified = updatedUser.aadhaarStatus === 'VERIFIED';
-      const authUser =
-        verified && updatedUser.profileId
-          ? await loadAuthUserByProfileId(updatedUser.profileId)
-          : null;
+      let authUser: Awaited<ReturnType<typeof loadAuthUserByProfileId>> = null;
+      if (verified && updatedUser.profileId) {
+        try {
+          authUser = await loadAuthUserByProfileId(updatedUser.profileId);
+        } catch (profileErr) {
+          console.warn('Login profile load warning:', profileErr instanceof Error ? profileErr.message : profileErr);
+        }
+      }
 
-      await writeAuditLog({
+      // If this user also has an active adminUsers account whose password matches, also issue admin session cookie
+      let signedInAdmin: {
+        id: string;
+        email: string;
+        fullName: string;
+        role: string;
+        roleName: string;
+        teamRoleId: string | null;
+        permissions: string[];
+        department: string;
+        phone: string;
+      } | null = null;
+      let adminCsrfToken: string | null = null;
+
+      if (adm && adm.isActive && (!adm.lockedUntil || adm.lockedUntil <= new Date())) {
+        const matchesAdminPwd = await verifyPasswordArgon2id(adm.passwordHash, password);
+        if (matchesAdminPwd) {
+          try {
+            await db
+              .update(adminUsers)
+              .set({ failedLoginAttempts: 0, lockedUntil: null, lastLoginAt: new Date() })
+              .where(eq(adminUsers.id, adm.id));
+            const rawAdminSession = generateRandomToken(32);
+            const rawAdminCsrf = generateRandomToken(24);
+            const admTtlMs = 8 * 3600 * 1000;
+            await db.insert(userSessions).values({
+              adminUserId: adm.id,
+              sessionType: 'admin',
+              sessionTokenHash: hashSecretToken(rawAdminSession),
+              csrfTokenHash: hashSecretToken(rawAdminCsrf),
+              rememberMe: false,
+              ipAddress: req.ip || '',
+              userAgent: String(req.headers['user-agent'] || '').slice(0, 250),
+              expiresAt: new Date(Date.now() + admTtlMs),
+            });
+            setAuthCookie(req, res, ADMIN_SESSION_COOKIE, rawAdminSession, admTtlMs);
+            const { roleName, permissions } = await resolveAdminPermissionsAndRole(adm);
+            signedInAdmin = {
+              id: adm.id,
+              email: adm.email,
+              fullName: adm.fullName,
+              role: adm.role,
+              roleName,
+              teamRoleId: adm.teamRoleId || null,
+              permissions,
+              department: adm.department || 'Platform Administration',
+              phone: adm.phone || '',
+            };
+            adminCsrfToken = rawAdminCsrf;
+          } catch (admSessErr) {
+            console.warn('Dual admin session warning:', admSessErr instanceof Error ? admSessErr.message : admSessErr);
+          }
+        }
+      }
+
+      await safeWriteLoginAudit({
         userId: updatedUser.id,
         actorProfileId: updatedUser.profileId,
         actorEmail: updatedUser.email,
-        actorRole: 'user',
+        actorRole: signedInAdmin ? signedInAdmin.role : 'user',
         action: verified ? 'USER_LOGIN_SUCCESS' : 'USER_LOGIN_AADHAAR_PENDING',
         entityType: 'users',
         entityId: updatedUser.id,
-        details: { aadhaarStatus: updatedUser.aadhaarStatus },
+        details: { aadhaarStatus: updatedUser.aadhaarStatus, adminSessionIssued: Boolean(signedInAdmin) },
         ipAddress: req.ip || '',
       });
 
@@ -1047,6 +1290,8 @@ export async function createExpressApp(options?: {
         csrfToken: session.csrfToken,
         token: verified ? session.bearerToken : null,
         authUser,
+        adminUser: signedInAdmin,
+        adminCsrfToken,
       });
     } catch (err) {
       console.error('Login error:', err);
@@ -1976,20 +2221,23 @@ export async function createExpressApp(options?: {
     }
   });
 
-  app.post('/api/admin/auth/login', rateLimit(8, 60000), async (req, res) => {
+  app.post('/api/admin/auth/login', rateLimit(20, 60000), async (req, res) => {
     try {
-      await ensureEnvAdminUserIfConfigured();
+      try {
+        await ensureEnvAdminUserIfConfigured();
+      } catch (envAdmErr) {
+        console.warn('ensureEnvAdminUserIfConfigured warning:', envAdmErr instanceof Error ? envAdmErr.message : envAdmErr);
+      }
+
       const { email, password } = (req.body || {}) as { email?: string; password?: string };
       const cleanEmail = normalizeEmailAddress(email || '');
       if (!cleanEmail || !password) {
         return res.status(400).json({ error: 'Administrator email and password are required.' });
       }
 
-      const [adm] = await db
-        .select()
-        .from(adminUsers)
-        .where(eq(adminUsers.email, cleanEmail))
-        .limit(1);
+      const [adm] = await runDbWithTransientRetry(() =>
+        db.select().from(adminUsers).where(eq(adminUsers.email, cleanEmail)).limit(1)
+      );
 
       if (!adm || !adm.isActive) {
         return res.status(401).json({ error: 'Invalid administrator credentials.' });
@@ -2010,7 +2258,7 @@ export async function createExpressApp(options?: {
             lockedUntil: nextAttempts >= 5 ? new Date(Date.now() + 15 * 60 * 1000) : null,
           })
           .where(eq(adminUsers.id, adm.id));
-        await writeAuditLog({
+        await safeWriteLoginAudit({
           adminUserId: adm.id,
           actorEmail: adm.email,
           actorRole: adm.role,
@@ -2022,27 +2270,31 @@ export async function createExpressApp(options?: {
         return res.status(401).json({ error: 'Invalid administrator credentials.' });
       }
 
-      await db
-        .update(adminUsers)
-        .set({ failedLoginAttempts: 0, lockedUntil: null, lastLoginAt: new Date() })
-        .where(eq(adminUsers.id, adm.id));
+      await runDbWithTransientRetry(() =>
+        db
+          .update(adminUsers)
+          .set({ failedLoginAttempts: 0, lockedUntil: null, lastLoginAt: new Date() })
+          .where(eq(adminUsers.id, adm.id))
+      );
 
       const rawSession = generateRandomToken(32);
       const rawCsrf = generateRandomToken(24);
       const ttlMs = 8 * 3600 * 1000;
-      await db.insert(userSessions).values({
-        adminUserId: adm.id,
-        sessionType: 'admin',
-        sessionTokenHash: hashSecretToken(rawSession),
-        csrfTokenHash: hashSecretToken(rawCsrf),
-        rememberMe: false,
-        ipAddress: req.ip || '',
-        userAgent: String(req.headers['user-agent'] || '').slice(0, 250),
-        expiresAt: new Date(Date.now() + ttlMs),
-      });
+      await runDbWithTransientRetry(() =>
+        db.insert(userSessions).values({
+          adminUserId: adm.id,
+          sessionType: 'admin',
+          sessionTokenHash: hashSecretToken(rawSession),
+          csrfTokenHash: hashSecretToken(rawCsrf),
+          rememberMe: false,
+          ipAddress: req.ip || '',
+          userAgent: String(req.headers['user-agent'] || '').slice(0, 250),
+          expiresAt: new Date(Date.now() + ttlMs),
+        })
+      );
       setAuthCookie(req, res, ADMIN_SESSION_COOKIE, rawSession, ttlMs);
 
-      await writeAuditLog({
+      await safeWriteLoginAudit({
         adminUserId: adm.id,
         actorEmail: adm.email,
         actorRole: adm.role,
