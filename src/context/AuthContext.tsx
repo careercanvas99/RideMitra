@@ -38,6 +38,11 @@ export interface AdminUserSessionInfo {
   email: string;
   fullName: string;
   role: string;
+  roleName?: string;
+  teamRoleId?: string | null;
+  permissions?: string[];
+  department?: string;
+  phone?: string;
 }
 
 export function extractErrorMessage(value: unknown, fallback = 'Something went wrong.'): string {
@@ -321,11 +326,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const authFetch = useCallback(async (url: string, init: RequestInit = {}) => {
     const headers = new Headers(init.headers || {});
-    if (tokenRef.current) {
+    const isAdminUrl = url.startsWith('/api/admin') || url.includes('role=admin');
+    if (tokenRef.current && !isAdminUrl) {
+      headers.set('Authorization', `Bearer ${tokenRef.current}`);
+    } else if (tokenRef.current && !adminCsrfRef.current) {
       headers.set('Authorization', `Bearer ${tokenRef.current}`);
     }
-    if (csrfTokenRef.current) {
-      headers.set('X-CSRF-Token', csrfTokenRef.current);
+    const csrfToUse = isAdminUrl
+      ? adminCsrfRef.current || csrfTokenRef.current
+      : csrfTokenRef.current || adminCsrfRef.current;
+    if (csrfToUse) {
+      headers.set('X-CSRF-Token', csrfToUse);
     }
     headers.set('X-Requested-With', 'XMLHttpRequest');
     if (init.body && !headers.has('Content-Type')) {
@@ -436,6 +447,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (d.authenticated && d.adminUser) {
         setAdminUser(d.adminUser);
         if (typeof d.csrfToken === 'string') adminCsrfRef.current = d.csrfToken;
+        await refreshProfile();
         return d.adminUser as AdminUserSessionInfo;
       }
       setAdminUser(null);
@@ -444,7 +456,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } catch {
       return null;
     }
-  }, []);
+  }, [refreshProfile]);
 
   useEffect(() => {
     Promise.all([refreshSystemStatus(), refreshSession(), refreshAdminAuth()]).finally(() =>
@@ -803,13 +815,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setAdminBootstrapped(true);
         setAdminUser(data.adminUser);
         if (typeof data.csrfToken === 'string') adminCsrfRef.current = data.csrfToken;
+        await refreshProfile();
         showToast('Administrator account created and signed in.', 'success');
         return { ok: true };
       } catch {
         return { ok: false, error: 'Network error creating administrator.' };
       }
     },
-    [showToast]
+    [refreshProfile, showToast]
   );
 
   const loginAdmin = useCallback(
@@ -831,13 +844,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         }
         setAdminUser(data.adminUser);
         if (typeof data.csrfToken === 'string') adminCsrfRef.current = data.csrfToken;
+        await refreshProfile();
         showToast('Signed in to Administrator Console.', 'success');
         return { ok: true };
       } catch {
         return { ok: false, error: 'Network error signing in.' };
       }
     },
-    [showToast]
+    [refreshProfile, showToast]
   );
 
   const logoutAdmin = useCallback(async () => {

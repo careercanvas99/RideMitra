@@ -8,7 +8,7 @@ import { FindRidePage } from './pages/FindRidePage';
 import { OfferRidePage } from './pages/OfferRidePage';
 import { PassengerDashboard } from './pages/PassengerDashboard';
 import { DriverDashboard } from './pages/DriverDashboard';
-import { AdminDashboard } from './pages/AdminDashboard';
+import { AdminDashboard, AdminTab } from './pages/AdminDashboard';
 import { InfoPage } from './pages/InfoPages';
 import {
   ForgotPasswordPage,
@@ -45,6 +45,7 @@ function AppShell({
   });
 
   const [currentPage, setCurrentPage] = useState<AppPage>(initialUrlState.startPage);
+  const [adminRequestedTab, setAdminRequestedTab] = useState<AdminTab>('dashboard');
   const [searchParams, setSearchParams] = useState({
     from: 'Hyderabad',
     to: '',
@@ -61,7 +62,10 @@ function AppShell({
     }
   }, [initialUrlState.resetToken]);
 
-  const navigate = (page: AppPage) => {
+  const navigate = (page: AppPage, adminTab?: AdminTab) => {
+    if (adminTab) {
+      setAdminRequestedTab(adminTab);
+    }
     setCurrentPage(page);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -92,7 +96,7 @@ function AppShell({
         </div>
       )}
 
-      <Navbar currentPage={currentPage} onNavigate={navigate} />
+      <Navbar currentPage={currentPage} currentAdminTab={adminRequestedTab} onNavigate={navigate} />
 
       <main className="flex-1">
         {currentPage === 'home' && (
@@ -120,13 +124,12 @@ function AppShell({
         )}
         {currentPage === 'passenger' && <PassengerDashboard onNavigate={navigate} />}
         {currentPage === 'driver' && <DriverDashboard onNavigate={navigate} />}
-        {currentPage === 'admin' &&
-          (adminUser ? (
-            <ComplianceAdminPage onNavigate={navigate} />
+        {(currentPage === 'admin' || currentPage === 'admin-login') &&
+          (adminUser || isSuperAdmin ? (
+            <AdminDashboard onNavigate={navigate} requestedTab={adminRequestedTab} />
           ) : (
-            <AdminDashboard onNavigate={navigate} />
+            <ComplianceAdminPage onNavigate={navigate} requestedTab={adminRequestedTab} />
           ))}
-        {currentPage === 'admin-login' && <ComplianceAdminPage onNavigate={navigate} />}
         {currentPage === 'login' && <LoginPage onNavigate={navigate} />}
         {currentPage === 'register' && <RegisterPage onNavigate={navigate} />}
         {currentPage === 'forgot-password' && <ForgotPasswordPage onNavigate={navigate} />}
@@ -228,11 +231,11 @@ function AppShell({
                   Administrator Login
                 </button>
               </li>
-              {isSuperAdmin && (
+              {(isSuperAdmin || Boolean(adminUser)) && (
                 <li>
                   <button
                     type="button"
-                    onClick={() => navigate('admin')}
+                    onClick={() => navigate('admin', 'dashboard')}
                     className="text-[#FFB703] hover:text-white font-semibold cursor-pointer"
                   >
                     Super Admin Console

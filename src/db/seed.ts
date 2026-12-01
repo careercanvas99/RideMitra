@@ -21,6 +21,7 @@ import {
   rideStops,
   rides,
   supportTickets,
+  teamRoles,
   tripCommissions,
   userRoles,
   vehicleDocuments,
@@ -257,4 +258,63 @@ export async function runSeedIfEmpty(): Promise<void> {
       },
     ]);
   }
+
+  // 4. Ensure default system & template Team Roles exist
+  await db
+    .insert(teamRoles)
+    .values([
+      {
+        name: 'Super Administrator',
+        slug: 'super_admin',
+        description:
+          'Unrestricted full access across the entire RideMitra platform, compliance, finance, and team role management.',
+        permissions: ['all'],
+        isSystem: true,
+        isActive: true,
+      },
+      {
+        name: 'KYC Compliance Officer',
+        slug: 'compliance_officer',
+        description:
+          'Manage user Aadhaar/Alternative KYC reviews, compliance directory, account status, and permitted CSV exports.',
+        permissions: ['dashboard', 'compliance_kyc', 'users', 'audit'],
+        isSystem: false,
+        isActive: true,
+      },
+      {
+        name: 'Finance & Settlements Lead',
+        slug: 'finance_lead',
+        description:
+          'Manage tripwise Paytm payments, driver UPI settlements, commission rules, wallets, and revenue reports.',
+        permissions: [
+          'dashboard',
+          'tripwise_payments',
+          'payment_verification',
+          'commissions',
+          'upi_settings',
+          'reports',
+        ],
+        isSystem: false,
+        isActive: true,
+      },
+      {
+        name: 'Operations & Ride Manager',
+        slug: 'operations_manager',
+        description:
+          'Manage drivers, vehicles, rides, bookings, passengers, reviews, and support tickets.',
+        permissions: [
+          'dashboard',
+          'drivers',
+          'rides',
+          'bookings',
+          'passengers',
+          'reviews',
+          'tickets',
+          'notifications',
+        ],
+        isSystem: false,
+        isActive: true,
+      },
+    ])
+    .onConflictDoNothing({ target: teamRoles.slug });
 }

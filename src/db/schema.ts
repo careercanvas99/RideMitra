@@ -506,6 +506,23 @@ export const users = pgTable(
   ]
 );
 
+export const teamRoles = pgTable(
+  'team_roles',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    name: text('name').notNull().unique(),
+    slug: text('slug').notNull().unique(),
+    description: text('description').default('').notNull(),
+    permissions: jsonb('permissions').$type<string[]>().default([]).notNull(),
+    isSystem: boolean('is_system').default(false).notNull(),
+    isActive: boolean('is_active').default(true).notNull(),
+    createdByAdminId: uuid('created_by_admin_id'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (t) => [uniqueIndex('team_roles_slug_uidx').on(t.slug)]
+);
+
 export const adminUsers = pgTable(
   'admin_users',
   {
@@ -513,7 +530,10 @@ export const adminUsers = pgTable(
     email: text('email').notNull().unique(),
     fullName: text('full_name').notNull(),
     passwordHash: text('password_hash').notNull(),
-    role: text('role').default('super_admin').notNull(), // 'super_admin' | 'compliance_admin'
+    role: text('role').default('super_admin').notNull(), // 'super_admin' | custom team_roles.slug
+    teamRoleId: uuid('team_role_id').references(() => teamRoles.id, { onDelete: 'set null' }),
+    department: text('department').default('Platform Administration').notNull(),
+    phone: text('phone').default('').notNull(),
     isActive: boolean('is_active').default(true).notNull(),
     failedLoginAttempts: integer('failed_login_attempts').default(0).notNull(),
     lockedUntil: timestamp('locked_until'),

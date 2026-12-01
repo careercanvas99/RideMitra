@@ -11,7 +11,9 @@ import {
   Eye,
   FileText,
   IndianRupee,
+  KeyRound,
   LifeBuoy,
+  LogOut,
   Menu,
   Percent,
   QrCode,
@@ -22,6 +24,7 @@ import {
   Star,
   Trash2,
   UserCheck,
+  UserCog,
   Users,
   Wallet,
   X,
@@ -30,19 +33,23 @@ import { useAuth } from '../context/AuthContext';
 import { calculateTripCommission, CommissionType, formatINR } from '../lib/commission';
 import { AppPage, TripwisePaymentsResponse } from '../types/ridemitra';
 import { TripwisePaymentsView, formatPaytmStatusLabel } from '../components/TripwisePaymentsView';
+import { ComplianceKycPanel } from '../components/ComplianceKycPanel';
+import { TeamRolesPanel } from '../components/TeamRolesPanel';
 
-type AdminTab =
+export type AdminTab =
   | 'dashboard'
+  | 'compliance-kyc'
+  | 'team-roles'
   | 'tripwise-payments'
   | 'verifications'
   | 'commissions'
   | 'upi-settings'
-  | 'users'
   | 'drivers'
-  | 'passengers'
   | 'rides'
   | 'bookings'
   | 'reports'
+  | 'users'
+  | 'passengers'
   | 'reviews'
   | 'tickets'
   | 'notifications'
@@ -154,9 +161,15 @@ interface CommissionManagementData {
   }>;
 }
 
-export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => void }) {
-  const { profile, roles, authFetch, showToast } = useAuth();
-  const [activeTab, setActiveTab] = useState<AdminTab>('dashboard');
+export function AdminDashboard({
+  onNavigate,
+  requestedTab,
+}: {
+  onNavigate: (page: AppPage) => void;
+  requestedTab?: AdminTab;
+}) {
+  const { profile, roles, adminUser, logoutAdmin, authFetch, showToast } = useAuth();
+  const [activeTab, setActiveTab] = useState<AdminTab>(requestedTab || 'dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const scope = 'live' as const;
   const [chartPeriod, setChartPeriod] = useState<'daily' | 'weekly' | 'monthly'>('daily');
@@ -280,6 +293,19 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
   const [deleting, setDeleting] = useState(false);
 
   const isSuperAdmin = roles.includes('super_admin');
+  const isFullAdmin =
+    isSuperAdmin ||
+    adminUser?.role === 'super_admin' ||
+    Boolean(adminUser?.permissions?.includes('all'));
+  const hasAdminAccess = Boolean(adminUser) || (Boolean(profile) && isSuperAdmin);
+
+  const hasPerm = useCallback(
+    (perm: string) => {
+      if (isFullAdmin) return true;
+      return Boolean(adminUser?.permissions?.includes(perm));
+    },
+    [adminUser, isFullAdmin]
+  );
 
   const calcResult = useMemo(() => {
     return calculateTripCommission(Math.round(calcTripInr * 100), {
@@ -292,7 +318,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
   }, [calcTripInr, calcType, calcFixedInr, calcPercent, calcMinInr, calcMaxInr]);
 
   const loadAll = useCallback(async () => {
-    if (!profile || !isSuperAdmin) return;
+    if (!hasAdminAccess) return;
     setLoading(true);
     try {
       const qs = new URLSearchParams({
@@ -310,25 +336,31 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
         q: tripwiseSearch.trim(),
       }).toString();
 
+      const safeFetch = (allowed: boolean, url: string) =>
+        allowed ? authFetch(url) : Promise.resolve(null);
+
       const [ovRes, cmRes, twRes, paySetRes, uRes, rRes, bRes, cRes, revRes, tRes, aRes] =
         await Promise.all([
-          authFetch(`/api/admin/overview?scope=${scope}`),
-          authFetch(`/api/admin/commission-management?${qs}`),
-          authFetch(`/api/payments/tripwise?${tripwiseQs}`),
-          authFetch('/api/admin/payment-settings'),
-          authFetch('/api/admin/users'),
-          authFetch('/api/admin/rides'),
-          authFetch('/api/admin/bookings'),
-          authFetch('/api/admin/commissions'),
-          authFetch('/api/admin/reviews'),
-          authFetch('/api/admin/support-tickets'),
-          authFetch('/api/admin/audit-logs'),
+          safeFetch(hasPerm('dashboard'), `/api/admin/overview?scope=${scope}`),
+          safeFetch(
+            hasPerm('commissions') || hasPerm('payment_verification') || hasPerm('reports'),
+            `/api/admin/commission-management?${qs}`
+          ),
+          safeFetch(hasPerm('tripwise_payments'), `/api/payments/tripwise?${tripwiseQs}`),
+          safeFetch(hasPerm('upi_settings'), '/api/admin/payment-settings'),
+          safeFetch(hasPerm('users') || hasPerm('drivers') || hasPerm('passengers'), '/api/admin/users'),
+          safeFetch(hasPerm('rides'), '/api/admin/rides'),
+          safeFetch(hasPerm('bookings'), '/api/admin/bookings'),
+          safeFetch(hasPerm('commissions'), '/api/admin/commissions'),
+          safeFetch(hasPerm('reviews'), '/api/admin/reviews'),
+          safeFetch(hasPerm('tickets'), '/api/admin/support-tickets'),
+          safeFetch(hasPerm('audit'), '/api/admin/audit-logs'),
         ]);
 
-      if (ovRes.ok) setOverview(await ovRes.json());
-      if (cmRes.ok) setCommMgmt(await cmRes.json());
-      if (twRes.ok) setTripwiseData(await twRes.json());
-      if (paySetRes.ok) {
+      if (ovRes?.ok) setOverview(await ovRes.json());
+      if (cmRes?.ok) setCommMgmt(await cmRes.json());
+      if (twRes?.ok) setTripwiseData(await twRes.json());
+      if (paySetRes?.ok) {
         const ps = (await paySetRes.json()).settings;
         if (ps) {
           setUpiId(ps.upiId || '');
@@ -340,40 +372,55 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
           setQrPreviewUrl(ps.qrCodeDataUrl || '');
         }
       }
-      if (uRes.ok) setUsers((await uRes.json()).users || []);
-      if (rRes.ok) setRides((await rRes.json()).rides || []);
-      if (bRes.ok) setBookings((await bRes.json()).bookings || []);
-      if (cRes.ok) setCommSettings((await cRes.json()).settings || []);
-      if (revRes.ok) setReviews((await revRes.json()).reviews || []);
-      if (tRes.ok) setTickets((await tRes.json()).tickets || []);
-      if (aRes.ok) setAuditLogs((await aRes.json()).logs || []);
+      if (uRes?.ok) setUsers((await uRes.json()).users || []);
+      if (rRes?.ok) setRides((await rRes.json()).rides || []);
+      if (bRes?.ok) setBookings((await bRes.json()).bookings || []);
+      if (cRes?.ok) setCommSettings((await cRes.json()).settings || []);
+      if (revRes?.ok) setReviews((await revRes.json()).reviews || []);
+      if (tRes?.ok) setTickets((await tRes.json()).tickets || []);
+      if (aRes?.ok) setAuditLogs((await aRes.json()).logs || []);
     } catch (err) {
       console.error('Admin load error:', err);
     } finally {
       setLoading(false);
     }
-  }, [authFetch, fromDate, isSuperAdmin, profile, scope, searchQuery, statusFilter, toDate, tripwiseSearch, tripwiseStatusFilter]);
+  }, [authFetch, fromDate, hasAdminAccess, hasPerm, scope, searchQuery, statusFilter, toDate, tripwiseSearch, tripwiseStatusFilter]);
 
   useEffect(() => {
     loadAll();
   }, [loadAll]);
 
-  if (!profile || !isSuperAdmin) {
+  useEffect(() => {
+    if (requestedTab) {
+      setActiveTab(requestedTab);
+    }
+  }, [requestedTab]);
+
+  if (!hasAdminAccess) {
     return (
       <div className="max-w-xl mx-auto px-4 py-16 text-center">
         <div className="bg-white rounded-2xl border border-slate-200 p-8 space-y-4">
           <ShieldCheck className="w-10 h-10 text-[#14213D] mx-auto" />
-          <h1 className="text-xl font-bold text-[#14213D]">Super Admin Access Restricted</h1>
+          <h1 className="text-xl font-bold text-[#14213D]">Administrator Access Restricted</h1>
           <p className="text-sm text-slate-600">
             Admin permissions are strictly restricted to authorized RideMitra administrators.
           </p>
-          <button
-            type="button"
-            onClick={() => onNavigate('home')}
-            className="px-5 py-2.5 rounded-xl bg-[#14213D] text-white text-sm font-semibold cursor-pointer"
-          >
-            Return Home
-          </button>
+          <div className="flex items-center justify-center gap-3">
+            <button
+              type="button"
+              onClick={() => onNavigate('admin-login')}
+              className="px-5 py-2.5 rounded-xl bg-blue-600 text-white text-sm font-semibold cursor-pointer"
+            >
+              Administrator Login
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('home')}
+              className="px-5 py-2.5 rounded-xl border border-slate-200 text-[#14213D] text-sm font-semibold cursor-pointer"
+            >
+              Return Home
+            </button>
+          </div>
         </div>
       </div>
     );
@@ -383,32 +430,44 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
     (s) => s.status === 'payment_verification'
   ).length;
 
-  const sidebarItems: Array<{
+  const allSidebarItems: Array<{
     id: AdminTab;
     label: string;
+    group: string;
+    permission: string;
     icon: React.ComponentType<{ className?: string }>;
   }> = [
-    { id: 'dashboard', label: 'Dashboard', icon: BarChart3 },
-    { id: 'tripwise-payments', label: 'Tripwise Payments', icon: IndianRupee },
+    { id: 'dashboard', label: 'Overview & Analytics', group: 'Overview', permission: 'dashboard', icon: BarChart3 },
+    { id: 'compliance-kyc', label: 'User & Aadhaar KYC', group: 'Compliance & Access', permission: 'compliance_kyc', icon: ShieldCheck },
+    { id: 'team-roles', label: 'Team Roles & Staff', group: 'Compliance & Access', permission: 'team_roles', icon: KeyRound },
+    { id: 'drivers', label: 'Drivers & Verification', group: 'Operations', permission: 'drivers', icon: UserCheck },
+    { id: 'rides', label: 'Ride Management', group: 'Operations', permission: 'rides', icon: Car },
+    { id: 'bookings', label: 'Bookings & Paytm', group: 'Operations', permission: 'bookings', icon: ClipboardList },
+    { id: 'passengers', label: 'Passengers', group: 'Operations', permission: 'passengers', icon: Users },
+    { id: 'tripwise-payments', label: 'Tripwise Payments', group: 'Finance', permission: 'tripwise_payments', icon: IndianRupee },
     {
       id: 'verifications',
       label: pendingSettlementsCount > 0 ? `Payment Verification (${pendingSettlementsCount})` : 'Payment Verification',
+      group: 'Finance',
+      permission: 'payment_verification',
       icon: CheckCircle2,
     },
-    { id: 'commissions', label: 'Commission & Wallet', icon: Wallet },
-    { id: 'upi-settings', label: 'Platform UPI & QR', icon: QrCode },
-    { id: 'drivers', label: 'Drivers & Verification', icon: UserCheck },
-    { id: 'rides', label: 'Ride Management', icon: Car },
-    { id: 'bookings', label: 'Bookings & Paytm Payments', icon: ClipboardList },
-    { id: 'reports', label: 'Revenue Reports', icon: FileText },
-    { id: 'users', label: 'Users', icon: Users },
-    { id: 'passengers', label: 'Passengers', icon: Users },
-    { id: 'reviews', label: 'Reviews', icon: Star },
-    { id: 'tickets', label: 'Support Tickets', icon: LifeBuoy },
-    { id: 'notifications', label: 'Notifications', icon: Bell },
-    { id: 'settings', label: 'System Safeguards', icon: Settings },
-    { id: 'audit', label: 'Audit Logs', icon: Activity },
+    { id: 'commissions', label: 'Commission & Wallet', group: 'Finance', permission: 'commissions', icon: Wallet },
+    { id: 'upi-settings', label: 'Platform UPI & QR', group: 'Finance', permission: 'upi_settings', icon: QrCode },
+    { id: 'reports', label: 'Revenue Reports', group: 'Finance', permission: 'reports', icon: FileText },
+    { id: 'users', label: 'Users & Profiles', group: 'Community & Security', permission: 'users', icon: UserCog },
+    { id: 'reviews', label: 'Reviews Moderation', group: 'Community & Security', permission: 'reviews', icon: Star },
+    { id: 'tickets', label: 'Support Tickets', group: 'Community & Security', permission: 'tickets', icon: LifeBuoy },
+    { id: 'notifications', label: 'Notifications', group: 'Community & Security', permission: 'notifications', icon: Bell },
+    { id: 'settings', label: 'System Safeguards', group: 'Community & Security', permission: 'settings', icon: Settings },
+    { id: 'audit', label: 'Audit Logs', group: 'Community & Security', permission: 'audit', icon: Activity },
   ];
+
+  const sidebarItems = allSidebarItems.filter((item) => hasPerm(item.permission));
+  const effectiveActiveTab = sidebarItems.some((i) => i.id === activeTab)
+    ? activeTab
+    : sidebarItems[0]?.id || 'dashboard';
+  const sidebarGroups = Array.from(new Set(sidebarItems.map((i) => i.group)));
 
   const handleReviewSettlement = async (settlementId: string, action: 'approve' | 'reject') => {
     setReviewingId(settlementId);
@@ -1106,7 +1165,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
     return !isDemo;
   };
 
-  const filteredUsers = (activeTab === 'users' ? users : passengersList).filter((u) => {
+  const filteredUsers = (effectiveActiveTab === 'users' ? users : passengersList).filter((u) => {
     if (!matchesScopeFilter(Boolean(u.isDemo))) return false;
     if (userRoleFilter !== 'all' && !(u.roles || []).includes(userRoleFilter)) return false;
     if (userSearch.trim()) {
@@ -1159,88 +1218,194 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
 
   return (
     <div className="min-h-[calc(100vh-4rem)] flex bg-[#F8FAFC] pb-20 md:pb-0">
-      {/* Desktop Sidebar */}
-      <aside className="hidden lg:flex flex-col w-64 bg-[#14213D] text-white shrink-0 p-4 space-y-1">
-        <div className="px-3 py-2 text-xs font-semibold text-slate-400">Super Admin Console</div>
-        {sidebarItems.map((item) => {
-          const Icon = item.icon;
-          const active = activeTab === item.id;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => setActiveTab(item.id)}
-              className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-xs font-semibold transition-colors cursor-pointer text-left ${
-                active
-                  ? 'bg-[#20A66A] text-white'
-                  : 'text-slate-300 hover:bg-white/10 hover:text-white'
-              }`}
-            >
-              <Icon className="w-4 h-4 shrink-0" />
-              <span className="truncate">{item.label}</span>
-            </button>
-          );
-        })}
+      {/* Desktop Categorized Sidebar */}
+      <aside className="hidden lg:flex flex-col w-68 bg-[#14213D] text-white shrink-0 p-4 space-y-4">
+        <div className="px-3 py-2.5 rounded-xl bg-white/10 border border-white/10 space-y-1">
+          <div className="text-[11px] font-bold uppercase tracking-wider text-sky-300">
+            {adminUser?.roleName || 'Super Administrator'}
+          </div>
+          <div className="text-xs font-semibold text-white truncate">
+            {adminUser?.fullName || profile?.fullName || 'Platform Admin'}
+          </div>
+          <div className="text-[11px] text-slate-300 truncate">
+            {adminUser?.email || profile?.email}
+          </div>
+        </div>
+
+        <div className="space-y-4">
+          {sidebarGroups.map((groupName) => (
+            <div key={groupName} className="space-y-1">
+              <div className="px-3 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                {groupName}
+              </div>
+              {sidebarItems
+                .filter((i) => i.group === groupName)
+                .map((item) => {
+                  const Icon = item.icon;
+                  const active = effectiveActiveTab === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => setActiveTab(item.id)}
+                      className={`w-full flex items-center gap-3 px-3 py-2 rounded-xl text-xs font-semibold transition-colors cursor-pointer text-left ${
+                        active
+                          ? 'bg-[#20A66A] text-white'
+                          : 'text-slate-300 hover:bg-white/10 hover:text-white'
+                      }`}
+                    >
+                      <Icon className="w-4 h-4 shrink-0" />
+                      <span className="truncate">{item.label}</span>
+                    </button>
+                  );
+                })}
+            </div>
+          ))}
+        </div>
       </aside>
 
       {/* Mobile Drawer */}
       {mobileMenuOpen && (
         <div className="fixed inset-0 z-50 bg-slate-950/60 lg:hidden flex">
-          <div className="w-64 bg-[#14213D] text-white p-4 space-y-1 overflow-y-auto">
-            <div className="flex items-center justify-between px-2 pb-3">
-              <span className="font-bold text-sm">Admin Menu</span>
+          <div className="w-72 bg-[#14213D] text-white p-4 space-y-3 overflow-y-auto">
+            <div className="flex items-center justify-between px-2 pb-2 border-b border-white/10">
+              <div>
+                <div className="font-bold text-sm">Admin Navigation</div>
+                <div className="text-[11px] text-sky-300">{adminUser?.roleName || 'Super Administrator'}</div>
+              </div>
               <button type="button" onClick={() => setMobileMenuOpen(false)} className="p-1">
                 <X className="w-5 h-5" />
               </button>
             </div>
-            {sidebarItems.map((item) => {
-              const Icon = item.icon;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => {
-                    setActiveTab(item.id);
-                    setMobileMenuOpen(false);
-                  }}
-                  className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-xs font-semibold text-left ${
-                    activeTab === item.id ? 'bg-[#20A66A] text-white' : 'text-slate-300'
-                  }`}
-                >
-                  <Icon className="w-4 h-4 shrink-0" />
-                  <span>{item.label}</span>
-                </button>
-              );
-            })}
+            {sidebarGroups.map((groupName) => (
+              <div key={groupName} className="space-y-1">
+                <div className="px-2 pt-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                  {groupName}
+                </div>
+                {sidebarItems
+                  .filter((i) => i.group === groupName)
+                  .map((item) => {
+                    const Icon = item.icon;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => {
+                          setActiveTab(item.id);
+                          setMobileMenuOpen(false);
+                        }}
+                        className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-xs font-semibold text-left ${
+                          effectiveActiveTab === item.id ? 'bg-[#20A66A] text-white' : 'text-slate-300'
+                        }`}
+                      >
+                        <Icon className="w-4 h-4 shrink-0" />
+                        <span>{item.label}</span>
+                      </button>
+                    );
+                  })}
+              </div>
+            ))}
           </div>
           <div className="flex-1" onClick={() => setMobileMenuOpen(false)} />
         </div>
       )}
 
       {/* Main Content */}
-      <main className="flex-1 min-w-0 p-4 sm:p-6 lg:p-8 space-y-6">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <button
-              type="button"
-              onClick={() => setMobileMenuOpen(true)}
-              className="lg:hidden p-2 rounded-xl bg-white border border-slate-200 text-[#14213D]"
-            >
-              <Menu className="w-5 h-5" />
-            </button>
-            <div>
-              <h1 className="text-xl sm:text-2xl font-bold text-[#14213D]">
-                {sidebarItems.find((i) => i.id === activeTab)?.label}
-              </h1>
-              <p className="text-xs text-slate-500">
-                RideMitra Paytm PG Payments, Tripwise Ledger &amp; Commission Compliance · INR (₹)
-              </p>
+      <main className="flex-1 min-w-0 p-4 sm:p-6 lg:p-8 space-y-5">
+        {/* Top Admin Header + Full App Access Bar */}
+        <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-4">
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen(true)}
+                className="lg:hidden p-2 rounded-xl bg-slate-50 border border-slate-200 text-[#14213D] cursor-pointer"
+              >
+                <Menu className="w-5 h-5" />
+              </button>
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h1 className="text-xl sm:text-2xl font-bold text-[#14213D]">
+                    {sidebarItems.find((i) => i.id === effectiveActiveTab)?.label}
+                  </h1>
+                  <span className="px-2.5 py-0.5 rounded-md bg-blue-50 border border-blue-200 text-blue-800 text-[11px] font-semibold">
+                    {adminUser?.roleName || 'Super Administrator'}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Full Application Control · Identity KYC, Team Roles, Rides, Bookings, Paytm Payments &amp; Audit · INR (₹)
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {(
+                [
+                  { page: 'home', label: 'Home' },
+                  { page: 'find', label: 'Find a Ride' },
+                  { page: 'offer', label: 'Offer a Ride' },
+                  { page: 'dashboard', label: 'User Dashboard' },
+                  { page: 'passenger', label: 'Passenger Hub' },
+                  { page: 'driver', label: 'Driver Hub' },
+                ] as Array<{ page: AppPage; label: string }>
+              ).map((navItem) => (
+                <button
+                  key={navItem.page}
+                  type="button"
+                  onClick={() => onNavigate(navItem.page)}
+                  className="h-8 px-2.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[11px] font-semibold text-[#14213D] cursor-pointer"
+                >
+                  {navItem.label}
+                </button>
+              ))}
+              {adminUser && (
+                <button
+                  type="button"
+                  onClick={logoutAdmin}
+                  className="h-8 px-3 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-[11px] font-semibold text-rose-700 inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  Admin Logout
+                </button>
+              )}
             </div>
           </div>
+
+          {/* Horizontal All-Requirements Admin Navigation Menu Bar */}
+          <nav
+            aria-label="Admin Requirements Navigation Menu Bar"
+            className="flex items-center gap-1.5 overflow-x-auto pt-2 border-t border-slate-200 pb-1"
+          >
+            {sidebarItems.map((item) => {
+              const Icon = item.icon;
+              const active = effectiveActiveTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setActiveTab(item.id)}
+                  className={`shrink-0 h-9 px-3 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                    active
+                      ? 'bg-blue-600 text-white'
+                      : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5 shrink-0" />
+                  <span className="whitespace-nowrap">{item.label}</span>
+                </button>
+              );
+            })}
+          </nav>
         </div>
 
+        {/* TAB: USER & AADHAAR KYC COMPLIANCE */}
+        {effectiveActiveTab === 'compliance-kyc' && <ComplianceKycPanel />}
+
+        {/* TAB: TEAM ROLES & STAFF ACCESS */}
+        {effectiveActiveTab === 'team-roles' && <TeamRolesPanel />}
+
         {/* TAB: DASHBOARD */}
-        {activeTab === 'dashboard' && !overview && (
+        {effectiveActiveTab === 'dashboard' && !overview && (
           <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center space-y-3">
             <p className="text-sm text-slate-600">
               {loading ? 'Loading Super Admin overview...' : 'Could not load overview metrics.'}
@@ -1256,7 +1421,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
             )}
           </div>
         )}
-        {activeTab === 'dashboard' && overview && (
+        {effectiveActiveTab === 'dashboard' && overview && (
           <div className="space-y-6">
             <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-5 gap-4">
               {[
@@ -1364,7 +1529,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
         )}
 
         {/* TAB: TRIPWISE PAYTM PAYMENTS */}
-        {activeTab === 'tripwise-payments' && (
+        {effectiveActiveTab === 'tripwise-payments' && (
           <TripwisePaymentsView
             role="admin"
             data={tripwiseData}
@@ -1377,7 +1542,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
         )}
 
         {/* TAB: PAYMENT VERIFICATION */}
-        {activeTab === 'verifications' && (() => {
+        {effectiveActiveTab === 'verifications' && (() => {
           const allSettlements = commMgmt?.settlements || [];
           const pendingPayments = allSettlements.filter((s) => s.status === 'payment_verification');
           const reviewedPayments = allSettlements.filter((s) => s.status !== 'payment_verification');
@@ -1570,7 +1735,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
         })()}
 
         {/* TAB: COMMISSION & DRIVER WALLET MANAGEMENT */}
-        {activeTab === 'commissions' && (
+        {effectiveActiveTab === 'commissions' && (
           <div className="space-y-6">
             {/* Search & Filters + CSV Export */}
             <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
@@ -2083,7 +2248,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
         )}
 
         {/* TAB: PLATFORM UPI & QR SETTINGS */}
-        {activeTab === 'upi-settings' && (
+        {effectiveActiveTab === 'upi-settings' && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
             <form
               onSubmit={handleSavePlatformUpi}
@@ -2181,7 +2346,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
         )}
 
         {/* TAB: DRIVERS VERIFICATION & MANAGEMENT */}
-        {activeTab === 'drivers' && (
+        {effectiveActiveTab === 'drivers' && (
           <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <h2 className="text-base font-bold text-[#14213D]">
@@ -2314,7 +2479,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
         )}
 
         {/* TAB: RIDE MANAGEMENT (VIEW, EDIT, APPROVE/COMPLETE/CANCEL, DELETE) */}
-        {activeTab === 'rides' && (
+        {effectiveActiveTab === 'rides' && (
           <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <h2 className="text-base font-bold text-[#14213D]">
@@ -2462,9 +2627,9 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
         )}
 
         {/* TAB: BOOKINGS & PAYTM PAYMENTS */}
-        {(activeTab === 'bookings' || activeTab === 'reports') && (
+        {(effectiveActiveTab === 'bookings' || effectiveActiveTab === 'reports') && (
           <div className="space-y-6">
-            {activeTab === 'reports' && commMgmt && (
+            {effectiveActiveTab === 'reports' && commMgmt && (
               <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3 overflow-x-auto">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="text-sm font-bold text-[#14213D]">
@@ -2636,11 +2801,11 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
         )}
 
         {/* TAB: USERS / PASSENGERS (VIEW, EDIT, APPROVE, DELETE) */}
-        {(activeTab === 'users' || activeTab === 'passengers') && (
+        {(effectiveActiveTab === 'users' || effectiveActiveTab === 'passengers') && (
           <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <h2 className="text-base font-bold text-[#14213D]">
-                {activeTab === 'users' ? 'All Platform Users' : 'Passengers'} ({filteredUsers.length})
+                {effectiveActiveTab === 'users' ? 'All Platform Users' : 'Passengers'} ({filteredUsers.length})
               </h2>
               <div className="flex flex-wrap items-center gap-2">
                 <div className="relative">
@@ -2653,7 +2818,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
                     className="h-9 pl-8 pr-3 rounded-xl border border-slate-200 text-xs w-56"
                   />
                 </div>
-                {activeTab === 'users' && (
+                {effectiveActiveTab === 'users' && (
                   <select
                     value={userRoleFilter}
                     onChange={(e) => setUserRoleFilter(e.target.value)}
@@ -2758,7 +2923,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
         )}
 
         {/* TAB: REVIEWS */}
-        {activeTab === 'reviews' && (
+        {effectiveActiveTab === 'reviews' && (
           <div className="bg-white rounded-2xl border border-slate-200 p-5 divide-y divide-slate-100">
             {reviews.length === 0 && <div className="py-6 text-center text-xs text-slate-500">No reviews recorded yet.</div>}
             {reviews.map((rv) => (
@@ -2798,7 +2963,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
         )}
 
         {/* TAB: SUPPORT TICKETS */}
-        {activeTab === 'tickets' && (
+        {effectiveActiveTab === 'tickets' && (
           <div className="bg-white rounded-2xl border border-slate-200 p-5 divide-y divide-slate-100">
             {tickets.length === 0 && <div className="py-6 text-center text-xs text-slate-500">No support tickets found.</div>}
             {tickets.map((t) => (
@@ -2859,7 +3024,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
         )}
 
         {/* TAB: NOTIFICATIONS BROADCAST */}
-        {activeTab === 'notifications' && (
+        {effectiveActiveTab === 'notifications' && (
           <form onSubmit={handleBroadcast} className="bg-white rounded-2xl border border-slate-200 p-6 max-w-xl space-y-4">
             <h2 className="text-base font-bold text-[#14213D]">Broadcast Announcement to Users</h2>
             <div>
@@ -2893,7 +3058,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
         )}
 
         {/* TAB: SYSTEM SAFEGUARDS */}
-        {activeTab === 'settings' && (
+        {effectiveActiveTab === 'settings' && (
           <div className="bg-white rounded-2xl border border-slate-200 p-6 max-w-2xl space-y-4 text-sm">
             <h2 className="text-base font-bold text-[#14213D]">Platform Configuration & Safeguards</h2>
             <div className="divide-y divide-slate-100 text-xs">
@@ -2930,7 +3095,7 @@ export function AdminDashboard({ onNavigate }: { onNavigate: (page: AppPage) => 
         )}
 
         {/* TAB: AUDIT LOGS */}
-        {activeTab === 'audit' && (
+        {effectiveActiveTab === 'audit' && (
           <div className="bg-white rounded-2xl border border-slate-200 p-5 overflow-x-auto">
             <table className="w-full text-xs text-left">
               <thead>

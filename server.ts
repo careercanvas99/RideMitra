@@ -28,6 +28,7 @@ import {
   rideStops,
   rides,
   supportTickets,
+  teamRoles,
   tripCommissions,
   userCredentials,
   userRoles,
@@ -38,16 +39,19 @@ import {
 } from './src/db/schema.ts';
 import { ensureSeedData, generatePlatformUpiQr } from './src/db/seed.ts';
 import {
+  adminHasPermission,
   isConfiguredAdminEmail,
   loadAuthUserByProfileId,
   optionalAuth,
   rateLimit,
+  requireAdminPermission,
   requireAdminSession,
   requireAuth,
   requireCsrfProtection,
   requireRole,
   requireUserSession,
   requireVerifiedUser,
+  resolveAdminPermissionsAndRole,
 } from './src/middleware/auth.ts';
 import type { AuthRequest, SessionUserRecord } from './src/middleware/auth.ts';
 import {
@@ -1693,7 +1697,17 @@ export async function createExpressApp(options?: {
         .map((c) => c.trim())
         .find((c) => c.startsWith(`${ADMIN_SESSION_COOKIE}=`));
 
-      let activeAdmin: { id: string; email: string; fullName: string; role: string } | null = null;
+      let activeAdmin: {
+        id: string;
+        email: string;
+        fullName: string;
+        role: string;
+        roleName: string;
+        teamRoleId: string | null;
+        permissions: string[];
+        department: string;
+        phone: string;
+      } | null = null;
       let csrfToken: string | null = null;
 
       if (cookies) {
@@ -1717,11 +1731,17 @@ export async function createExpressApp(options?: {
             .where(eq(adminUsers.id, sess.adminUserId))
             .limit(1);
           if (adm && adm.isActive) {
+            const { roleName, permissions } = await resolveAdminPermissionsAndRole(adm);
             activeAdmin = {
               id: adm.id,
               email: adm.email,
               fullName: adm.fullName,
               role: adm.role,
+              roleName,
+              teamRoleId: adm.teamRoleId || null,
+              permissions,
+              department: adm.department || 'Platform Administration',
+              phone: adm.phone || '',
             };
             const rotatedCsrf = generateRandomToken(24);
             await db
@@ -1830,6 +1850,11 @@ export async function createExpressApp(options?: {
           email: created.email,
           fullName: created.fullName,
           role: created.role,
+          roleName: 'Super Administrator',
+          teamRoleId: created.teamRoleId || null,
+          permissions: ['all'],
+          department: created.department || 'Executive Administration',
+          phone: created.phone || '',
         },
         csrfToken: rawCsrf,
       });
@@ -1918,6 +1943,8 @@ export async function createExpressApp(options?: {
         ipAddress: req.ip || '',
       });
 
+      const { roleName, permissions } = await resolveAdminPermissionsAndRole(adm);
+
       res.json({
         ok: true,
         adminUser: {
@@ -1925,6 +1952,11 @@ export async function createExpressApp(options?: {
           email: adm.email,
           fullName: adm.fullName,
           role: adm.role,
+          roleName,
+          teamRoleId: adm.teamRoleId || null,
+          permissions,
+          department: adm.department || 'Platform Administration',
+          phone: adm.phone || '',
         },
         csrfToken: rawCsrf,
       });
@@ -1955,7 +1987,479 @@ export async function createExpressApp(options?: {
     }
   });
 
-  app.get('/api/admin/compliance/overview', requireAdminSession, async (_req: AuthRequest, res) => {
+  // =========================================================================
+  // TEAM ROLES & STAFF ACCESS MANAGEMENT APIs (RBAC)
+  // =========================================================================
+
+  const ADMIN_PERMISSION_CATALOG = [
+    { key: 'dashboard', label: 'Overview & Analytics', group: 'Overview' },
+    { key: 'compliance_kyc', label: 'User & Aadhaar KYC Compliance', group: 'Compliance & Access' },
+    { key: 'team_roles', label: 'Team Roles & Admin Members', group: 'Compliance & Access' },
+    { key: 'drivers', label: 'Drivers & Document Verification', group: 'Operations' },
+    { key: 'rides', label: 'Ride Management', group: 'Operations' },
+    { key: 'bookings', label: 'Bookings & Paytm Payments', group: 'Operations' },
+    { key: 'passengers', label: 'Passengers Directory', group: 'Operations' },
+    { key: 'tripwise_payments', label: 'Tripwise Payments Ledger', group: 'Finance' },
+    { key: 'payment_verification', label: 'Driver Payment Verification', group: 'Finance' },
+    { key: 'commissions', label: 'Commission Rules & Wallets', group: 'Finance' },
+    { key: 'upi_settings', label: 'Platform UPI & QR Settings', group: 'Finance' },
+    { key: 'reports', label: 'Revenue Reports & Exports', group: 'Finance' },
+    { key: 'users', label: 'Users & Profiles CRUD', group: 'Community & Security' },
+    { key: 'reviews', label: 'Reviews Moderation', group: 'Community & Security' },
+    { key: 'tickets', label: 'Support Tickets', group: 'Community & Security' },
+    { key: 'notifications', label: 'Broadcast Notifications', group: 'Community & Security' },
+    { key: 'settings', label: 'System Safeguards', group: 'Community & Security' },
+    { key: 'audit', label: 'Security & Audit Logs', group: 'Community & Security' },
+  ] as const;
+
+  const VALID_PERMISSION_KEYS = new Set<string>([
+    'all',
+    ...ADMIN_PERMISSION_CATALOG.map((p) => p.key),
+  ]);
+
+  function slugifyTeamRole(name: string): string {
+    return name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 48);
+  }
+
+  app.get('/api/admin/team-roles', ...requireAdminPermission('team_roles'), async (_req: AuthRequest, res) => {
+    try {
+      const rolesList = await db.select().from(teamRoles).orderBy(desc(teamRoles.isSystem), teamRoles.name);
+      const membersList = await db.select().from(adminUsers).orderBy(adminUsers.createdAt);
+
+      const memberCountByRole = new Map<string, number>();
+      for (const m of membersList) {
+        const key = m.teamRoleId || m.role;
+        memberCountByRole.set(key, (memberCountByRole.get(key) || 0) + 1);
+      }
+
+      res.json({
+        permissionCatalog: ADMIN_PERMISSION_CATALOG,
+        roles: rolesList.map((r) => ({
+          id: r.id,
+          name: r.name,
+          slug: r.slug,
+          description: r.description,
+          permissions: Array.isArray(r.permissions) ? r.permissions : [],
+          isSystem: r.isSystem,
+          isActive: r.isActive,
+          memberCount: (memberCountByRole.get(r.id) || 0) + (memberCountByRole.get(r.slug) || 0),
+          createdAt: r.createdAt.toISOString(),
+          updatedAt: r.updatedAt.toISOString(),
+        })),
+        members: membersList.map((m) => ({
+          id: m.id,
+          email: m.email,
+          fullName: m.fullName,
+          role: m.role,
+          teamRoleId: m.teamRoleId,
+          department: m.department,
+          phone: m.phone,
+          isActive: m.isActive,
+          lastLoginAt: m.lastLoginAt ? m.lastLoginAt.toISOString() : null,
+          createdAt: m.createdAt.toISOString(),
+        })),
+      });
+    } catch (err) {
+      console.error('Load team roles error:', err);
+      res.status(500).json({ error: 'Unable to load team roles and members.' });
+    }
+  });
+
+  app.post('/api/admin/team-roles', ...requireAdminPermission('team_roles'), async (req: AuthRequest, res) => {
+    try {
+      const body = (req.body || {}) as {
+        name?: string;
+        description?: string;
+        permissions?: string[];
+        isActive?: boolean;
+      };
+      const cleanName = String(body.name || '').trim().slice(0, 80);
+      const cleanDesc = String(body.description || '').trim().slice(0, 300);
+      const rawPerms = Array.isArray(body.permissions) ? body.permissions : [];
+      const cleanPerms = Array.from(
+        new Set(
+          rawPerms
+            .map((p) => String(p).trim())
+            .filter((p) => VALID_PERMISSION_KEYS.has(p) && p !== 'all')
+        )
+      );
+
+      if (cleanName.length < 2) {
+        return res.status(400).json({ error: 'Role Name must contain at least 2 characters.' });
+      }
+      if (cleanPerms.length === 0) {
+        return res.status(400).json({ error: 'Select at least one permission module for this team role.' });
+      }
+
+      const slug = slugifyTeamRole(cleanName);
+      if (!slug || slug === 'super_admin') {
+        return res.status(400).json({ error: 'Please choose a different custom team role name.' });
+      }
+
+      const [existing] = await db
+        .select({ id: teamRoles.id })
+        .from(teamRoles)
+        .where(or(eq(teamRoles.slug, slug), ilike(teamRoles.name, cleanName)))
+        .limit(1);
+      if (existing) {
+        return res.status(409).json({ error: 'A team role with this name already exists.' });
+      }
+
+      const [created] = await db
+        .insert(teamRoles)
+        .values({
+          name: cleanName,
+          slug,
+          description: cleanDesc,
+          permissions: cleanPerms,
+          isSystem: false,
+          isActive: body.isActive !== false,
+          createdByAdminId: req.adminUser?.id || null,
+        })
+        .returning();
+
+      await writeAuditLog({
+        adminUserId: req.adminUser?.id,
+        actorEmail: req.adminUser?.email || 'admin',
+        actorRole: req.adminUser?.role || 'super_admin',
+        action: 'ADMIN_CREATED_TEAM_ROLE',
+        entityType: 'team_roles',
+        entityId: created.id,
+        details: { name: created.name, slug: created.slug, permissions: cleanPerms },
+        ipAddress: req.ip || '',
+      });
+
+      res.status(201).json({ ok: true, role: created });
+    } catch (err) {
+      console.error('Create team role error:', err);
+      res.status(500).json({ error: 'Unable to create team role.' });
+    }
+  });
+
+  app.patch('/api/admin/team-roles/:id', ...requireAdminPermission('team_roles'), async (req: AuthRequest, res) => {
+    try {
+      const roleId = req.params.id;
+      const [existing] = await db.select().from(teamRoles).where(eq(teamRoles.id, roleId)).limit(1);
+      if (!existing) {
+        return res.status(404).json({ error: 'Team role not found.' });
+      }
+      if (existing.isSystem || existing.slug === 'super_admin') {
+        return res.status(403).json({ error: 'The system Super Administrator role cannot be modified.' });
+      }
+
+      const body = (req.body || {}) as {
+        name?: string;
+        description?: string;
+        permissions?: string[];
+        isActive?: boolean;
+      };
+      const updates: Partial<typeof teamRoles.$inferInsert> = { updatedAt: new Date() };
+      if (typeof body.name === 'string') {
+        const cleanName = body.name.trim().slice(0, 80);
+        if (cleanName.length < 2) {
+          return res.status(400).json({ error: 'Role Name must be at least 2 characters.' });
+        }
+        updates.name = cleanName;
+      }
+      if (typeof body.description === 'string') {
+        updates.description = body.description.trim().slice(0, 300);
+      }
+      if (Array.isArray(body.permissions)) {
+        const cleanPerms = Array.from(
+          new Set(
+            body.permissions
+              .map((p) => String(p).trim())
+              .filter((p) => VALID_PERMISSION_KEYS.has(p) && p !== 'all')
+          )
+        );
+        if (cleanPerms.length === 0) {
+          return res.status(400).json({ error: 'At least one module permission is required.' });
+        }
+        updates.permissions = cleanPerms;
+      }
+      if (typeof body.isActive === 'boolean') {
+        updates.isActive = body.isActive;
+      }
+
+      const [updated] = await db
+        .update(teamRoles)
+        .set(updates)
+        .where(eq(teamRoles.id, roleId))
+        .returning();
+
+      await writeAuditLog({
+        adminUserId: req.adminUser?.id,
+        actorEmail: req.adminUser?.email || 'admin',
+        actorRole: req.adminUser?.role || 'super_admin',
+        action: 'ADMIN_UPDATED_TEAM_ROLE',
+        entityType: 'team_roles',
+        entityId: roleId,
+        details: { name: updated.name, permissions: updated.permissions, isActive: updated.isActive },
+        ipAddress: req.ip || '',
+      });
+
+      res.json({ ok: true, role: updated });
+    } catch (err) {
+      console.error('Update team role error:', err);
+      res.status(500).json({ error: 'Unable to update team role.' });
+    }
+  });
+
+  app.delete('/api/admin/team-roles/:id', ...requireAdminPermission('team_roles'), async (req: AuthRequest, res) => {
+    try {
+      const roleId = req.params.id;
+      const [existing] = await db.select().from(teamRoles).where(eq(teamRoles.id, roleId)).limit(1);
+      if (!existing) {
+        return res.status(404).json({ error: 'Team role not found.' });
+      }
+      if (existing.isSystem || existing.slug === 'super_admin') {
+        return res.status(403).json({ error: 'System Super Administrator role cannot be deleted.' });
+      }
+
+      const [assignedMember] = await db
+        .select({ id: adminUsers.id })
+        .from(adminUsers)
+        .where(or(eq(adminUsers.teamRoleId, roleId), eq(adminUsers.role, existing.slug)))
+        .limit(1);
+      if (assignedMember) {
+        return res.status(409).json({
+          error: 'Cannot delete a team role while team members are assigned to it. Reassign them first.',
+        });
+      }
+
+      await db.delete(teamRoles).where(eq(teamRoles.id, roleId));
+      await writeAuditLog({
+        adminUserId: req.adminUser?.id,
+        actorEmail: req.adminUser?.email || 'admin',
+        actorRole: req.adminUser?.role || 'super_admin',
+        action: 'ADMIN_DELETED_TEAM_ROLE',
+        entityType: 'team_roles',
+        entityId: roleId,
+        details: { name: existing.name, slug: existing.slug },
+        ipAddress: req.ip || '',
+      });
+
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Delete team role error:', err);
+      res.status(500).json({ error: 'Unable to delete team role.' });
+    }
+  });
+
+  app.post('/api/admin/team-members', ...requireAdminPermission('team_roles'), async (req: AuthRequest, res) => {
+    try {
+      const body = (req.body || {}) as {
+        fullName?: string;
+        email?: string;
+        phone?: string;
+        department?: string;
+        teamRoleId?: string;
+        password?: string;
+      };
+      const cleanName = String(body.fullName || '').trim().slice(0, 120);
+      const cleanEmail = normalizeEmailAddress(String(body.email || ''));
+      const cleanPhone = String(body.phone || '').trim().slice(0, 30);
+      const cleanDept = String(body.department || 'Operations').trim().slice(0, 80);
+      const teamRoleId = String(body.teamRoleId || '').trim();
+      const password = String(body.password || '');
+
+      if (cleanName.length < 2) {
+        return res.status(400).json({ error: 'Team member Full Name is required.' });
+      }
+      if (!cleanEmail) {
+        return res.status(400).json({ error: 'Valid work Email Address is required.' });
+      }
+      const pwdCheck = validatePasswordStrength(password);
+      if (!pwdCheck.ok) {
+        return res.status(400).json({ error: pwdCheck.error });
+      }
+      const [roleRow] = await db.select().from(teamRoles).where(eq(teamRoles.id, teamRoleId)).limit(1);
+      if (!roleRow || !roleRow.isActive) {
+        return res.status(400).json({ error: 'Please select an active Team Role.' });
+      }
+      if (roleRow.slug === 'super_admin' && req.adminUser?.role !== 'super_admin') {
+        return res.status(403).json({ error: 'Only a Super Administrator can assign the Super Administrator role.' });
+      }
+
+      const [existing] = await db
+        .select({ id: adminUsers.id })
+        .from(adminUsers)
+        .where(eq(adminUsers.email, cleanEmail))
+        .limit(1);
+      if (existing) {
+        return res.status(409).json({ error: 'A team member with this email already exists.' });
+      }
+
+      const passwordHash = await hashPasswordArgon2id(password);
+      const [created] = await db
+        .insert(adminUsers)
+        .values({
+          email: cleanEmail,
+          fullName: cleanName,
+          phone: cleanPhone,
+          department: cleanDept || 'Operations',
+          role: roleRow.slug,
+          teamRoleId: roleRow.id,
+          passwordHash,
+          isActive: true,
+        })
+        .returning();
+
+      await writeAuditLog({
+        adminUserId: req.adminUser?.id,
+        actorEmail: req.adminUser?.email || 'admin',
+        actorRole: req.adminUser?.role || 'super_admin',
+        action: 'ADMIN_CREATED_TEAM_MEMBER',
+        entityType: 'admin_users',
+        entityId: created.id,
+        details: { email: created.email, role: roleRow.slug },
+        ipAddress: req.ip || '',
+      });
+
+      res.status(201).json({
+        ok: true,
+        member: {
+          id: created.id,
+          email: created.email,
+          fullName: created.fullName,
+          role: created.role,
+          teamRoleId: created.teamRoleId,
+          department: created.department,
+          phone: created.phone,
+          isActive: created.isActive,
+          createdAt: created.createdAt.toISOString(),
+        },
+      });
+    } catch (err) {
+      console.error('Create team member error:', err);
+      res.status(500).json({ error: 'Unable to create team member.' });
+    }
+  });
+
+  app.patch('/api/admin/team-members/:id', ...requireAdminPermission('team_roles'), async (req: AuthRequest, res) => {
+    try {
+      const memberId = req.params.id;
+      const [existing] = await db.select().from(adminUsers).where(eq(adminUsers.id, memberId)).limit(1);
+      if (!existing) {
+        return res.status(404).json({ error: 'Team member not found.' });
+      }
+      if (isConfiguredAdminEmail(existing.email) && req.body?.isActive === false) {
+        return res.status(403).json({ error: 'Primary platform owner account cannot be deactivated.' });
+      }
+      if (existing.id === req.adminUser?.id && req.body?.isActive === false) {
+        return res.status(400).json({ error: 'You cannot deactivate your own active session.' });
+      }
+
+      const body = (req.body || {}) as {
+        fullName?: string;
+        phone?: string;
+        department?: string;
+        teamRoleId?: string;
+        isActive?: boolean;
+        newPassword?: string;
+      };
+      const updates: Partial<typeof adminUsers.$inferInsert> = { updatedAt: new Date() };
+      if (typeof body.fullName === 'string' && body.fullName.trim().length >= 2) {
+        updates.fullName = body.fullName.trim().slice(0, 120);
+      }
+      if (typeof body.phone === 'string') {
+        updates.phone = body.phone.trim().slice(0, 30);
+      }
+      if (typeof body.department === 'string' && body.department.trim()) {
+        updates.department = body.department.trim().slice(0, 80);
+      }
+      if (typeof body.teamRoleId === 'string' && body.teamRoleId.trim()) {
+        const [roleRow] = await db
+          .select()
+          .from(teamRoles)
+          .where(eq(teamRoles.id, body.teamRoleId.trim()))
+          .limit(1);
+        if (!roleRow) {
+          return res.status(400).json({ error: 'Selected team role does not exist.' });
+        }
+        if (isConfiguredAdminEmail(existing.email) && roleRow.slug !== 'super_admin') {
+          return res.status(403).json({ error: 'Primary platform owner must retain Super Administrator role.' });
+        }
+        updates.teamRoleId = roleRow.id;
+        updates.role = roleRow.slug;
+      }
+      if (typeof body.isActive === 'boolean') {
+        updates.isActive = body.isActive;
+      }
+      if (typeof body.newPassword === 'string' && body.newPassword.trim()) {
+        const pwdCheck = validatePasswordStrength(body.newPassword);
+        if (!pwdCheck.ok) {
+          return res.status(400).json({ error: pwdCheck.error });
+        }
+        updates.passwordHash = await hashPasswordArgon2id(body.newPassword);
+      }
+
+      const [updated] = await db
+        .update(adminUsers)
+        .set(updates)
+        .where(eq(adminUsers.id, memberId))
+        .returning();
+
+      if (updates.isActive === false || updates.passwordHash) {
+        await db
+          .update(userSessions)
+          .set({ revokedAt: new Date() })
+          .where(eq(userSessions.adminUserId, memberId));
+      }
+
+      await writeAuditLog({
+        adminUserId: req.adminUser?.id,
+        actorEmail: req.adminUser?.email || 'admin',
+        actorRole: req.adminUser?.role || 'super_admin',
+        action: 'ADMIN_UPDATED_TEAM_MEMBER',
+        entityType: 'admin_users',
+        entityId: memberId,
+        details: { email: updated.email, role: updated.role, isActive: updated.isActive },
+        ipAddress: req.ip || '',
+      });
+
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Update team member error:', err);
+      res.status(500).json({ error: 'Unable to update team member.' });
+    }
+  });
+
+  app.delete('/api/admin/team-members/:id', ...requireAdminPermission('team_roles'), async (req: AuthRequest, res) => {
+    try {
+      const memberId = req.params.id;
+      const [existing] = await db.select().from(adminUsers).where(eq(adminUsers.id, memberId)).limit(1);
+      if (!existing) {
+        return res.status(404).json({ error: 'Team member not found.' });
+      }
+      if (isConfiguredAdminEmail(existing.email) || existing.id === req.adminUser?.id) {
+        return res.status(403).json({ error: 'Cannot delete the primary platform owner or your active account.' });
+      }
+
+      await db.delete(adminUsers).where(eq(adminUsers.id, memberId));
+      await writeAuditLog({
+        adminUserId: req.adminUser?.id,
+        actorEmail: req.adminUser?.email || 'admin',
+        actorRole: req.adminUser?.role || 'super_admin',
+        action: 'ADMIN_DELETED_TEAM_MEMBER',
+        entityType: 'admin_users',
+        entityId: memberId,
+        details: { email: existing.email },
+        ipAddress: req.ip || '',
+      });
+
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Delete team member error:', err);
+      res.status(500).json({ error: 'Unable to delete team member.' });
+    }
+  });
+
+  app.get('/api/admin/compliance/overview', ...requireAdminPermission('compliance_kyc'), async (_req: AuthRequest, res) => {
     try {
       const [stats] = await db
         .select({
@@ -1984,7 +2488,7 @@ export async function createExpressApp(options?: {
     }
   });
 
-  app.get('/api/admin/compliance/users', requireAdminSession, async (req: AuthRequest, res) => {
+  app.get('/api/admin/compliance/users', ...requireAdminPermission('compliance_kyc'), async (req: AuthRequest, res) => {
     try {
       const q = String(req.query.q || '').trim().toLowerCase();
       const status = String(req.query.status || 'all').trim().toUpperCase();
@@ -2058,8 +2562,7 @@ export async function createExpressApp(options?: {
 
   app.patch(
     '/api/admin/compliance/users/:id/status',
-    requireAdminSession,
-    requireCsrfProtection,
+    ...requireAdminPermission('compliance_kyc'),
     async (req: AuthRequest, res) => {
       try {
         const userId = req.params.id;
@@ -2127,8 +2630,7 @@ export async function createExpressApp(options?: {
 
   app.post(
     '/api/admin/compliance/users/:id/kyc-review',
-    requireAdminSession,
-    requireCsrfProtection,
+    ...requireAdminPermission('compliance_kyc'),
     async (req: AuthRequest, res) => {
       try {
         const userId = req.params.id;
@@ -2199,7 +2701,7 @@ export async function createExpressApp(options?: {
     }
   );
 
-  app.get('/api/admin/compliance/users/export.csv', requireAdminSession, async (req: AuthRequest, res) => {
+  app.get('/api/admin/compliance/users/export.csv', ...requireAdminPermission('compliance_kyc'), async (req: AuthRequest, res) => {
     try {
       const rows = await db.select().from(users).orderBy(desc(users.createdAt));
       const headers = [
@@ -4215,7 +4717,9 @@ export async function createExpressApp(options?: {
       const statusFilter = String(req.query.status || 'all').toLowerCase();
       const q = String(req.query.q || '').trim().toLowerCase();
 
-      const isAdmin = ctx.roles.includes('super_admin');
+      const isAdmin =
+        ctx.roles.includes('super_admin') ||
+        adminHasPermission(req.adminUser, 'tripwise_payments');
       let effectiveRole: 'admin' | 'driver' | 'passenger' = 'passenger';
       if (requestedRole === 'admin' && isAdmin) effectiveRole = 'admin';
       else if (requestedRole === 'driver' && ctx.driverProfileId) effectiveRole = 'driver';

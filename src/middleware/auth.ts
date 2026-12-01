@@ -6,6 +6,7 @@ import {
   driverProfiles,
   passengerProfiles,
   profiles,
+  teamRoles,
   userRoles,
   userSessions,
   users,
@@ -61,6 +62,11 @@ export interface AdminUserRecord {
   email: string;
   fullName: string;
   role: string;
+  roleName: string;
+  teamRoleId: string | null;
+  permissions: string[];
+  department: string;
+  phone: string;
   isActive: boolean;
   lastLoginAt: Date | null;
   createdAt: Date;
@@ -91,6 +97,52 @@ export function isConfiguredAdminEmail(email: string): boolean {
   const envAdmin = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
   if (envAdmin && normalized === envAdmin) return true;
   return normalized === DEFAULT_OWNER_ADMIN_EMAIL;
+}
+
+export async function resolveAdminPermissionsAndRole(adm: typeof adminUsers.$inferSelect): Promise<{
+  roleName: string;
+  permissions: string[];
+}> {
+  if (adm.role === 'super_admin') {
+    return { roleName: 'Super Administrator', permissions: ['all'] };
+  }
+  const roleRow = adm.teamRoleId
+    ? (await db.select().from(teamRoles).where(eq(teamRoles.id, adm.teamRoleId)).limit(1))[0]
+    : (await db.select().from(teamRoles).where(eq(teamRoles.slug, adm.role)).limit(1))[0];
+
+  if (!roleRow || !roleRow.isActive) {
+    return { roleName: adm.role, permissions: [] };
+  }
+  const perms = Array.isArray(roleRow.permissions)
+    ? roleRow.permissions.filter((p): p is string => typeof p === 'string')
+    : [];
+  return { roleName: roleRow.name, permissions: perms };
+}
+
+export function adminHasPermission(admin: AdminUserRecord | undefined, permission: string): boolean {
+  if (!admin || !admin.isActive) return false;
+  if (admin.role === 'super_admin' || admin.permissions.includes('all')) return true;
+  return admin.permissions.includes(permission);
+}
+
+function inferAdminPermissionFromPath(pathStr: string): string {
+  const p = pathStr.toLowerCase();
+  if (p.startsWith('/api/admin/overview')) return 'dashboard';
+  if (p.startsWith('/api/admin/compliance')) return 'compliance_kyc';
+  if (p.startsWith('/api/admin/team-roles') || p.startsWith('/api/admin/team-members')) return 'team_roles';
+  if (p.startsWith('/api/admin/payment-settings')) return 'upi_settings';
+  if (p.startsWith('/api/admin/settlements')) return 'payment_verification';
+  if (p.startsWith('/api/admin/commission')) return 'commissions';
+  if (p.startsWith('/api/admin/drivers') && p.includes('/ledger')) return 'commissions';
+  if (p.startsWith('/api/admin/drivers')) return 'drivers';
+  if (p.startsWith('/api/admin/rides')) return 'rides';
+  if (p.startsWith('/api/admin/bookings') || p.startsWith('/api/admin/transactions')) return 'bookings';
+  if (p.startsWith('/api/admin/users')) return 'users';
+  if (p.startsWith('/api/admin/reviews')) return 'reviews';
+  if (p.startsWith('/api/admin/support-tickets')) return 'tickets';
+  if (p.startsWith('/api/admin/notifications')) return 'notifications';
+  if (p.startsWith('/api/admin/audit-logs')) return 'audit';
+  return 'all';
 }
 
 export async function loadAuthUserByProfileId(profileId: string): Promise<AuthUserContext | null> {
@@ -141,6 +193,47 @@ export async function loadAuthUserByProfileId(profileId: string): Promise<AuthUs
     roles: roleRows.map((r) => r.role),
     driverProfileId: driverProfile ? driverProfile.id : null,
     passengerProfileId: passengerProfile.id,
+  };
+}
+
+async function buildAdminAuthContext(adm: AdminUserRecord): Promise<AuthUserContext> {
+  const [matchingProfile] = await db
+    .select()
+    .from(profiles)
+    .where(eq(profiles.email, adm.email))
+    .limit(1);
+
+  if (matchingProfile) {
+    const ctx = await loadAuthUserByProfileId(matchingProfile.id);
+    if (ctx) {
+      const mergedRoles = Array.from(
+        new Set([
+          ...ctx.roles,
+          ...(adm.role === 'super_admin' || adm.permissions.includes('all')
+            ? ['super_admin']
+            : [adm.role]),
+        ])
+      );
+      return { ...ctx, roles: mergedRoles };
+    }
+  }
+
+  return {
+    uid: `adm-${adm.id}`,
+    email: adm.email,
+    profileId: adm.id,
+    fullName: adm.fullName,
+    phone: adm.phone || '',
+    dateOfBirth: '',
+    address: '',
+    gender: '',
+    city: 'Hyderabad',
+    roles:
+      adm.role === 'super_admin' || adm.permissions.includes('all')
+        ? ['super_admin', 'passenger']
+        : [adm.role],
+    driverProfileId: null,
+    passengerProfileId: null,
   };
 }
 
@@ -201,7 +294,24 @@ async function resolveCookieAdminSession(req: Request) {
     .limit(1);
   if (!adm || !adm.isActive) return null;
 
-  return { sess, adm };
+  const { roleName, permissions } = await resolveAdminPermissionsAndRole(adm);
+
+  const adminRecord: AdminUserRecord = {
+    id: adm.id,
+    email: adm.email,
+    fullName: adm.fullName,
+    role: adm.role,
+    roleName,
+    teamRoleId: adm.teamRoleId || null,
+    permissions,
+    department: adm.department || 'Platform Administration',
+    phone: adm.phone || '',
+    isActive: adm.isActive,
+    lastLoginAt: adm.lastLoginAt,
+    createdAt: adm.createdAt,
+  };
+
+  return { sess, adm: adminRecord };
 }
 
 async function resolveAuthToken(token: string): Promise<AuthUserContext | null> {
@@ -248,7 +358,7 @@ export const requireCsrfProtection = (
 
   const csrfToken = String(req.headers['x-csrf-token'] || '').trim();
   const expectedHash =
-    req.sessionRecord?.csrfTokenHash || req.adminSessionRecord?.csrfTokenHash || '';
+    req.adminSessionRecord?.csrfTokenHash || req.sessionRecord?.csrfTokenHash || '';
 
   if (!csrfToken || !expectedHash) {
     return res.status(403).json({ error: 'Missing CSRF security token. Please refresh and try again.' });
@@ -339,25 +449,18 @@ export const requireAdminSession = async (
   try {
     const resolved = await resolveCookieAdminSession(req);
     if (resolved) {
-      req.adminUser = {
-        id: resolved.adm.id,
-        email: resolved.adm.email,
-        fullName: resolved.adm.fullName,
-        role: resolved.adm.role,
-        isActive: resolved.adm.isActive,
-        lastLoginAt: resolved.adm.lastLoginAt,
-        createdAt: resolved.adm.createdAt,
-      };
+      req.adminUser = resolved.adm;
       req.adminSessionRecord = {
         id: resolved.sess.id,
         csrfTokenHash: resolved.sess.csrfTokenHash,
         expiresAt: resolved.sess.expiresAt,
       };
       req.authenticatedViaCookie = true;
+      req.authUser = await buildAdminAuthContext(resolved.adm);
       return next();
     }
 
-    // Backwards-compatible fallback for super_admin Bearer token sessions
+    // Fallback for super_admin Bearer token sessions
     const authHeader = req.headers.authorization;
     if (authHeader?.startsWith('Bearer ')) {
       const token = authHeader.slice('Bearer '.length).trim();
@@ -369,6 +472,11 @@ export const requireAdminSession = async (
           email: ctx.email,
           fullName: ctx.fullName,
           role: 'super_admin',
+          roleName: 'Super Administrator',
+          teamRoleId: null,
+          permissions: ['all'],
+          department: 'Executive Administration',
+          phone: ctx.phone || '',
           isActive: true,
           lastLoginAt: null,
           createdAt: new Date(),
@@ -384,11 +492,46 @@ export const requireAdminSession = async (
   }
 };
 
+export const requireAdminPermission = (permission: string) => [
+  requireAdminSession,
+  requireCsrfProtection,
+  (req: AuthRequest, res: Response, next: NextFunction) => {
+    if (!adminHasPermission(req.adminUser, permission)) {
+      return res.status(403).json({
+        error: `Access denied. Your team role (${req.adminUser?.roleName || 'Staff'}) does not include the "${permission}" permission.`,
+      });
+    }
+    next();
+  },
+];
+
 export const requireAuth = async (
   req: AuthRequest,
   res: Response,
   next: NextFunction
 ) => {
+  const isAdminPath = req.originalUrl.startsWith('/api/admin') || req.query.role === 'admin';
+
+  // When calling admin routes with an active admin cookie session, prefer admin cookie first
+  if (isAdminPath) {
+    try {
+      const resolvedAdmin = await resolveCookieAdminSession(req);
+      if (resolvedAdmin) {
+        req.adminUser = resolvedAdmin.adm;
+        req.adminSessionRecord = {
+          id: resolvedAdmin.sess.id,
+          csrfTokenHash: resolvedAdmin.sess.csrfTokenHash,
+          expiresAt: resolvedAdmin.sess.expiresAt,
+        };
+        req.authenticatedViaCookie = true;
+        req.authUser = await buildAdminAuthContext(resolvedAdmin.adm);
+        return next();
+      }
+    } catch {
+      // Fall through to Bearer / user cookie
+    }
+  }
+
   const authHeader = req.headers.authorization;
   if (authHeader?.startsWith('Bearer ')) {
     const token = authHeader.slice('Bearer '.length).trim();
@@ -412,12 +555,38 @@ export const requireAuth = async (
       if (authUser) {
         req.authUser = authUser;
         req.sessionUser = resolved.usr;
+        req.sessionRecord = {
+          id: resolved.sess.id,
+          csrfTokenHash: resolved.sess.csrfTokenHash,
+          rememberMe: resolved.sess.rememberMe,
+          expiresAt: resolved.sess.expiresAt,
+        };
         req.authenticatedViaCookie = true;
         return next();
       }
     }
   } catch (err) {
     console.error('Auth verification failed:', err);
+  }
+
+  // Allow admin session cookie on any authenticated route across the entire app
+  if (!isAdminPath) {
+    try {
+      const resolvedAdmin = await resolveCookieAdminSession(req);
+      if (resolvedAdmin) {
+        req.adminUser = resolvedAdmin.adm;
+        req.adminSessionRecord = {
+          id: resolvedAdmin.sess.id,
+          csrfTokenHash: resolvedAdmin.sess.csrfTokenHash,
+          expiresAt: resolvedAdmin.sess.expiresAt,
+        };
+        req.authenticatedViaCookie = true;
+        req.authUser = await buildAdminAuthContext(resolvedAdmin.adm);
+        return next();
+      }
+    } catch {
+      // Ignore
+    }
   }
 
   return res.status(401).json({ error: 'Authentication required. Please sign in.' });
@@ -455,16 +624,39 @@ export const optionalAuth = async (
   } catch {
     // Ignore optional cookie errors
   }
+  if (!req.authUser) {
+    try {
+      const resolvedAdmin = await resolveCookieAdminSession(req);
+      if (resolvedAdmin) {
+        req.adminUser = resolvedAdmin.adm;
+        req.authUser = await buildAdminAuthContext(resolvedAdmin.adm);
+      }
+    } catch {
+      // Ignore optional admin cookie errors
+    }
+  }
   next();
 };
 
 export const requireRole = (role: 'super_admin' | 'driver' | 'passenger') => {
   return (req: AuthRequest, res: Response, next: NextFunction) => {
-    if (!req.authUser) {
+    if (!req.authUser && !req.adminUser) {
       return res.status(401).json({ error: 'Authentication required.' });
     }
-    if (!req.authUser.roles.includes(role)) {
+    if (role === 'super_admin' && req.adminUser) {
+      const neededPerm = inferAdminPermissionFromPath(req.originalUrl || req.path || '');
+      if (!adminHasPermission(req.adminUser, neededPerm)) {
+        return res.status(403).json({
+          error: `Access denied. Your team role (${req.adminUser.roleName}) lacks permission for this module.`,
+        });
+      }
+      return requireCsrfProtection(req, res, next);
+    }
+    if (!req.authUser || !req.authUser.roles.includes(role)) {
       return res.status(403).json({ error: `Access denied. ${role.replace('_', ' ')} permission required.` });
+    }
+    if (role === 'super_admin' && req.authenticatedViaCookie) {
+      return requireCsrfProtection(req, res, next);
     }
     next();
   };
