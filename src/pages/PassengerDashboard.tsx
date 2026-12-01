@@ -331,7 +331,10 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
           )}
           <button
             type="button"
-            onClick={logout}
+            onClick={async () => {
+              await logout();
+              onNavigate('home');
+            }}
             className="px-3.5 py-2 rounded-xl border border-slate-200 text-slate-600 text-xs font-semibold hover:bg-slate-50 cursor-pointer"
           >
             Sign Out

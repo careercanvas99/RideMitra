@@ -47,7 +47,7 @@ function AppShell({
   const [currentPage, setCurrentPage] = useState<AppPage>(initialUrlState.startPage);
   const [adminRequestedTab, setAdminRequestedTab] = useState<AdminTab>('dashboard');
   const [searchParams, setSearchParams] = useState({
-    from: 'Hyderabad',
+    from: '',
     to: '',
     date: '',
     seats: 1,
@@ -159,9 +159,9 @@ function AppShell({
               />
             </button>
             <p className="text-slate-400 leading-relaxed">
-              Your Journey. Your People. Your Savings. Built for India from Hyderabad, Telangana.
+              Your Journey. Your People. Your Savings. Pan-India Shared Mobility Accessible From Anywhere Across India.
             </p>
-            <p className="text-[11px] text-slate-400">Currency: INR (₹) · India Intercity & Commute</p>
+            <p className="text-[11px] text-slate-400">ridemitra.live · admin@ridemitra.live · INR (₹)</p>
           </div>
 
           <div className="space-y-2">

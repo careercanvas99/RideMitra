@@ -77,9 +77,16 @@ import {
   verifyPasswordArgon2id,
 } from './src/lib/security.ts';
 import {
+  buildBroadcastAnnouncementEmailContent,
+  buildDriverBookingAlertEmailContent,
+  buildOfferRideDriverEmailContent,
   buildPasswordChangedEmailContent,
   buildPasswordResetEmailContent,
+  buildRiderTripDetailsEmailContent,
+  buildWelcomeUserEmailContent,
   getMailConfigStatus,
+  OFFICIAL_ADMIN_EMAIL,
+  OFFICIAL_MAIL_DOMAIN,
   sendTransactionalEmail,
 } from './src/lib/mailer.ts';
 import {
@@ -106,6 +113,96 @@ function escapeCsvCell(val: unknown): string {
     return `"${str.replace(/"/g, '""')}"`;
   }
   return str;
+}
+
+async function sendBookingLifecycleEmails(params: {
+  bookingId: string;
+  riderTitle: string;
+  driverTitle?: string;
+  paymentRef?: string;
+  txnId?: string;
+}) {
+  try {
+    if (!getMailConfigStatus().configured) return;
+    const [b] = await db.select().from(bookings).where(eq(bookings.id, params.bookingId)).limit(1);
+    if (!b) return;
+    const [ride] = await db.select().from(rides).where(eq(rides.id, b.rideId)).limit(1);
+    if (!ride) return;
+    const [veh] = await db.select().from(vehicles).where(eq(vehicles.id, ride.vehicleId)).limit(1);
+    const [drv] = await db
+      .select()
+      .from(driverProfiles)
+      .where(eq(driverProfiles.id, ride.driverProfileId))
+      .limit(1);
+    const [drvProf] = drv
+      ? await db.select().from(profiles).where(eq(profiles.id, drv.profileId)).limit(1)
+      : [undefined];
+    const [pax] = await db
+      .select()
+      .from(passengerProfiles)
+      .where(eq(passengerProfiles.id, b.passengerProfileId))
+      .limit(1);
+    const [paxProf] = pax
+      ? await db.select().from(profiles).where(eq(profiles.id, pax.profileId)).limit(1)
+      : [undefined];
+    const [payRow] = await db
+      .select()
+      .from(payments)
+      .where(eq(payments.bookingId, b.id))
+      .limit(1);
+
+    const vehicleLabel = veh
+      ? `${veh.makeModel}${veh.color ? ` (${veh.color})` : ''}`
+      : 'Verified Car';
+
+    if (paxProf?.email) {
+      const riderMail = buildRiderTripDetailsEmailContent({
+        riderName: paxProf.fullName || 'Rider',
+        statusTitle: params.riderTitle,
+        bookingId: b.id,
+        bookingStatus: b.bookingStatus,
+        originCity: ride.originCity,
+        destinationCity: ride.destinationCity,
+        pickupStop: b.pickupStop || ride.originCity,
+        dropoffStop: b.dropoffStop || ride.destinationCity,
+        originAddress: ride.originAddress,
+        destinationAddress: ride.destinationAddress,
+        departureTime: ride.departureTime,
+        estimatedArrivalTime: ride.estimatedArrivalTime,
+        seatsBooked: b.seatsBooked,
+        totalPayablePaise: b.totalPayablePaise,
+        paymentRef: params.paymentRef || payRow?.paymentRef || undefined,
+        txnId: params.txnId || payRow?.utrReference || undefined,
+        driverName: drvProf?.fullName || 'RideMitra Driver',
+        driverPhone: drvProf?.phone || undefined,
+        vehicleLabel,
+        vehiclePlate: veh?.registrationNumber || undefined,
+        instructions: ride.instructions || undefined,
+      });
+      await sendTransactionalEmail({ to: paxProf.email, ...riderMail }).catch(() => {});
+    }
+
+    if (params.driverTitle && drvProf?.email) {
+      const driverMail = buildDriverBookingAlertEmailContent({
+        driverName: drvProf.fullName || 'Driver',
+        eventTitle: params.driverTitle,
+        bookingId: b.id,
+        riderName: paxProf?.fullName || 'Rider',
+        originCity: ride.originCity,
+        destinationCity: ride.destinationCity,
+        pickupStop: b.pickupStop || ride.originCity,
+        dropoffStop: b.dropoffStop || ride.destinationCity,
+        departureTime: ride.departureTime,
+        seatsBooked: b.seatsBooked,
+        driverNetPaise: b.driverNetPaise,
+        adminCommissionPaise: b.adminCommissionPaise,
+        remainingSeats: ride.availableSeats,
+      });
+      await sendTransactionalEmail({ to: drvProf.email, ...driverMail }).catch(() => {});
+    }
+  } catch (err) {
+    console.error('Trip lifecycle email dispatch warning:', err instanceof Error ? err.message : 'Unknown error');
+  }
 }
 
 async function getActiveGlobalCommissionRule(txOrDb: DbTransaction | typeof db = db): Promise<CommissionRuleInput> {
@@ -539,6 +636,8 @@ export async function createExpressApp(options?: {
       res.json({
         mailConfigured: mail.configured,
         mailProvider: mail.provider,
+        mailDomain: mail.domain,
+        mailFrom: mail.adminEmail,
         aadhaarProviderConfigured: aadhaar.configured,
         aadhaarProviderName: aadhaar.providerName,
         adminBootstrapped: (admCountRow?.count || 0) > 0,
@@ -808,6 +907,16 @@ export async function createExpressApp(options?: {
         user: createdUser,
         rememberMe: false,
       });
+
+      if (getMailConfigStatus().configured) {
+        const welcome = buildWelcomeUserEmailContent({
+          fullName: createdUser.fullName,
+          email: cleanEmail,
+          city: createdUser.city,
+          state: createdUser.state,
+        });
+        void sendTransactionalEmail({ to: cleanEmail, ...welcome }).catch(() => {});
+      }
 
       res.status(201).json({
         ok: true,
@@ -3850,7 +3959,43 @@ export async function createExpressApp(options?: {
         details: { originCity, destinationCity, seats, pricePaise },
       });
 
-      res.status(201).json({ ride: created });
+      const mailCfg = getMailConfigStatus();
+      const driverEmailTo = ctx.email;
+      const stopCities = Array.isArray(stops)
+        ? stops
+            .map((s) => ((s as { city?: string })?.city || '').trim())
+            .filter(Boolean)
+        : [];
+      if (mailCfg.configured && driverEmailTo) {
+        const offerEmail = buildOfferRideDriverEmailContent({
+          driverName: ctx.fullName || 'Driver',
+          rideId: created.id,
+          originCity: created.originCity,
+          originAddress: created.originAddress,
+          destinationCity: created.destinationCity,
+          destinationAddress: created.destinationAddress,
+          departureTime: created.departureTime,
+          estimatedArrivalTime: created.estimatedArrivalTime,
+          distanceKm: created.distanceKm,
+          durationMinutes: created.durationMinutes,
+          vehicleLabel: `${veh.makeModel}${veh.registrationNumber ? ` (${veh.registrationNumber})` : ''}`,
+          availableSeats: created.availableSeats,
+          pricePerSeatPaise: created.pricePerSeatPaise,
+          instantBook: created.instantBook,
+          stops: stopCities,
+          instructions: created.instructions || undefined,
+        });
+        void sendTransactionalEmail({ to: driverEmailTo, ...offerEmail }).catch(() => {});
+      }
+
+      res.status(201).json({
+        ride: created,
+        emailNotification: {
+          sent: mailCfg.configured && Boolean(driverEmailTo),
+          fromAddress: mailCfg.adminEmail,
+          mailConfigured: mailCfg.configured,
+        },
+      });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : '';
       if (msg === 'DRIVER_COMMISSION_RESTRICTED') {
@@ -4067,6 +4212,26 @@ export async function createExpressApp(options?: {
           unpaidRides: result.wallet?.unpaidCompletedRidesCount,
         },
       });
+
+      if ((status === 'completed' || status === 'cancelled') && getMailConfigStatus().configured) {
+        const affectedBookings = await db
+          .select({ id: bookings.id, bookingStatus: bookings.bookingStatus })
+          .from(bookings)
+          .where(eq(bookings.rideId, rideId));
+        for (const ab of affectedBookings) {
+          if (status === 'completed' && ab.bookingStatus === 'completed') {
+            void sendBookingLifecycleEmails({
+              bookingId: ab.id,
+              riderTitle: 'Trip Completed — Thank You for Riding with RideMitra',
+            });
+          } else if (status === 'cancelled' && ab.bookingStatus === 'cancelled') {
+            void sendBookingLifecycleEmails({
+              bookingId: ab.id,
+              riderTitle: 'Ride Cancelled by Driver',
+            });
+          }
+        }
+      }
 
       res.json(result);
     } catch (err: unknown) {
@@ -4650,6 +4815,18 @@ export async function createExpressApp(options?: {
         });
       }
 
+      void sendBookingLifecycleEmails({
+        bookingId: txSaved.booking.id,
+        riderTitle: txSaved.ride?.instantBook
+          ? 'Trip Confirmed & Paytm Paid'
+          : 'Booking Request Sent (Paytm Paid)',
+        driverTitle: txSaved.ride?.instantBook
+          ? 'New Instant Seat Confirmed (Paytm Paid)'
+          : 'New Paid Booking Request — Approval Needed',
+        paymentRef: verifyRes.details.orderId,
+        txnId: verifyRes.details.txnId,
+      });
+
       res.json({
         verified: true,
         purpose: 'booking',
@@ -5191,6 +5368,14 @@ export async function createExpressApp(options?: {
         }
       });
 
+      void sendBookingLifecycleEmails({
+        bookingId: updated.id,
+        riderTitle:
+          decision === 'accept'
+            ? 'Seat Confirmed by Driver'
+            : 'Booking Request Declined by Driver',
+      });
+
       res.json({ booking: updated });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : '';
@@ -5269,6 +5454,12 @@ export async function createExpressApp(options?: {
         entityType: 'bookings',
         entityId: bookingId,
         details: { reason: reason || 'Cancelled', commissionGenerated: 0 },
+      });
+
+      void sendBookingLifecycleEmails({
+        bookingId,
+        riderTitle: 'Booking Cancelled (₹0 Commission)',
+        driverTitle: 'Rider Booking Cancelled',
       });
 
       res.json(result);
@@ -8367,21 +8558,144 @@ export async function createExpressApp(options?: {
     }
   });
 
+  app.get('/api/admin/email-status', requireAuth, requireRole('super_admin'), async (_req, res) => {
+    const mailCfg = getMailConfigStatus();
+    res.json({
+      domain: mailCfg.domain || OFFICIAL_MAIL_DOMAIN,
+      adminEmail: mailCfg.adminEmail || OFFICIAL_ADMIN_EMAIL,
+      fromAddress: mailCfg.fromAddress,
+      replyTo: mailCfg.replyTo,
+      provider: mailCfg.provider,
+      configured: mailCfg.configured,
+    });
+  });
+
+  app.post('/api/admin/email-test', requireAuth, requireRole('super_admin'), rateLimit(10, 60000), async (req: AuthRequest, res) => {
+    try {
+      const targetEmail = String((req.body as { to?: string })?.to || req.authUser?.email || OFFICIAL_ADMIN_EMAIL)
+        .trim()
+        .toLowerCase();
+      if (!targetEmail || !targetEmail.includes('@')) {
+        return res.status(400).json({ error: 'Valid recipient email address is required.' });
+      }
+      const mailCfg = getMailConfigStatus();
+      if (!mailCfg.configured) {
+        return res.status(503).json({
+          ok: false,
+          mailConfigured: false,
+          fromAddress: mailCfg.fromAddress,
+          error: 'SMTP / Resend credentials are not configured in server Secrets yet.',
+        });
+      }
+      const content = buildBroadcastAnnouncementEmailContent({
+        recipientName: req.authUser?.fullName || 'RideMitra Administrator',
+        title: `Test Email from ${OFFICIAL_MAIL_DOMAIN}`,
+        body: `Your RideMitra domain (${OFFICIAL_MAIL_DOMAIN}) and sender mailbox (${OFFICIAL_ADMIN_EMAIL}) are verified and delivering transactional emails.`,
+      });
+      const sent = await sendTransactionalEmail({ to: targetEmail, ...content });
+      if (!sent.ok) {
+        return res.status(502).json({
+          ok: false,
+          mailConfigured: true,
+          fromAddress: mailCfg.fromAddress,
+          error: sent.error || 'Email delivery failed.',
+        });
+      }
+      res.json({
+        ok: true,
+        mailConfigured: true,
+        fromAddress: mailCfg.fromAddress,
+        to: targetEmail,
+      });
+    } catch (err) {
+      console.error('Admin email test failed:', err);
+      res.status(500).json({ error: 'Failed to send test email.' });
+    }
+  });
+
   app.post('/api/admin/notifications/broadcast', requireAuth, requireRole('super_admin'), async (req: AuthRequest, res) => {
     try {
-      const { title, body } = req.body as { title?: string; body?: string };
+      const { title, body, sendEmail } = req.body as {
+        title?: string;
+        body?: string;
+        sendEmail?: boolean;
+      };
       if (!title?.trim() || !body?.trim()) {
         return res.status(400).json({ error: 'Title and message body are required.' });
       }
+      const cleanTitle = title.trim();
+      const cleanBody = body.trim();
+      const shouldEmail = sendEmail !== false;
+
       const realProfiles = await db.select().from(profiles).where(eq(profiles.isDemo, false));
+      const allUsers = await db.select().from(users);
+
       for (const p of realProfiles) {
         await db.insert(notifications).values({
           profileId: p.id,
-          title: title.trim(),
-          body: body.trim(),
+          title: cleanTitle,
+          body: cleanBody,
           category: 'system',
         });
       }
+
+      // Collect unique active email recipients across registered users and live profiles
+      const suspendedEmails = new Set<string>();
+      const suspendedProfileIds = new Set<string>();
+      for (const u of allUsers) {
+        if (u.accountStatus === 'suspended') {
+          if (u.email) suspendedEmails.add(u.email.trim().toLowerCase());
+          if (u.profileId) suspendedProfileIds.add(u.profileId);
+        }
+      }
+
+      const recipientMap = new Map<string, string>();
+      for (const p of realProfiles) {
+        if (suspendedProfileIds.has(p.id)) continue;
+        const em = (p.email || '').trim().toLowerCase();
+        if (em && !suspendedEmails.has(em) && em.includes('@') && !em.endsWith('@demo.ridemitra.in')) {
+          recipientMap.set(em, p.fullName || 'RideMitra Member');
+        }
+      }
+      for (const u of allUsers) {
+        if (u.accountStatus === 'suspended') continue;
+        const em = (u.email || '').trim().toLowerCase();
+        if (em && em.includes('@') && !em.endsWith('@demo.ridemitra.in')) {
+          if (!recipientMap.has(em)) {
+            recipientMap.set(em, u.fullName || 'RideMitra Member');
+          }
+        }
+      }
+
+      const mailCfg = getMailConfigStatus();
+      let emailedCount = 0;
+      let emailFailedCount = 0;
+
+      if (shouldEmail && mailCfg.configured && recipientMap.size > 0) {
+        const recipients = Array.from(recipientMap.entries());
+        const batchSize = 5;
+        for (let i = 0; i < recipients.length; i += batchSize) {
+          const chunk = recipients.slice(i, i + batchSize);
+          const results = await Promise.allSettled(
+            chunk.map(([emailAddr, name]) => {
+              const mailPayload = buildBroadcastAnnouncementEmailContent({
+                recipientName: name,
+                title: cleanTitle,
+                body: cleanBody,
+              });
+              return sendTransactionalEmail({ to: emailAddr, ...mailPayload });
+            })
+          );
+          for (const r of results) {
+            if (r.status === 'fulfilled' && r.value.ok) {
+              emailedCount += 1;
+            } else {
+              emailFailedCount += 1;
+            }
+          }
+        }
+      }
+
       await writeAuditLog({
         actorProfileId: req.authUser!.profileId,
         actorEmail: req.authUser!.email,
@@ -8389,9 +8703,25 @@ export async function createExpressApp(options?: {
         action: 'NOTIFICATION_BROADCAST',
         entityType: 'notifications',
         entityId: 'broadcast',
-        details: { recipientCount: realProfiles.length, title },
+        details: {
+          recipientCount: realProfiles.length,
+          totalEmailRecipients: recipientMap.size,
+          emailedCount,
+          emailFailedCount,
+          sendEmail: shouldEmail,
+          fromAddress: mailCfg.adminEmail,
+          title: cleanTitle,
+        },
       });
-      res.json({ sentCount: realProfiles.length });
+      res.json({
+        sentCount: realProfiles.length,
+        totalEmailRecipients: recipientMap.size,
+        emailedCount,
+        emailFailedCount,
+        mailConfigured: mailCfg.configured,
+        mailProvider: mailCfg.provider,
+        fromAddress: mailCfg.adminEmail,
+      });
     } catch (err) {
       console.error('Broadcast failed:', err);
       res.status(500).json({ error: 'Failed to send broadcast notification' });

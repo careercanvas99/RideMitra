@@ -9,7 +9,7 @@ import {
   useMap,
   useMapsLibrary,
 } from '@vis.gl/react-google-maps';
-import { MapPin, Navigation, Route } from 'lucide-react';
+import { ExternalLink, MapPin, Navigation, Route } from 'lucide-react';
 import { haversineDistanceKm, INDIAN_CITIES } from '../lib/indianCities';
 
 export interface MapPoint {
@@ -35,6 +35,45 @@ interface ComputedRouteLike {
   viewport?: unknown;
   distanceMeters?: number;
   durationMillis?: number;
+}
+
+function buildGoogleMapsNavUrl(origin: MapPoint, destination: MapPoint, stops: MapPoint[] = []): string {
+  const params = new URLSearchParams({
+    api: '1',
+    origin: `${origin.lat},${origin.lng}`,
+    destination: `${destination.lat},${destination.lng}`,
+    travelmode: 'driving',
+  });
+  if (stops.length > 0) {
+    params.set(
+      'waypoints',
+      stops.map((s) => `${s.lat},${s.lng}`).join('|')
+    );
+  }
+  return `https://www.google.com/maps/dir/?${params.toString()}`;
+}
+
+function MapCameraSync({ origin, destination }: { origin?: MapPoint; destination?: MapPoint }) {
+  const map = useMap();
+  const coreLib = useMapsLibrary('core');
+
+  useEffect(() => {
+    if (!map || !origin) return;
+    if (destination && coreLib && (coreLib as unknown as { LatLngBounds?: new () => { extend: (pt: { lat: number; lng: number }) => void } }).LatLngBounds) {
+      const BoundsCtor = (coreLib as unknown as { LatLngBounds: new () => { extend: (pt: { lat: number; lng: number }) => void } }).LatLngBounds;
+      const bounds = new BoundsCtor();
+      bounds.extend({ lat: origin.lat, lng: origin.lng });
+      bounds.extend({ lat: destination.lat, lng: destination.lng });
+      (map as unknown as { fitBounds: (b: unknown, padding?: number) => void }).fitBounds(bounds, 48);
+    } else if (!destination) {
+      (map as unknown as { panTo: (pt: { lat: number; lng: number }) => void }).panTo({
+        lat: origin.lat,
+        lng: origin.lng,
+      });
+    }
+  }, [map, coreLib, origin?.lat, origin?.lng, destination?.lat, destination?.lng]);
+
+  return null;
 }
 
 function GoogleRouteLayer({ origin, destination, stops = [], onRouteCalculated }: RouteOverlayProps) {
@@ -116,23 +155,41 @@ function GoogleRouteLayer({ origin, destination, stops = [], onRouteCalculated }
     };
   }, [routesLib, map, origin.lat, origin.lng, destination.lat, destination.lng, stops.length]);
 
-  if (!routeSummary) return null;
-  const hrs = Math.floor(routeSummary.mins / 60);
-  const remMins = routeSummary.mins % 60;
+  const fallbackKm = haversineDistanceKm(origin.lat, origin.lng, destination.lat, destination.lng);
+  const fallbackMins = Math.max(20, Math.round((fallbackKm / 62) * 60));
+  const km = routeSummary?.km ?? fallbackKm;
+  const mins = routeSummary?.mins ?? fallbackMins;
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  const navUrl = buildGoogleMapsNavUrl(origin, destination, stops);
 
   return (
-    <div className="absolute bottom-3 left-3 z-10 bg-white/95 backdrop-blur-sm border border-slate-200 rounded-xl px-3.5 py-2 shadow-sm text-xs flex items-center gap-3">
-      <span className="font-semibold text-[#14213D] tabular-nums">{routeSummary.km} km</span>
-      <span className="text-slate-300" aria-hidden="true">·</span>
-      <span className="font-semibold text-[#20A66A] tabular-nums">
-        {hrs > 0 ? `${hrs}h ${remMins}m` : `${remMins}m`}
-      </span>
-      {routeSummary.alts > 0 && (
-        <>
-          <span className="text-slate-300" aria-hidden="true">·</span>
-          <span className="text-slate-500">+{routeSummary.alts} alt route</span>
-        </>
-      )}
+    <div className="absolute bottom-3 left-3 right-3 z-10 flex flex-wrap items-center justify-between gap-2 pointer-events-none">
+      <div className="pointer-events-auto bg-white/95 backdrop-blur-sm border border-slate-200 rounded-xl px-3.5 py-2 shadow-sm text-xs flex items-center gap-2.5">
+        <Navigation className="w-3.5 h-3.5 text-[#20A66A]" />
+        <span className="font-semibold text-[#14213D] tabular-nums">{km} km</span>
+        <span className="text-slate-300" aria-hidden="true">·</span>
+        <span className="font-semibold text-[#20A66A] tabular-nums">
+          {hrs > 0 ? `${hrs}h ${remMins}m` : `${remMins}m`}
+        </span>
+        {routeSummary && routeSummary.alts > 0 && (
+          <>
+            <span className="text-slate-300" aria-hidden="true">·</span>
+            <span className="text-slate-500">+{routeSummary.alts} alt</span>
+          </>
+        )}
+      </div>
+
+      <a
+        href={navUrl}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="pointer-events-auto bg-[#14213D] hover:bg-[#1e2f54] text-white rounded-xl px-3 py-2 shadow-sm text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
+      >
+        <Navigation className="w-3.5 h-3.5 text-[#20A66A]" />
+        <span>Open Turn-by-Turn Navigation</span>
+        <ExternalLink className="w-3 h-3 opacity-80" />
+      </a>
     </div>
   );
 }
@@ -158,7 +215,7 @@ function FallbackCorridorMap({
 }: MapsViewProps) {
   const fallbackKm =
     origin && destination ? haversineDistanceKm(origin.lat, origin.lng, destination.lat, destination.lng) : 575;
-  const fallbackMins = Math.max(30, Math.round((fallbackKm / 65) * 60));
+  const fallbackMins = Math.max(30, Math.round((fallbackKm / 62) * 60));
 
   useEffect(() => {
     if (origin && destination) {
@@ -170,37 +227,42 @@ function FallbackCorridorMap({
     }
   }, [origin?.lat, origin?.lng, destination?.lat, destination?.lng, fallbackKm, fallbackMins]);
 
-  // Clearly labeled offline/demo corridor map (never masquerades as live Google Maps)
-  const minLat = 8;
-  const maxLat = 24;
-  const minLng = 71;
-  const maxLng = 85;
+  // Pan-India geographic projection bounds (covers Kashmir to Kanyakumari, Gujarat to Northeast)
+  const minLat = 7;
+  const maxLat = 36;
+  const minLng = 68;
+  const maxLng = 97.5;
   const project = (lat: number, lng: number) => {
     const x = ((lng - minLng) / (maxLng - minLng)) * 100;
     const y = (1 - (lat - minLat) / (maxLat - minLat)) * 100;
     return {
       x: Math.max(8, Math.min(92, x)),
-      y: Math.max(10, Math.min(90, y)),
+      y: Math.max(12, Math.min(88, y)),
     };
   };
 
-  const pOrig = origin ? project(origin.lat, origin.lng) : project(17.385, 78.4867);
-  const pDest = destination ? project(destination.lat, destination.lng) : project(12.9716, 77.5946);
+  const pOrig = origin ? project(origin.lat, origin.lng) : project(28.6139, 77.209);
+  const pDest = destination ? project(destination.lat, destination.lng) : project(19.076, 72.8777);
   const hrs = Math.floor(fallbackMins / 60);
   const mins = fallbackMins % 60;
+  const googleNavUrl = origin && destination ? buildGoogleMapsNavUrl(origin, destination, stops) : null;
 
   return (
     <div
       className={`relative w-full ${heightClass} rounded-2xl border border-slate-200 bg-[#EEF3F8] overflow-hidden flex flex-col justify-between`}
     >
-      <div className="flex items-center justify-between px-4 py-2.5 bg-white/90 border-b border-slate-200 z-10 text-xs">
-        <div className="flex items-center gap-2 font-semibold text-[#14213D]">
-          <Route className="w-4 h-4 text-[#20A66A]" />
-          <span>Demo Route Preview Map (Fallback Corridor Estimate)</span>
+      <div className="flex items-center justify-between px-4 py-2.5 bg-white/95 border-b border-slate-200 z-10 text-xs gap-2">
+        <div className="flex items-center gap-2 font-semibold text-[#14213D] min-w-0">
+          <Route className="w-4 h-4 text-[#20A66A] shrink-0" />
+          <span className="truncate">
+            {origin && destination
+              ? `Route Navigation: ${origin.label} → ${destination.label}`
+              : 'Pan-India Route Preview Map'}
+          </span>
         </div>
         {origin && destination && (
-          <span className="text-slate-600 tabular-nums font-medium">
-            ~{fallbackKm} km · {hrs}h {mins}m
+          <span className="text-slate-700 tabular-nums font-semibold shrink-0">
+            ~{fallbackKm} km · {hrs > 0 ? `${hrs}h ${mins}m` : `${mins}m`}
           </span>
         )}
       </div>
@@ -244,7 +306,7 @@ function FallbackCorridorMap({
             className="absolute -translate-x-1/2 -translate-y-1/2 flex flex-col items-center"
           >
             <span className="px-2 py-0.5 rounded bg-[#14213D] text-white text-[11px] font-semibold shadow whitespace-nowrap mb-1">
-              {origin.label}
+              From: {origin.label}
             </span>
             <span className="w-3.5 h-3.5 rounded-full bg-[#20A66A] border-2 border-white shadow" />
           </div>
@@ -272,13 +334,13 @@ function FallbackCorridorMap({
             className="absolute -translate-x-1/2 -translate-y-1/2 flex flex-col items-center"
           >
             <span className="px-2 py-0.5 rounded bg-[#14213D] text-white text-[11px] font-semibold shadow whitespace-nowrap mb-1">
-              {destination.label}
+              To: {destination.label}
             </span>
             <span className="w-3.5 h-3.5 rounded-full bg-[#FFB703] border-2 border-white shadow" />
           </div>
         )}
 
-        {ridePins.slice(0, 6).map((rp) => {
+        {ridePins.slice(0, 8).map((rp) => {
           const p = project(rp.lat, rp.lng);
           return (
             <button
@@ -294,16 +356,18 @@ function FallbackCorridorMap({
         })}
       </div>
 
-      <div className="px-4 py-2 bg-white/90 border-t border-slate-200 z-10 flex items-center justify-between text-[11px] text-slate-500">
-        <span>Not live Google Maps telemetry — showing estimated highway corridor</span>
-        {origin && destination && (
+      <div className="px-4 py-2.5 bg-white/95 border-t border-slate-200 z-10 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
+        <span>Estimated Pan-India highway corridor</span>
+        {googleNavUrl && origin && destination && (
           <a
-            href={`https://www.openstreetmap.org/directions?engine=fossgis_osrm_car&route=${origin.lat}%2C${origin.lng}%3B${destination.lat}%2C${destination.lng}`}
+            href={googleNavUrl}
             target="_blank"
             rel="noopener noreferrer"
-            className="text-[#14213D] font-semibold hover:underline"
+            className="px-2.5 py-1 rounded-lg bg-[#14213D] hover:bg-[#1e2f54] text-white font-semibold inline-flex items-center gap-1 transition-colors"
           >
-            Open in OpenStreetMap
+            <Navigation className="w-3 h-3 text-[#20A66A]" />
+            <span>Navigate in Google Maps</span>
+            <ExternalLink className="w-2.5 h-2.5" />
           </a>
         )}
       </div>
@@ -322,7 +386,7 @@ function LiveGoogleMapView(props: MapsViewProps) {
 
   const defaultCenter = origin
     ? { lat: origin.lat, lng: origin.lng }
-    : { lat: 17.385, lng: 78.4867 };
+    : { lat: 21.1458, lng: 79.0882 };
 
   return (
     <div className={`relative w-full ${heightClass} rounded-2xl overflow-hidden border border-slate-200 bg-slate-100`}>
@@ -335,7 +399,7 @@ function LiveGoogleMapView(props: MapsViewProps) {
       <GoogleMap
         mapId="DEMO_MAP_ID"
         defaultCenter={defaultCenter}
-        defaultZoom={origin && destination ? 6 : 11}
+        defaultZoom={origin && destination ? 6 : 5}
         gestureHandling="greedy"
         disableDefaultUI={false}
         internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
@@ -355,6 +419,8 @@ function LiveGoogleMapView(props: MapsViewProps) {
           onMapPick({ lat, lng, nearestCity: nearest.name });
         }}
       >
+        <MapCameraSync origin={origin} destination={destination} />
+
         {origin && (
           <AdvancedMarker position={{ lat: origin.lat, lng: origin.lng }} title={origin.label}>
             <Pin background="#20A66A" borderColor="#14213D" glyphColor="#FFFFFF" />

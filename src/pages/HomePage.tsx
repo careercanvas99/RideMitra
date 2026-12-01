@@ -1,8 +1,8 @@
 import React, { useState } from 'react';
-import { ArrowRight, Calendar, CheckCircle2, MapPin, Shield, Users } from 'lucide-react';
+import { ArrowRight, Calendar, CheckCircle2, MapPin, Navigation, Shield, Users } from 'lucide-react';
 import { LocationInput } from '../components/LocationInput';
 import { MapsView } from '../components/MapsView';
-import { findCityCoordinates, POPULAR_CORRIDORS } from '../lib/indianCities';
+import { findCityCoordinates, matchCityCoordinates, POPULAR_CORRIDORS } from '../lib/indianCities';
 import { AppPage } from '../types/ridemitra';
 
 interface HomePageProps {
@@ -13,19 +13,59 @@ interface HomePageProps {
 }
 
 export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: HomePageProps) {
-  const [from, setFrom] = useState('Hyderabad');
-  const [to, setTo] = useState('Bengaluru');
+  const [from, setFrom] = useState('');
+  const [to, setTo] = useState('');
+  const [fromCoords, setFromCoords] = useState<{ lat: number; lng: number; label: string } | null>(null);
+  const [toCoords, setToCoords] = useState<{ lat: number; lng: number; label: string } | null>(null);
+  const [showRouteInHero, setShowRouteInHero] = useState(false);
   const [date, setDate] = useState('');
   const [seats, setSeats] = useState(1);
   const [previewCorridor, setPreviewCorridor] = useState(POPULAR_CORRIDORS[0]);
+
+  const handleFromChange = (val: string) => {
+    setFrom(val);
+    const matched = matchCityCoordinates(val);
+    if (matched) {
+      setFromCoords({ lat: matched.lat, lng: matched.lng, label: matched.name });
+      setShowRouteInHero(true);
+    } else if (!val.trim()) {
+      setFromCoords(null);
+    }
+  };
+
+  const handleToChange = (val: string) => {
+    setTo(val);
+    const matched = matchCityCoordinates(val);
+    if (matched) {
+      setToCoords({ lat: matched.lat, lng: matched.lng, label: matched.name });
+      setShowRouteInHero(true);
+    } else if (!val.trim()) {
+      setToCoords(null);
+    }
+  };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     onSearch({ from, to, date, seats });
   };
 
-  const orig = findCityCoordinates(previewCorridor.from);
-  const dest = findCityCoordinates(previewCorridor.to);
+  const fallbackOrigCity = findCityCoordinates(previewCorridor.from);
+  const fallbackDestCity = findCityCoordinates(previewCorridor.to);
+  const orig = fromCoords || {
+    lat: fallbackOrigCity.lat,
+    lng: fallbackOrigCity.lng,
+    label: fallbackOrigCity.name,
+  };
+  const dest =
+    toCoords ||
+    (fromCoords
+      ? undefined
+      : {
+          lat: fallbackDestCity.lat,
+          lng: fallbackDestCity.lng,
+          label: fallbackDestCity.name,
+        });
+  const hasUserRouteSelection = Boolean(fromCoords || toCoords);
 
   return (
     <div className="space-y-16 pb-20">
@@ -34,7 +74,7 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
         <div className="max-w-7xl mx-auto px-4 sm:px-6 py-12 lg:py-16 grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
           <div className="lg:col-span-7 flex flex-col justify-center space-y-6">
             <p className="text-xs font-semibold tracking-wide text-[#FFB703]">
-              Launching in Hyderabad, Telangana · Expanding Across India
+              Pan-India Shared Mobility · Access From Anywhere Across India
             </p>
             <h1
               className="text-3xl sm:text-5xl font-extrabold tracking-tight leading-tight text-white"
@@ -43,7 +83,7 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
               Your Next Journey Starts With a Shared Ride.
             </h1>
             <p className="text-base sm:text-lg text-slate-200 max-w-xl leading-relaxed">
-              Find people travelling your way. Share the journey. Save money.
+              Find people travelling your way across all Indian states and cities. Share the journey. Save money.
             </p>
 
             {/* Primary Search Form */}
@@ -54,9 +94,13 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
               <div className="lg:col-span-3">
                 <LocationInput
                   label="Leaving From"
-                  placeholder="Hyderabad"
+                  placeholder="Delhi, Mumbai, Hyderabad..."
                   value={from}
-                  onChange={setFrom}
+                  onChange={handleFromChange}
+                  onSelectLocation={(loc) => {
+                    setFromCoords({ lat: loc.lat, lng: loc.lng, label: loc.city });
+                    setShowRouteInHero(true);
+                  }}
                   allowCurrentLocation
                   mapsEnabled={mapsEnabled}
                 />
@@ -64,9 +108,13 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
               <div className="lg:col-span-3">
                 <LocationInput
                   label="Going To"
-                  placeholder="Bengaluru"
+                  placeholder="Jaipur, Pune, Bengaluru..."
                   value={to}
-                  onChange={setTo}
+                  onChange={handleToChange}
+                  onSelectLocation={(loc) => {
+                    setToCoords({ lat: loc.lat, lng: loc.lng, label: loc.city });
+                    setShowRouteInHero(true);
+                  }}
                   mapsEnabled={mapsEnabled}
                 />
               </div>
@@ -114,24 +162,58 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
             </form>
           </div>
 
-          {/* Right Hero Visual */}
-          <div className="lg:col-span-5 flex">
-            <div className="relative w-full min-h-[260px] lg:h-full rounded-2xl overflow-hidden bg-[#1b2b4e] border border-white/10">
-              <img
-                src="/src/assets/images/hero_indian_highway_1795674178190.jpg"
-                alt="Modern SUV travelling on an Indian expressway at golden hour"
-                referrerPolicy="no-referrer"
-                className="w-full h-full object-cover"
-                onError={(e) => {
-                  (e.currentTarget as HTMLImageElement).style.display = 'none';
-                }}
-              />
-              <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-[#14213D]/95 via-[#14213D]/60 to-transparent p-5">
-                <p className="text-xs font-medium text-slate-200">
-                  Verified Intercity & Daily Commutes · Transparent INR Pricing
-                </p>
+          {/* Right Hero Visual / Live Route Navigation Map */}
+          <div className="lg:col-span-5 flex flex-col gap-2">
+            {showRouteInHero || hasUserRouteSelection ? (
+              <div className="bg-white rounded-2xl p-3 text-[#172033] shadow-lg flex-1 flex flex-col justify-between gap-2">
+                <div className="flex items-center justify-between gap-2 px-1">
+                  <span className="text-xs font-bold text-[#14213D] inline-flex items-center gap-1.5 truncate">
+                    <Navigation className="w-3.5 h-3.5 text-[#20A66A] shrink-0" />
+                    <span className="truncate">
+                      {fromCoords?.label || 'Origin'} {toCoords ? `→ ${toCoords.label}` : 'Route Navigation'}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowRouteInHero(false)}
+                    className="text-[11px] font-semibold text-slate-500 hover:text-[#14213D] shrink-0 cursor-pointer"
+                  >
+                    Photo View
+                  </button>
+                </div>
+                <MapsView
+                  origin={fromCoords || toCoords || orig}
+                  destination={fromCoords && toCoords ? toCoords : undefined}
+                  heightClass="h-[260px]"
+                  quotaExceeded={quotaExceeded}
+                />
               </div>
-            </div>
+            ) : (
+              <div className="relative w-full min-h-[260px] lg:h-full rounded-2xl overflow-hidden bg-[#1b2b4e] border border-white/10">
+                <img
+                  src="/src/assets/images/hero_indian_highway_1795674178190.jpg"
+                  alt="Modern SUV travelling on an Indian expressway at golden hour"
+                  referrerPolicy="no-referrer"
+                  className="w-full h-full object-cover"
+                  onError={(e) => {
+                    (e.currentTarget as HTMLImageElement).style.display = 'none';
+                  }}
+                />
+                <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-[#14213D]/95 via-[#14213D]/70 to-transparent p-5 flex items-end justify-between gap-3">
+                  <p className="text-xs font-medium text-slate-200">
+                    Pan-India Intercity &amp; Daily Commutes · Transparent INR Pricing
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setShowRouteInHero(true)}
+                    className="px-3 py-1.5 rounded-lg bg-white/15 hover:bg-white/25 text-white text-[11px] font-semibold inline-flex items-center gap-1 shrink-0 cursor-pointer backdrop-blur-sm"
+                  >
+                    <Navigation className="w-3 h-3 text-[#20A66A]" />
+                    Map Preview
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       </section>
@@ -170,7 +252,15 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
                 >
                   <button
                     type="button"
-                    onClick={() => setPreviewCorridor(c)}
+                    onClick={() => {
+                      setPreviewCorridor(c);
+                      setFrom(c.from);
+                      setTo(c.to);
+                      const o = findCityCoordinates(c.from);
+                      const d = findCityCoordinates(c.to);
+                      setFromCoords({ lat: o.lat, lng: o.lng, label: o.name });
+                      setToCoords({ lat: d.lat, lng: d.lng, label: d.name });
+                    }}
                     className="text-left flex-1 cursor-pointer"
                   >
                     <div className="font-bold text-[#14213D] text-sm sm:text-base">
@@ -199,8 +289,8 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
 
           <div className="lg:col-span-7">
             <MapsView
-              origin={{ lat: orig.lat, lng: orig.lng, label: orig.name }}
-              destination={{ lat: dest.lat, lng: dest.lng, label: dest.name }}
+              origin={orig}
+              destination={dest}
               heightClass="h-[420px]"
               quotaExceeded={quotaExceeded}
             />
@@ -270,7 +360,7 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
           <div className="col-span-2 sm:col-span-1 space-y-2">
             <div className="font-extrabold text-lg text-[#14213D]">RideMitra</div>
             <p className="text-xs text-slate-500">
-              Your Journey. Your People. Your Savings. Headquartered in Hyderabad, Telangana.
+              Your Journey. Your People. Your Savings. Pan-India Shared Mobility Across All States &amp; Union Territories.
             </p>
           </div>
           <div className="space-y-2">
@@ -300,10 +390,10 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
           </div>
         </div>
         <div className="border-t border-slate-100 py-4 px-4 sm:px-6 max-w-7xl mx-auto flex flex-col sm:flex-row justify-between items-center gap-2 text-xs text-slate-500">
-          <span>© {new Date().getFullYear()} RideMitra Mobility India. All prices in INR (₹).</span>
+          <span>© {new Date().getFullYear()} RideMitra (ridemitra.live) · admin@ridemitra.live · All prices in INR (₹).</span>
           <span>
             <MapPin className="w-3.5 h-3.5 inline mr-1 text-[#20A66A]" />
-            Hyderabad · Bengaluru · Chennai · Mumbai · Pune
+            Delhi NCR · Mumbai · Bengaluru · Hyderabad · Chennai · Kolkata · Pune · Ahmedabad &amp; All India
           </span>
         </div>
       </footer>

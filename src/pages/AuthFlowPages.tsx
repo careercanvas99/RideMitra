@@ -20,18 +20,42 @@ import { AppPage } from '../types/ridemitra';
 import { RegistrationStepper } from '../components/RegistrationStepper';
 
 const INDIAN_STATES = [
-  'Telangana',
   'Andhra Pradesh',
-  'Karnataka',
-  'Maharashtra',
-  'Tamil Nadu',
-  'Delhi',
+  'Arunachal Pradesh',
+  'Assam',
+  'Bihar',
+  'Chhattisgarh',
+  'Goa',
   'Gujarat',
+  'Haryana',
+  'Himachal Pradesh',
+  'Jharkhand',
+  'Karnataka',
   'Kerala',
+  'Madhya Pradesh',
+  'Maharashtra',
+  'Manipur',
+  'Meghalaya',
+  'Mizoram',
+  'Nagaland',
+  'Odisha',
+  'Punjab',
   'Rajasthan',
+  'Sikkim',
+  'Tamil Nadu',
+  'Telangana',
+  'Tripura',
   'Uttar Pradesh',
+  'Uttarakhand',
   'West Bengal',
-  'Other',
+  'Andaman and Nicobar Islands',
+  'Chandigarh',
+  'Dadra and Nagar Haveli and Daman and Diu',
+  'Delhi (NCT)',
+  'Jammu and Kashmir',
+  'Ladakh',
+  'Lakshadweep',
+  'Puducherry',
 ];
 
 export function LoginPage({ onNavigate }: { onNavigate: (page: AppPage) => void }) {
@@ -247,7 +271,7 @@ export function RegisterPage({ onNavigate }: { onNavigate: (page: AppPage) => vo
   const [dateOfBirth, setDateOfBirth] = useState('');
   const [gender, setGender] = useState('');
   const [address, setAddress] = useState('');
-  const [state, setState] = useState('Telangana');
+  const [state, setState] = useState('');
   const [city, setCity] = useState('');
   const [pinCode, setPinCode] = useState('');
   const [acceptTerms, setAcceptTerms] = useState(false);
@@ -491,6 +515,7 @@ export function RegisterPage({ onNavigate }: { onNavigate: (page: AppPage) => vo
                     onChange={(e) => setState(e.target.value)}
                     className="w-full h-11 px-3.5 rounded-xl border border-slate-300 bg-white text-sm focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
                   >
+                    <option value="">Select State / Union Territory</option>
                     {INDIAN_STATES.map((st) => (
                       <option key={st} value={st}>
                         {st}
@@ -509,7 +534,7 @@ export function RegisterPage({ onNavigate }: { onNavigate: (page: AppPage) => vo
                       required
                       value={city}
                       onChange={(e) => setCity(e.target.value)}
-                      placeholder="Hyderabad"
+                      placeholder="e.g. Mumbai, Delhi, Bengaluru"
                       className="w-full h-11 px-3.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
                     />
                   </div>
@@ -524,7 +549,7 @@ export function RegisterPage({ onNavigate }: { onNavigate: (page: AppPage) => vo
                       maxLength={6}
                       value={pinCode}
                       onChange={(e) => setPinCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                      placeholder="500081"
+                      placeholder="110001"
                       className="w-full h-11 px-3.5 rounded-xl border border-slate-300 text-sm font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
                     />
                   </div>

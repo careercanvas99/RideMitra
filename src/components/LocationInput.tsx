@@ -1,7 +1,7 @@
 import { type MutableRefObject, useEffect, useRef, useState } from 'react';
 import { useMapsLibrary } from '@vis.gl/react-google-maps';
 import { Crosshair, MapPin } from 'lucide-react';
-import { INDIAN_CITIES } from '../lib/indianCities';
+import { INDIAN_CITIES, matchCityCoordinates } from '../lib/indianCities';
 
 export interface SelectedLocation {
   city: string;
@@ -70,8 +70,8 @@ function PlacesSuggestionBridge({
           fields: ['displayName', 'formattedAddress', 'location'],
         });
         sessionTokenRef.current = null;
-        const lat = place.location?.lat() ?? 17.385;
-        const lng = place.location?.lng() ?? 78.4867;
+        const lat = place.location?.lat() ?? 20.5937;
+        const lng = place.location?.lng() ?? 78.9629;
         return {
           city: item.label,
           address: place.formattedAddress || item.subLabel,
@@ -109,7 +109,7 @@ function PlacesSuggestionBridge({
         if (cancelled) return;
         const mapped = (res.suggestions || [])
           .filter((s): s is { placePrediction: PlacePredictionLike } => Boolean(s.placePrediction))
-          .slice(0, 5)
+          .slice(0, 6)
           .map((s) => ({
             label: s.placePrediction.mainText?.text || s.placePrediction.text.text,
             subLabel: s.placePrediction.secondaryText?.text || 'India',
@@ -165,7 +165,7 @@ export function LocationInput({
     const query = value.trim();
     if (!query) {
       setLiveSuggestions(
-        INDIAN_CITIES.slice(0, 6).map((c) => ({
+        INDIAN_CITIES.slice(0, 8).map((c) => ({
           label: c.name,
           subLabel: `${c.popularHub}, ${c.state}`,
           fallbackCity: c,
@@ -182,7 +182,7 @@ export function LocationInput({
           c.state.toLowerCase().includes(lower) ||
           c.popularHub.toLowerCase().includes(lower)
       )
-        .slice(0, 6)
+        .slice(0, 8)
         .map((c) => ({
           label: c.name,
           subLabel: `${c.popularHub}, ${c.state}`,
@@ -205,7 +205,7 @@ export function LocationInput({
       onChange(item.fallbackCity.name);
       onSelectLocation?.({
         city: item.fallbackCity.name,
-        address: `${item.fallbackCity.popularHub}, ${item.fallbackCity.name}`,
+        address: `${item.fallbackCity.popularHub}, ${item.fallbackCity.name}, ${item.fallbackCity.state}`,
         lat: item.fallbackCity.lat,
         lng: item.fallbackCity.lng,
       });
@@ -221,7 +221,6 @@ export function LocationInput({
       (pos) => {
         setLocating(false);
         const { latitude, longitude } = pos.coords;
-        // Find nearest Indian city label for clean display
         let nearest = INDIAN_CITIES[0];
         let bestDist = Infinity;
         for (const c of INDIAN_CITIES) {
@@ -264,8 +263,18 @@ export function LocationInput({
           value={value}
           onFocus={() => setOpen(true)}
           onChange={(e) => {
-            onChange(e.target.value);
+            const nextVal = e.target.value;
+            onChange(nextVal);
             setOpen(true);
+            const matched = matchCityCoordinates(nextVal);
+            if (matched && nextVal.trim().length >= 3) {
+              onSelectLocation?.({
+                city: matched.name,
+                address: `${matched.popularHub}, ${matched.name}, ${matched.state}`,
+                lat: matched.lat,
+                lng: matched.lng,
+              });
+            }
           }}
           placeholder={placeholder}
           className="w-full h-11 pl-9 pr-10 rounded-xl border border-slate-200 bg-white text-sm text-[#172033] placeholder:text-slate-400 focus:outline-none focus:border-[#20A66A] focus:ring-2 focus:ring-[#20A66A]/20"

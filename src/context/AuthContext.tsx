@@ -261,6 +261,7 @@ interface AuthContextValue {
   }) => Promise<AuthActionResult>;
   loginAdmin: (input: { email: string; password: string }) => Promise<AuthActionResult>;
   logoutAdmin: () => Promise<void>;
+  logoutAll: () => Promise<void>;
   adminFetch: (url: string, init?: RequestInit) => Promise<Response>;
 
   validateRegistrationFields: typeof validateRegistrationFields;
@@ -774,11 +775,39 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
 
   const logout = useCallback(async () => {
-    try {
-      await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' });
-    } catch {
-      // Ignore
+    const userHeaders: Record<string, string> = { 'X-Requested-With': 'XMLHttpRequest' };
+    if (csrfTokenRef.current) userHeaders['X-CSRF-Token'] = csrfTokenRef.current;
+
+    const tasks: Promise<unknown>[] = [
+      fetch('/api/auth/logout', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: userHeaders,
+      }),
+    ];
+
+    // If the active RideMitra profile came from an admin session (without a separate user login),
+    // also terminate the admin session so Sign Out actually signs the user out everywhere.
+    if (!userAccount && (adminUser || roles.includes('super_admin'))) {
+      const admHeaders: Record<string, string> = { 'X-Requested-With': 'XMLHttpRequest' };
+      if (adminCsrfRef.current) admHeaders['X-CSRF-Token'] = adminCsrfRef.current;
+      tasks.push(
+        fetch('/api/admin/auth/logout', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: admHeaders,
+        })
+      );
+      adminCsrfRef.current = null;
+      setAdminUser(null);
     }
+
+    try {
+      await Promise.allSettled(tasks);
+    } catch {
+      // Ignore network errors during sign-out
+    }
+
     tokenRef.current = null;
     csrfTokenRef.current = null;
     setUserAccount(null);
@@ -788,7 +817,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setVehicles([]);
     setNotifications([]);
     showToast('Signed out cleanly.', 'info');
-  }, [showToast]);
+  }, [adminUser, roles, showToast, userAccount]);
 
   const bootstrapAdmin = useCallback(
     async (input: {
@@ -855,14 +884,66 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
 
   const logoutAdmin = useCallback(async () => {
+    const admHeaders: Record<string, string> = { 'X-Requested-With': 'XMLHttpRequest' };
+    if (adminCsrfRef.current) admHeaders['X-CSRF-Token'] = adminCsrfRef.current;
     try {
-      await fetch('/api/admin/auth/logout', { method: 'POST', credentials: 'same-origin' });
+      await fetch('/api/admin/auth/logout', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: admHeaders,
+      });
     } catch {
       // Ignore
     }
     adminCsrfRef.current = null;
     setAdminUser(null);
+
+    if (userAccount || tokenRef.current) {
+      await refreshProfile();
+    } else {
+      setProfile(null);
+      setRoles([]);
+      setDriverProfile(null);
+      setVehicles([]);
+      setNotifications([]);
+    }
     showToast('Administrator signed out.', 'info');
+  }, [refreshProfile, showToast, userAccount]);
+
+  const logoutAll = useCallback(async () => {
+    const userHeaders: Record<string, string> = { 'X-Requested-With': 'XMLHttpRequest' };
+    if (csrfTokenRef.current) userHeaders['X-CSRF-Token'] = csrfTokenRef.current;
+    const admHeaders: Record<string, string> = { 'X-Requested-With': 'XMLHttpRequest' };
+    if (adminCsrfRef.current) admHeaders['X-CSRF-Token'] = adminCsrfRef.current;
+
+    try {
+      await Promise.allSettled([
+        fetch('/api/auth/logout', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: userHeaders,
+        }),
+        fetch('/api/admin/auth/logout', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: admHeaders,
+        }),
+      ]);
+    } catch {
+      // Ignore
+    }
+
+    tokenRef.current = null;
+    csrfTokenRef.current = null;
+    adminCsrfRef.current = null;
+    setUserAccount(null);
+    setAdminUser(null);
+    setProfile(null);
+    setRoles([]);
+    setDriverProfile(null);
+    setVehicles([]);
+    setNotifications([]);
+    showToast('Signed out cleanly.', 'info');
   }, [showToast]);
 
   return (
@@ -896,6 +977,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         bootstrapAdmin,
         loginAdmin,
         logoutAdmin,
+        logoutAll,
         adminFetch,
         validateRegistrationFields,
         toasts,

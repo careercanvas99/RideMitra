@@ -293,7 +293,12 @@ export function OfferRidePage({ mapsEnabled, quotaExceeded, onNavigate }: OfferR
         showToast(data.error || 'Failed to publish ride.', 'error');
         return;
       }
-      showToast('Ride published! Passengers can now discover and book seats.', 'success');
+      showToast(
+        data?.emailNotification?.sent
+          ? 'Ride published! Confirmation sent from admin@ridemitra.live to your driver email.'
+          : 'Ride published! Passengers across India can now discover and book seats.',
+        'success'
+      );
       onNavigate('driver');
     } catch {
       showToast('Network error while publishing ride.', 'error');

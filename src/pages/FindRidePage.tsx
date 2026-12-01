@@ -4,6 +4,7 @@ import { LocationInput } from '../components/LocationInput';
 import { MapsView } from '../components/MapsView';
 import { BookingModal } from '../components/BookingModal';
 import { formatINR } from '../lib/commission';
+import { matchCityCoordinates } from '../lib/indianCities';
 import { RideListing, AppPage } from '../types/ridemitra';
 
 interface FindRidePageProps {
@@ -16,6 +17,17 @@ interface FindRidePageProps {
 export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavigate }: FindRidePageProps) {
   const [from, setFrom] = useState(initialParams.from);
   const [to, setTo] = useState(initialParams.to);
+  const [fromLoc, setFromLoc] = useState<{ lat: number; lng: number; label: string } | null>(() => {
+    const m = matchCityCoordinates(initialParams.from);
+    return m ? { lat: m.lat, lng: m.lng, label: m.name } : null;
+  });
+  const [toLoc, setToLoc] = useState<{ lat: number; lng: number; label: string } | null>(() => {
+    const m = matchCityCoordinates(initialParams.to);
+    return m ? { lat: m.lat, lng: m.lng, label: m.name } : null;
+  });
+  const [mapFocus, setMapFocus] = useState<'search' | 'ride'>(
+    initialParams.from || initialParams.to ? 'search' : 'ride'
+  );
   const [date, setDate] = useState(initialParams.date);
   const [seats, setSeats] = useState(initialParams.seats || 1);
   const [departureWindow, setDepartureWindow] = useState('all');
@@ -26,6 +38,28 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
   const [selectedRide, setSelectedRide] = useState<RideListing | null>(null);
   const [bookingRide, setBookingRide] = useState<RideListing | null>(null);
   const [showMapOnMobile, setShowMapOnMobile] = useState(false);
+
+  const handleFromInput = (val: string) => {
+    setFrom(val);
+    const m = matchCityCoordinates(val);
+    if (m) {
+      setFromLoc({ lat: m.lat, lng: m.lng, label: m.name });
+      setMapFocus('search');
+    } else if (!val.trim()) {
+      setFromLoc(null);
+    }
+  };
+
+  const handleToInput = (val: string) => {
+    setTo(val);
+    const m = matchCityCoordinates(val);
+    if (m) {
+      setToLoc({ lat: m.lat, lng: m.lng, label: m.name });
+      setMapFocus('search');
+    } else if (!val.trim()) {
+      setToLoc(null);
+    }
+  };
 
   const fetchRides = useCallback(async () => {
     setLoading(true);
@@ -73,9 +107,13 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
         <div className="lg:col-span-3">
           <LocationInput
             label="Leaving From"
-            placeholder="Any city (e.g. Hyderabad)"
+            placeholder="Any city in India (e.g. Delhi, Mumbai)"
             value={from}
-            onChange={setFrom}
+            onChange={handleFromInput}
+            onSelectLocation={(loc) => {
+              setFromLoc({ lat: loc.lat, lng: loc.lng, label: loc.city });
+              setMapFocus('search');
+            }}
             allowCurrentLocation
             mapsEnabled={mapsEnabled}
           />
@@ -83,9 +121,13 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
         <div className="lg:col-span-3">
           <LocationInput
             label="Going To"
-            placeholder="Any destination (e.g. Bengaluru)"
+            placeholder="Any destination (e.g. Jaipur, Bengaluru)"
             value={to}
-            onChange={setTo}
+            onChange={handleToInput}
+            onSelectLocation={(loc) => {
+              setToLoc({ lat: loc.lat, lng: loc.lng, label: loc.city });
+              setMapFocus('search');
+            }}
             mapsEnabled={mapsEnabled}
           />
         </div>
@@ -124,6 +166,9 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
             onClick={() => {
               setFrom('');
               setTo('');
+              setFromLoc(null);
+              setToLoc(null);
+              setMapFocus('ride');
               setDate('');
               setSeats(1);
               setVehicleType('all');
@@ -264,7 +309,10 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
                 return (
                   <div
                     key={ride.id}
-                    onClick={() => setSelectedRide(ride)}
+                    onClick={() => {
+                      setSelectedRide(ride);
+                      setMapFocus('ride');
+                    }}
                     className={`bg-white rounded-2xl border p-5 transition-colors cursor-pointer space-y-4 ${
                       isSelected ? 'border-[#20A66A]' : 'border-slate-200 hover:border-slate-300'
                     }`}
@@ -370,80 +418,126 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
           )}
         </div>
 
-        {/* Interactive Route Map Column */}
-        <div className={`lg:col-span-4 lg:sticky lg:top-20 ${showMapOnMobile ? 'block' : 'hidden lg:block'}`}>
-          <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-3">
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-bold text-[#14213D]">
-                {selectedRide
-                  ? `${selectedRide.originCity} → ${selectedRide.destinationCity}`
-                  : 'Route Discovery Map'}
-              </h3>
-              {selectedRide && (
-                <span className="text-xs font-mono tabular-nums text-[#20A66A] font-semibold">
-                  {formatINR(selectedRide.pricePerSeatPaise)}/seat
-                </span>
-              )}
-            </div>
+        {/* Interactive Route Navigation Map Column */}
+        {(() => {
+          const hasSearchRoute = Boolean(fromLoc || toLoc);
+          const showSearchRoute =
+            hasSearchRoute && (mapFocus === 'search' || !selectedRide);
+          const activeOrigin = showSearchRoute
+            ? fromLoc || toLoc!
+            : selectedRide
+            ? {
+                lat: selectedRide.originLat,
+                lng: selectedRide.originLng,
+                label: selectedRide.originCity,
+              }
+            : { lat: 21.1458, lng: 79.0882, label: 'All India' };
+          const activeDestination = showSearchRoute
+            ? fromLoc && toLoc
+              ? toLoc
+              : undefined
+            : selectedRide
+            ? {
+                lat: selectedRide.destinationLat,
+                lng: selectedRide.destinationLng,
+                label: selectedRide.destinationCity,
+              }
+            : undefined;
+          const activeStops =
+            !showSearchRoute && selectedRide
+              ? selectedRide.stops.map((s) => ({ lat: s.lat, lng: s.lng, label: s.city }))
+              : [];
 
-            <MapsView
-              origin={
-                selectedRide
-                  ? {
-                      lat: selectedRide.originLat,
-                      lng: selectedRide.originLng,
-                      label: selectedRide.originCity,
-                    }
-                  : { lat: 17.385, lng: 78.4867, label: 'Hyderabad' }
-              }
-              destination={
-                selectedRide
-                  ? {
-                      lat: selectedRide.destinationLat,
-                      lng: selectedRide.destinationLng,
-                      label: selectedRide.destinationCity,
-                    }
-                  : undefined
-              }
-              stops={
-                selectedRide
-                  ? selectedRide.stops.map((s) => ({ lat: s.lat, lng: s.lng, label: s.city }))
-                  : []
-              }
-              ridePins={
-                !selectedRide
-                  ? rides.map((r) => ({
-                      id: r.id,
-                      lat: r.originLat,
-                      lng: r.originLng,
-                      title: `${r.originCity} ₹${Math.round(r.pricePerSeatPaise / 100)}`,
-                      subtitle: r.destinationCity,
-                      onSelect: () => setSelectedRide(r),
-                    }))
-                  : []
-              }
-              heightClass="h-[360px]"
-              quotaExceeded={quotaExceeded}
-            />
+          return (
+            <div className={`lg:col-span-4 lg:sticky lg:top-20 ${showMapOnMobile ? 'block' : 'hidden lg:block'}`}>
+              <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-sm font-bold text-[#14213D] truncate">
+                    {showSearchRoute
+                      ? fromLoc && toLoc
+                        ? `${fromLoc.label} → ${toLoc.label}`
+                        : `${(fromLoc || toLoc)?.label} Navigation`
+                      : selectedRide
+                      ? `${selectedRide.originCity} → ${selectedRide.destinationCity}`
+                      : 'Pan-India Route Discovery'}
+                  </h3>
+                  {!showSearchRoute && selectedRide && (
+                    <span className="text-xs font-mono tabular-nums text-[#20A66A] font-semibold shrink-0">
+                      {formatINR(selectedRide.pricePerSeatPaise)}/seat
+                    </span>
+                  )}
+                </div>
 
-            {selectedRide && (
-              <div className="text-xs text-slate-600 space-y-1.5 pt-1">
-                <div>
-                  <span className="font-semibold text-[#14213D]">Pickup:</span> {selectedRide.originAddress}
-                </div>
-                <div>
-                  <span className="font-semibold text-[#14213D]">Drop-off:</span> {selectedRide.destinationAddress}
-                </div>
-                <div>
-                  <span className="font-semibold text-[#14213D]">Luggage:</span> {selectedRide.luggageAllowance}
-                </div>
-                {selectedRide.instructions && (
-                  <div className="text-slate-500 italic">"{selectedRide.instructions}"</div>
+                {hasSearchRoute && selectedRide && (
+                  <div className="flex items-center gap-1.5 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setMapFocus('search')}
+                      className={`px-2.5 py-1 rounded-lg font-semibold cursor-pointer transition-colors ${
+                        showSearchRoute
+                          ? 'bg-[#14213D] text-white'
+                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                      }`}
+                    >
+                      Searched Route
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMapFocus('ride')}
+                      className={`px-2.5 py-1 rounded-lg font-semibold cursor-pointer transition-colors ${
+                        !showSearchRoute
+                          ? 'bg-[#14213D] text-white'
+                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                      }`}
+                    >
+                      Selected Ride
+                    </button>
+                  </div>
+                )}
+
+                <MapsView
+                  origin={activeOrigin}
+                  destination={activeDestination}
+                  stops={activeStops}
+                  ridePins={
+                    !showSearchRoute && !selectedRide
+                      ? rides.map((r) => ({
+                          id: r.id,
+                          lat: r.originLat,
+                          lng: r.originLng,
+                          title: `${r.originCity} ₹${Math.round(r.pricePerSeatPaise / 100)}`,
+                          subtitle: r.destinationCity,
+                          onSelect: () => {
+                            setSelectedRide(r);
+                            setMapFocus('ride');
+                          },
+                        }))
+                      : []
+                  }
+                  heightClass="h-[360px]"
+                  quotaExceeded={quotaExceeded}
+                />
+
+                {!showSearchRoute && selectedRide && (
+                  <div className="text-xs text-slate-600 space-y-1.5 pt-1">
+                    <div>
+                      <span className="font-semibold text-[#14213D]">Pickup:</span> {selectedRide.originAddress}
+                    </div>
+                    <div>
+                      <span className="font-semibold text-[#14213D]">Drop-off:</span> {selectedRide.destinationAddress}
+                    </div>
+                    <div>
+                      <span className="font-semibold text-[#14213D]">Luggage:</span> {selectedRide.luggageAllowance}
+                    </div>
+                    {selectedRide.instructions && (
+                      <div className="text-slate-500 italic">"{selectedRide.instructions}"</div>
+                    )}
+                  </div>
                 )}
               </div>
-            )}
-          </div>
-        </div>
+            </div>
+          );
+        })()}
       </div>
 
       {bookingRide && (

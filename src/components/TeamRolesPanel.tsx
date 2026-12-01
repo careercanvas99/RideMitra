@@ -747,7 +747,7 @@ export function TeamRolesPanel() {
                   disabled={Boolean(editingMember)}
                   value={memberEmail}
                   onChange={(e) => setMemberEmail(e.target.value)}
-                  placeholder="member@ridemitra.in"
+                  placeholder="member@ridemitra.live"
                   className="w-full h-10 px-3 rounded-xl border border-slate-300 text-sm disabled:bg-slate-100"
                 />
               </div>

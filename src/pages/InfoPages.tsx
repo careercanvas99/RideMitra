@@ -100,8 +100,8 @@ export function InfoPage({ page }: { page: AppPage; onNavigate?: (p: AppPage) =>
         <h1 className="text-3xl font-extrabold text-[#14213D]">About RideMitra</h1>
         <div className="bg-white rounded-2xl border border-slate-200 p-6 sm:p-8 space-y-4 text-sm text-slate-600 leading-relaxed">
           <p>
-            <strong className="text-[#14213D]">RideMitra</strong> (Your Journey. Your People. Your Savings.) is an Indian
-            intercity and daily carpooling platform launching in <strong className="text-[#14213D]">Hyderabad, Telangana</strong> and connecting major corridors including Bengaluru, Vijayawada, Mumbai, Chennai, and Pune.
+            <strong className="text-[#14213D]">RideMitra</strong> (Your Journey. Your People. Your Savings.) is an All-India
+            intercity and daily carpooling platform connecting commuters across <strong className="text-[#14213D]">all 28 Indian states and 8 union territories</strong>, including Delhi NCR, Mumbai, Bengaluru, Hyderabad, Chennai, Kolkata, Pune, Ahmedabad, and Jaipur.
           </p>
           <p>
             Thousands of personal cars travel India's national highways with empty seats every day. RideMitra helps verified car owners offset fuel and FASTag toll costs while giving passengers a comfortable, affordable, and community-vetted alternative to crowded buses and last-minute surge fares.
@@ -125,7 +125,7 @@ export function InfoPage({ page }: { page: AppPage; onNavigate?: (p: AppPage) =>
         });
       }
       setContactSent(true);
-      showToast('Inquiry received! Our Hyderabad support team will respond shortly.', 'success');
+      showToast('Inquiry received! Our Pan-India support team will respond shortly.', 'success');
     };
 
     return (
@@ -136,15 +136,15 @@ export function InfoPage({ page }: { page: AppPage; onNavigate?: (p: AppPage) =>
             <div className="flex items-start gap-3">
               <MapPin className="w-5 h-5 text-[#20A66A] shrink-0" />
               <div>
-                <div className="font-bold text-[#14213D]">Hyderabad Launch Office</div>
-                <p className="text-xs text-slate-500 mt-0.5">HITEC City, Madhapur, Hyderabad, Telangana 500081</p>
+                <div className="font-bold text-[#14213D]">Pan-India Operations</div>
+                <p className="text-xs text-slate-500 mt-0.5">Available across all Indian States &amp; Union Territories</p>
               </div>
             </div>
             <div className="flex items-start gap-3">
               <Mail className="w-5 h-5 text-[#20A66A] shrink-0" />
               <div>
-                <div className="font-bold text-[#14213D]">Support Desk</div>
-                <p className="text-xs text-slate-500 mt-0.5">support@ridemitra.in</p>
+                <div className="font-bold text-[#14213D]">Official Support Desk (ridemitra.live)</div>
+                <p className="text-xs text-slate-500 mt-0.5">admin@ridemitra.live</p>
               </div>
             </div>
           </div>

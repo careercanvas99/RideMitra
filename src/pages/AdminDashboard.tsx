@@ -168,7 +168,7 @@ export function AdminDashboard({
   onNavigate: (page: AppPage) => void;
   requestedTab?: AdminTab;
 }) {
-  const { profile, roles, adminUser, logoutAdmin, authFetch, showToast } = useAuth();
+  const { profile, roles, adminUser, logoutAdmin, logoutAll, authFetch, showToast } = useAuth();
   const [activeTab, setActiveTab] = useState<AdminTab>(requestedTab || 'dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const scope = 'live' as const;
@@ -251,9 +251,28 @@ export function AdminDashboard({
   const [ovFixedInr, setOvFixedInr] = useState(50);
   const [ovPct, setOvPct] = useState(10);
 
-  // Broadcast notification
+  // Broadcast notification & email update
   const [bcTitle, setBcTitle] = useState('');
   const [bcBody, setBcBody] = useState('');
+  const [bcSendEmail, setBcSendEmail] = useState(true);
+  const [sendingBroadcast, setSendingBroadcast] = useState(false);
+  const [broadcastResult, setBroadcastResult] = useState<{
+    sentCount: number;
+    totalEmailRecipients: number;
+    emailedCount: number;
+    emailFailedCount: number;
+    mailConfigured: boolean;
+    fromAddress: string;
+  } | null>(null);
+  const [emailStatus, setEmailStatus] = useState<{
+    domain: string;
+    adminEmail: string;
+    fromAddress: string;
+    provider: string;
+    configured: boolean;
+  } | null>(null);
+  const [testEmailTo, setTestEmailTo] = useState('admin@ridemitra.live');
+  const [sendingTestEmail, setSendingTestEmail] = useState(false);
 
   // Tab search & filters for Users, Drivers, Rides, Bookings
   const [userSearch, setUserSearch] = useState('');
@@ -339,7 +358,7 @@ export function AdminDashboard({
       const safeFetch = (allowed: boolean, url: string) =>
         allowed ? authFetch(url) : Promise.resolve(null);
 
-      const [ovRes, cmRes, twRes, paySetRes, uRes, rRes, bRes, cRes, revRes, tRes, aRes] =
+      const [ovRes, cmRes, twRes, paySetRes, uRes, rRes, bRes, cRes, revRes, tRes, aRes, emRes] =
         await Promise.all([
           safeFetch(hasPerm('dashboard'), `/api/admin/overview?scope=${scope}`),
           safeFetch(
@@ -355,6 +374,7 @@ export function AdminDashboard({
           safeFetch(hasPerm('reviews'), '/api/admin/reviews'),
           safeFetch(hasPerm('tickets'), '/api/admin/support-tickets'),
           safeFetch(hasPerm('audit'), '/api/admin/audit-logs'),
+          safeFetch(hasPerm('notifications') || hasPerm('settings'), '/api/admin/email-status'),
         ]);
 
       if (ovRes?.ok) setOverview(await ovRes.json());
@@ -379,6 +399,7 @@ export function AdminDashboard({
       if (revRes?.ok) setReviews((await revRes.json()).reviews || []);
       if (tRes?.ok) setTickets((await tRes.json()).tickets || []);
       if (aRes?.ok) setAuditLogs((await aRes.json()).logs || []);
+      if (emRes?.ok) setEmailStatus(await emRes.json());
     } catch (err) {
       console.error('Admin load error:', err);
     } finally {
@@ -684,15 +705,49 @@ export function AdminDashboard({
 
   const handleBroadcast = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await authFetch('/api/admin/notifications/broadcast', {
-      method: 'POST',
-      body: JSON.stringify({ title: bcTitle, body: bcBody }),
-    });
-    if (res.ok) {
+    setSendingBroadcast(true);
+    setBroadcastResult(null);
+    try {
+      const res = await authFetch('/api/admin/notifications/broadcast', {
+        method: 'POST',
+        body: JSON.stringify({ title: bcTitle, body: bcBody, sendEmail: bcSendEmail }),
+      });
       const d = await res.json();
-      setBcTitle('');
-      setBcBody('');
-      showToast(`Broadcast sent to ${d.sentCount} live user(s).`, 'success');
+      if (res.ok) {
+        setBcTitle('');
+        setBcBody('');
+        setBroadcastResult(d);
+        if (bcSendEmail && d.mailConfigured) {
+          showToast(
+            `Broadcast sent: ${d.sentCount} in-app alerts & ${d.emailedCount} emails delivered from ${d.fromAddress}.`,
+            'success'
+          );
+        } else {
+          showToast(`In-app broadcast sent to ${d.sentCount} live user(s).`, 'success');
+        }
+      } else {
+        showToast(d.error || 'Could not send broadcast.', 'error');
+      }
+    } finally {
+      setSendingBroadcast(false);
+    }
+  };
+
+  const handleSendTestEmail = async () => {
+    setSendingTestEmail(true);
+    try {
+      const res = await authFetch('/api/admin/email-test', {
+        method: 'POST',
+        body: JSON.stringify({ to: testEmailTo }),
+      });
+      const d = await res.json();
+      if (res.ok) {
+        showToast(`Test email sent from ${d.fromAddress} to ${d.to}.`, 'success');
+      } else {
+        showToast(d.error || 'Failed to send test email.', 'error');
+      }
+    } finally {
+      setSendingTestEmail(false);
     }
   };
 
@@ -722,7 +777,7 @@ export function AdminDashboard({
       fullName: u.fullName || '',
       email: u.email || '',
       phone: u.phone || '',
-      city: u.city || 'Hyderabad',
+      city: u.city || '',
       state: u.state || 'Telangana',
       bio: u.bio || '',
       emergencyContactName: u.emergencyContactName || '',
@@ -1312,90 +1367,44 @@ export function AdminDashboard({
 
       {/* Main Content */}
       <main className="flex-1 min-w-0 p-4 sm:p-6 lg:p-8 space-y-5">
-        {/* Top Admin Header + Full App Access Bar */}
-        <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-4">
-          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-            <div className="flex items-center gap-3">
-              <button
-                type="button"
-                onClick={() => setMobileMenuOpen(true)}
-                className="lg:hidden p-2 rounded-xl bg-slate-50 border border-slate-200 text-[#14213D] cursor-pointer"
-              >
-                <Menu className="w-5 h-5" />
-              </button>
-              <div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <h1 className="text-xl sm:text-2xl font-bold text-[#14213D]">
-                    {sidebarItems.find((i) => i.id === effectiveActiveTab)?.label}
-                  </h1>
-                  <span className="px-2.5 py-0.5 rounded-md bg-blue-50 border border-blue-200 text-blue-800 text-[11px] font-semibold">
-                    {adminUser?.roleName || 'Super Administrator'}
-                  </span>
-                </div>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Full Application Control · Identity KYC, Team Roles, Rides, Bookings, Paytm Payments &amp; Audit · INR (₹)
-                </p>
+        {/* Clean Admin Header (All sections accessed from left Sidebar / mobile drawer) */}
+        <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              className="lg:hidden p-2 rounded-xl bg-slate-50 border border-slate-200 text-[#14213D] cursor-pointer"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h1 className="text-xl sm:text-2xl font-bold text-[#14213D]">
+                  {sidebarItems.find((i) => i.id === effectiveActiveTab)?.label}
+                </h1>
+                <span className="px-2.5 py-0.5 rounded-md bg-blue-50 border border-blue-200 text-blue-800 text-[11px] font-semibold">
+                  {adminUser?.roleName || 'Super Administrator'}
+                </span>
               </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              {(
-                [
-                  { page: 'home', label: 'Home' },
-                  { page: 'find', label: 'Find a Ride' },
-                  { page: 'offer', label: 'Offer a Ride' },
-                  { page: 'dashboard', label: 'User Dashboard' },
-                  { page: 'passenger', label: 'Passenger Hub' },
-                  { page: 'driver', label: 'Driver Hub' },
-                ] as Array<{ page: AppPage; label: string }>
-              ).map((navItem) => (
-                <button
-                  key={navItem.page}
-                  type="button"
-                  onClick={() => onNavigate(navItem.page)}
-                  className="h-8 px-2.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[11px] font-semibold text-[#14213D] cursor-pointer"
-                >
-                  {navItem.label}
-                </button>
-              ))}
-              {adminUser && (
-                <button
-                  type="button"
-                  onClick={logoutAdmin}
-                  className="h-8 px-3 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-[11px] font-semibold text-rose-700 inline-flex items-center gap-1 cursor-pointer"
-                >
-                  <LogOut className="w-3.5 h-3.5" />
-                  Admin Logout
-                </button>
-              )}
+              <p className="text-xs text-slate-500 mt-0.5">
+                Full Application Control · Identity KYC, Team Roles, Rides, Bookings, Paytm Payments &amp; Audit · INR (₹)
+              </p>
             </div>
           </div>
 
-          {/* Horizontal All-Requirements Admin Navigation Menu Bar */}
-          <nav
-            aria-label="Admin Requirements Navigation Menu Bar"
-            className="flex items-center gap-1.5 overflow-x-auto pt-2 border-t border-slate-200 pb-1"
-          >
-            {sidebarItems.map((item) => {
-              const Icon = item.icon;
-              const active = effectiveActiveTab === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setActiveTab(item.id)}
-                  className={`shrink-0 h-9 px-3 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
-                    active
-                      ? 'bg-blue-600 text-white'
-                      : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
-                  }`}
-                >
-                  <Icon className="w-3.5 h-3.5 shrink-0" />
-                  <span className="whitespace-nowrap">{item.label}</span>
-                </button>
-              );
-            })}
-          </nav>
+          {hasAdminAccess && (
+            <button
+              type="button"
+              onClick={async () => {
+                await (adminUser ? logoutAll() : logoutAdmin());
+                onNavigate('admin-login');
+              }}
+              className="h-9 px-3.5 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-xs font-semibold text-rose-700 inline-flex items-center gap-1.5 cursor-pointer self-start sm:self-auto"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              Logout
+            </button>
+          )}
         </div>
 
         {/* TAB: USER & AADHAAR KYC COMPLIANCE */}
@@ -3023,38 +3032,155 @@ export function AdminDashboard({
           </div>
         )}
 
-        {/* TAB: NOTIFICATIONS BROADCAST */}
+        {/* TAB: NOTIFICATIONS & EMAIL BROADCAST */}
         {effectiveActiveTab === 'notifications' && (
-          <form onSubmit={handleBroadcast} className="bg-white rounded-2xl border border-slate-200 p-6 max-w-xl space-y-4">
-            <h2 className="text-base font-bold text-[#14213D]">Broadcast Announcement to Users</h2>
-            <div>
-              <label className="block text-xs font-semibold text-slate-600 mb-1">Notification Title</label>
-              <input
-                type="text"
-                required
-                value={bcTitle}
-                onChange={(e) => setBcTitle(e.target.value)}
-                placeholder="e.g. Weekend Hyderabad–Bengaluru Corridor Advisory"
-                className="w-full h-11 px-3 rounded-xl border border-slate-200 text-sm"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-600 mb-1">Message Body</label>
-              <textarea
-                rows={3}
-                required
-                value={bcBody}
-                onChange={(e) => setBcBody(e.target.value)}
-                className="w-full p-3 rounded-xl border border-slate-200 text-sm"
-              />
-            </div>
-            <button
-              type="submit"
-              className="px-5 py-2.5 rounded-xl bg-[#14213D] text-white text-sm font-semibold cursor-pointer"
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+            <form
+              onSubmit={handleBroadcast}
+              className="lg:col-span-7 bg-white rounded-2xl border border-slate-200 p-6 space-y-4"
             >
-              Send Notification
-            </button>
-          </form>
+              <div className="space-y-1">
+                <h2 className="text-base font-bold text-[#14213D]">
+                  Email &amp; In-App Broadcast to All Users
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Send platform updates to all active RideMitra riders &amp; drivers via in-app notification and official domain email (<strong>{emailStatus?.adminEmail || 'admin@ridemitra.live'}</strong>).
+                </p>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">Update Subject / Title</label>
+                <input
+                  type="text"
+                  required
+                  value={bcTitle}
+                  onChange={(e) => setBcTitle(e.target.value)}
+                  placeholder="e.g. RideMitra Live Pan-India Launch & New Highway Corridors"
+                  className="w-full h-11 px-3 rounded-xl border border-slate-200 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">Message Body</label>
+                <textarea
+                  rows={4}
+                  required
+                  value={bcBody}
+                  onChange={(e) => setBcBody(e.target.value)}
+                  placeholder="Write your announcement or service update for all RideMitra users..."
+                  className="w-full p-3 rounded-xl border border-slate-200 text-sm"
+                />
+              </div>
+
+              <label className="flex items-center gap-2.5 text-xs font-medium text-[#14213D] cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={bcSendEmail}
+                  onChange={(e) => setBcSendEmail(e.target.checked)}
+                  className="w-4 h-4 rounded border-slate-300 text-[#20A66A]"
+                />
+                <span>
+                  Also email all active registered users from{' '}
+                  <strong className="font-mono">{emailStatus?.adminEmail || 'admin@ridemitra.live'}</strong>
+                </span>
+              </label>
+
+              {broadcastResult && (
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3.5 text-xs text-emerald-900 space-y-1">
+                  <div className="font-bold">Broadcast Dispatched</div>
+                  <div>In-app alerts delivered: {broadcastResult.sentCount}</div>
+                  <div>
+                    Email recipients matched: {broadcastResult.totalEmailRecipients} · Emails sent:{' '}
+                    <strong>{broadcastResult.emailedCount}</strong>
+                    {broadcastResult.emailFailedCount > 0 ? ` · Failed: ${broadcastResult.emailFailedCount}` : ''}
+                  </div>
+                  {!broadcastResult.mailConfigured && (
+                    <div className="text-amber-800 pt-1">
+                      Note: Server SMTP / Resend Secrets are not set yet, so only in-app notifications were created.
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={sendingBroadcast}
+                className="px-5 py-2.5 rounded-xl bg-[#14213D] hover:bg-[#1e2f54] disabled:opacity-60 text-white text-sm font-semibold cursor-pointer"
+              >
+                {sendingBroadcast ? 'Sending Update...' : 'Send Update to All Users'}
+              </button>
+            </form>
+
+            <div className="lg:col-span-5 bg-white rounded-2xl border border-slate-200 p-6 space-y-4">
+              <h3 className="text-sm font-bold text-[#14213D]">
+                Domain &amp; Automated Trip Email Status
+              </h3>
+              <div className="divide-y divide-slate-100 text-xs">
+                <div className="py-2.5 flex justify-between gap-2">
+                  <span className="text-slate-600">Purchased Domain</span>
+                  <span className="font-mono font-semibold text-[#14213D]">
+                    {emailStatus?.domain || 'ridemitra.live'}
+                  </span>
+                </div>
+                <div className="py-2.5 flex justify-between gap-2">
+                  <span className="text-slate-600">Admin Sender Email</span>
+                  <span className="font-mono font-semibold text-[#14213D]">
+                    {emailStatus?.adminEmail || 'admin@ridemitra.live'}
+                  </span>
+                </div>
+                <div className="py-2.5 flex justify-between gap-2">
+                  <span className="text-slate-600">Mail Transport</span>
+                  <span
+                    className={`font-semibold ${
+                      emailStatus?.configured ? 'text-[#20A66A]' : 'text-amber-700'
+                    }`}
+                  >
+                    {emailStatus?.configured
+                      ? `Connected (${emailStatus.provider.toUpperCase()})`
+                      : 'Awaiting SMTP / Resend Secrets'}
+                  </span>
+                </div>
+              </div>
+
+              <div className="rounded-xl bg-slate-50 border border-slate-200 p-3.5 text-xs text-slate-600 space-y-1.5">
+                <div className="font-semibold text-[#14213D]">Automated Email Triggers Active:</div>
+                <ul className="list-disc pl-4 space-y-1">
+                  <li>Rider Trip Details &amp; Paytm Receipt on Booking / Confirmation / Cancellation</li>
+                  <li>Driver Offer-a-Ride Confirmation &amp; Booking Alerts</li>
+                  <li>Welcome &amp; Security Password Reset Emails</li>
+                </ul>
+              </div>
+
+              {!emailStatus?.configured && (
+                <div className="rounded-xl bg-amber-50 border border-amber-200 p-3 text-xs text-amber-900">
+                  Add <code className="font-mono">SMTP_HOST</code>, <code className="font-mono">SMTP_PORT</code>,{' '}
+                  <code className="font-mono">SMTP_USER</code>, <code className="font-mono">SMTP_PASS</code>, and{' '}
+                  <code className="font-mono">SMTP_FROM="RideMitra &lt;admin@ridemitra.live&gt;"</code> (or{' '}
+                  <code className="font-mono">RESEND_API_KEY</code>) in AI Studio Secrets to send live emails.
+                </div>
+              )}
+
+              <div className="space-y-2 pt-1">
+                <label className="block text-xs font-semibold text-slate-600">Send Test Email</label>
+                <div className="flex gap-2">
+                  <input
+                    type="email"
+                    value={testEmailTo}
+                    onChange={(e) => setTestEmailTo(e.target.value)}
+                    placeholder="recipient@example.com"
+                    className="flex-1 h-10 px-3 rounded-xl border border-slate-200 text-xs"
+                  />
+                  <button
+                    type="button"
+                    disabled={sendingTestEmail}
+                    onClick={handleSendTestEmail}
+                    className="h-10 px-3.5 rounded-xl bg-[#20A66A] hover:bg-[#1a8d59] disabled:opacity-60 text-white text-xs font-semibold cursor-pointer shrink-0"
+                  >
+                    {sendingTestEmail ? 'Testing...' : 'Test Mail'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
         )}
 
         {/* TAB: SYSTEM SAFEGUARDS */}
@@ -3063,8 +3189,14 @@ export function AdminDashboard({
             <h2 className="text-base font-bold text-[#14213D]">Platform Configuration & Safeguards</h2>
             <div className="divide-y divide-slate-100 text-xs">
               <div className="py-3 flex justify-between">
-                <span className="text-slate-600">Default Country & Launch Hub</span>
-                <span className="font-semibold text-[#14213D]">India · Hyderabad, Telangana</span>
+                <span className="text-slate-600">Service Region &amp; Coverage</span>
+                <span className="font-semibold text-[#14213D]">Pan-India · All States &amp; Union Territories</span>
+              </div>
+              <div className="py-3 flex justify-between">
+                <span className="text-slate-600">Official Domain &amp; Admin Mail ID</span>
+                <span className="font-mono font-semibold text-[#14213D]">
+                  {emailStatus?.domain || 'ridemitra.live'} · {emailStatus?.adminEmail || 'admin@ridemitra.live'}
+                </span>
               </div>
               <div className="py-3 flex justify-between">
                 <span className="text-slate-600">Currency & Monetary Precision</span>

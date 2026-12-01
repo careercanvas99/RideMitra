@@ -1,4 +1,4 @@
-import { Compass, Home, PlusCircle, ShieldCheck, User } from 'lucide-react';
+import { Compass, Home, LogOut, PlusCircle, ShieldCheck, User } from 'lucide-react';
 import { AppPage } from '../types/ridemitra';
 import { useAuth } from '../context/AuthContext';
 import type { AdminTab } from '../pages/AdminDashboard';
@@ -9,49 +9,12 @@ interface NavbarProps {
   onNavigate: (page: AppPage, adminTab?: AdminTab) => void;
 }
 
-const ADMIN_NAV_LINKS: Array<{
-  tab: AdminTab;
-  label: string;
-  permission: string;
-}> = [
-  { tab: 'dashboard', label: 'Overview', permission: 'dashboard' },
-  { tab: 'compliance-kyc', label: 'Aadhaar & KYC', permission: 'compliance_kyc' },
-  { tab: 'team-roles', label: 'Team Roles', permission: 'team_roles' },
-  { tab: 'users', label: 'Users', permission: 'users' },
-  { tab: 'drivers', label: 'Drivers', permission: 'drivers' },
-  { tab: 'rides', label: 'Rides', permission: 'rides' },
-  { tab: 'bookings', label: 'Bookings', permission: 'bookings' },
-  { tab: 'passengers', label: 'Passengers', permission: 'passengers' },
-  { tab: 'tripwise-payments', label: 'Tripwise Payments', permission: 'tripwise_payments' },
-  { tab: 'commissions', label: 'Commissions', permission: 'commissions' },
-  { tab: 'verifications', label: 'Pay Verifications', permission: 'payment_verification' },
-  { tab: 'upi-settings', label: 'UPI & QR', permission: 'upi_settings' },
-  { tab: 'reports', label: 'Reports', permission: 'reports' },
-  { tab: 'reviews', label: 'Reviews', permission: 'reviews' },
-  { tab: 'tickets', label: 'Tickets', permission: 'tickets' },
-  { tab: 'notifications', label: 'Broadcasts', permission: 'notifications' },
-  { tab: 'settings', label: 'Safeguards', permission: 'settings' },
-  { tab: 'audit', label: 'Audit Logs', permission: 'audit' },
-];
-
 export function Navbar({ currentPage, currentAdminTab, onNavigate }: NavbarProps) {
-  const { userAccount, profile, roles, adminUser } = useAuth();
+  const { userAccount, profile, roles, adminUser, logoutAll } = useAuth();
   const safeRoles = Array.isArray(roles) ? roles : [];
   const isAdmin = safeRoles.includes('super_admin') || Boolean(adminUser);
-  const isFullAdmin =
-    safeRoles.includes('super_admin') ||
-    adminUser?.role === 'super_admin' ||
-    Boolean(adminUser?.permissions?.includes('all'));
   const isDriver = safeRoles.includes('driver');
   const isSignedIn = Boolean(userAccount || profile);
-
-  const hasAdminPerm = (perm: string) => {
-    if (!isAdmin) return false;
-    if (isFullAdmin) return true;
-    return Boolean(adminUser?.permissions?.includes(perm));
-  };
-
-  const visibleAdminNavLinks = ADMIN_NAV_LINKS.filter((item) => hasAdminPerm(item.permission));
 
   const accountTarget: AppPage = userAccount
     ? userAccount.aadhaarStatus !== 'VERIFIED'
@@ -169,22 +132,23 @@ export function Navbar({ currentPage, currentAdminTab, onNavigate }: NavbarProps
             )}
           </nav>
 
-          {/* Zone 3: Primary Action */}
-          <div className="flex items-center shrink-0">
+          {/* Zone 3: Primary Action + Logout */}
+          <div className="flex items-center gap-2 shrink-0">
             {isAdmin ? (
               <button
                 type="button"
                 onClick={() => onNavigate('admin', currentAdminTab || 'dashboard')}
-                className="px-4 py-2 text-sm font-semibold text-white bg-[#14213D] hover:bg-slate-800 rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer min-h-[40px] inline-flex items-center gap-2"
+                className="px-3.5 py-2 text-sm font-semibold text-white bg-[#14213D] hover:bg-slate-800 rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer min-h-[40px] inline-flex items-center gap-2"
               >
                 <ShieldCheck className="w-4 h-4 text-emerald-400" />
-                {displayName} · {adminUser?.roleName || 'Admin'}
+                <span className="hidden sm:inline">{displayName} · </span>
+                <span>{adminUser?.roleName || 'Admin'}</span>
               </button>
             ) : isSignedIn ? (
               <button
                 type="button"
                 onClick={() => onNavigate(accountTarget)}
-                className="px-4 py-2 text-sm font-semibold text-white bg-blue-600 rounded-xl hover:bg-blue-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer min-h-[40px]"
+                className="px-3.5 py-2 text-sm font-semibold text-white bg-blue-600 rounded-xl hover:bg-blue-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer min-h-[40px]"
               >
                 {userAccount && userAccount.aadhaarStatus !== 'VERIFIED'
                   ? `${displayName} · Verify ID`
@@ -199,76 +163,23 @@ export function Navbar({ currentPage, currentAdminTab, onNavigate }: NavbarProps
                 Sign In
               </button>
             )}
+
+            {(isSignedIn || isAdmin) && (
+              <button
+                type="button"
+                onClick={async () => {
+                  await logoutAll();
+                  onNavigate('home');
+                }}
+                aria-label="Logout"
+                className="px-3 py-2 text-xs sm:text-sm font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer min-h-[40px] inline-flex items-center gap-1.5"
+              >
+                <LogOut className="w-4 h-4" />
+                <span>Logout</span>
+              </button>
+            )}
           </div>
         </div>
-
-        {/* Admin All-Requirements Navigation Menu Bar (visible across entire app when signed in as Admin) */}
-        {isAdmin && (
-          <nav
-            aria-label="Admin Requirements Navigation"
-            className="bg-slate-900 text-slate-200 border-t border-slate-800"
-          >
-            <div className="max-w-7xl mx-auto px-4 sm:px-6 h-11 flex items-center gap-1.5 overflow-x-auto text-xs">
-              <span className="shrink-0 font-semibold text-emerald-400 pr-2 border-r border-slate-700 mr-1 flex items-center gap-1.5">
-                <ShieldCheck className="w-3.5 h-3.5" />
-                Admin Menu
-              </span>
-              {visibleAdminNavLinks.map((item) => {
-                const isActive =
-                  (currentPage === 'admin' || currentPage === 'admin-login') &&
-                  (currentAdminTab || 'dashboard') === item.tab;
-                return (
-                  <button
-                    key={item.tab}
-                    type="button"
-                    onClick={() => onNavigate('admin', item.tab)}
-                    className={`shrink-0 px-2.5 py-1.5 rounded-lg font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                      isActive
-                        ? 'bg-blue-600 text-white font-semibold'
-                        : 'text-slate-300 hover:bg-slate-800 hover:text-white'
-                    }`}
-                  >
-                    {item.label}
-                  </button>
-                );
-              })}
-              <span className="shrink-0 h-4 w-px bg-slate-700 mx-1" />
-              <button
-                type="button"
-                onClick={() => onNavigate('dashboard')}
-                className={`shrink-0 px-2.5 py-1.5 rounded-lg font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                  currentPage === 'dashboard'
-                    ? 'bg-emerald-600 text-white font-semibold'
-                    : 'text-slate-300 hover:bg-slate-800 hover:text-white'
-                }`}
-              >
-                User Profile
-              </button>
-              <button
-                type="button"
-                onClick={() => onNavigate('passenger')}
-                className={`shrink-0 px-2.5 py-1.5 rounded-lg font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                  currentPage === 'passenger'
-                    ? 'bg-emerald-600 text-white font-semibold'
-                    : 'text-slate-300 hover:bg-slate-800 hover:text-white'
-                }`}
-              >
-                Passenger View
-              </button>
-              <button
-                type="button"
-                onClick={() => onNavigate('driver')}
-                className={`shrink-0 px-2.5 py-1.5 rounded-lg font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                  currentPage === 'driver'
-                    ? 'bg-emerald-600 text-white font-semibold'
-                    : 'text-slate-300 hover:bg-slate-800 hover:text-white'
-                }`}
-              >
-                Driver View
-              </button>
-            </div>
-          </nav>
-        )}
       </header>
 
       {/* Mobile Bottom Tab Bar (under 15% mobile sticky height) */}
