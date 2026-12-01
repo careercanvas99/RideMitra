@@ -469,11 +469,166 @@ export const supportTickets = pgTable('support_tickets', {
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
 
+export const users = pgTable(
+  'users',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    email: text('email').notNull().unique(),
+    mobileNumber: text('mobile_number').notNull().unique(),
+    passwordHash: text('password_hash').notNull(),
+    fullName: text('full_name').notNull(),
+    dateOfBirth: text('date_of_birth').notNull(),
+    gender: text('gender').default('').notNull(),
+    address: text('address').notNull(),
+    state: text('state').notNull(),
+    city: text('city').notNull(),
+    pinCode: text('pin_code').notNull(),
+    termsAcceptedAt: timestamp('terms_accepted_at').defaultNow().notNull(),
+    privacyAcceptedAt: timestamp('privacy_accepted_at').defaultNow().notNull(),
+    emailVerified: boolean('email_verified').default(false).notNull(),
+    emailVerifiedAt: timestamp('email_verified_at'),
+    aadhaarStatus: text('aadhaar_status').default('NOT_STARTED').notNull(), // 'NOT_STARTED' | 'PENDING' | 'VERIFIED' | 'FAILED' | 'REJECTED' | 'EXPIRED'
+    verificationMethod: text('verification_method').default('aadhaar_provider').notNull(), // 'aadhaar_provider' | 'alternative_kyc'
+    accountStatus: text('account_status').default('pending_verification').notNull(), // 'pending_verification' | 'active' | 'suspended'
+    suspensionReason: text('suspension_reason').default('').notNull(),
+    failedLoginAttempts: integer('failed_login_attempts').default(0).notNull(),
+    lockedUntil: timestamp('locked_until'),
+    lastLoginAt: timestamp('last_login_at'),
+    profileId: uuid('profile_id').references(() => profiles.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (t) => [
+    uniqueIndex('users_email_uidx').on(t.email),
+    uniqueIndex('users_mobile_uidx').on(t.mobileNumber),
+    index('users_aadhaar_status_idx').on(t.aadhaarStatus),
+    index('users_account_status_idx').on(t.accountStatus),
+  ]
+);
+
+export const adminUsers = pgTable(
+  'admin_users',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    email: text('email').notNull().unique(),
+    fullName: text('full_name').notNull(),
+    passwordHash: text('password_hash').notNull(),
+    role: text('role').default('super_admin').notNull(), // 'super_admin' | 'compliance_admin'
+    isActive: boolean('is_active').default(true).notNull(),
+    failedLoginAttempts: integer('failed_login_attempts').default(0).notNull(),
+    lockedUntil: timestamp('locked_until'),
+    lastLoginAt: timestamp('last_login_at'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (t) => [uniqueIndex('admin_users_email_uidx').on(t.email)]
+);
+
+export const emailVerifications = pgTable(
+  'email_verifications',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    userId: uuid('user_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull(),
+    email: text('email').notNull(),
+    otpHash: text('otp_hash').notNull(),
+    tokenHash: text('token_hash').notNull().unique(),
+    attempts: integer('attempts').default(0).notNull(),
+    expiresAt: timestamp('expires_at').notNull(),
+    verifiedAt: timestamp('verified_at'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (t) => [
+    index('email_verifications_user_idx').on(t.userId),
+    index('email_verifications_expires_idx').on(t.expiresAt),
+  ]
+);
+
+export const aadhaarVerifications = pgTable(
+  'aadhaar_verifications',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    userId: uuid('user_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull(),
+    providerName: text('provider_name').default('').notNull(),
+    providerTransactionId: text('provider_transaction_id').notNull().unique(),
+    providerReferenceId: text('provider_reference_id').default('').notNull(),
+    verificationMethod: text('verification_method').default('aadhaar_provider').notNull(), // 'aadhaar_provider' | 'alternative_kyc'
+    status: text('status').default('NOT_STARTED').notNull(), // 'NOT_STARTED' | 'PENDING' | 'VERIFIED' | 'FAILED' | 'REJECTED' | 'EXPIRED'
+    consentAccepted: boolean('consent_accepted').default(false).notNull(),
+    consentTextVersion: text('consent_text_version').default('v1.0-uidai-compliant').notNull(),
+    consentTimestamp: timestamp('consent_timestamp'),
+    maskedAadhaar: text('masked_aadhaar').default('').notNull(),
+    alternativeIdType: text('alternative_id_type').default('').notNull(),
+    alternativeIdLast4: text('alternative_id_last4').default('').notNull(),
+    alternativeReason: text('alternative_reason').default('').notNull(),
+    failureReason: text('failure_reason').default('').notNull(),
+    reviewedByAdminId: uuid('reviewed_by_admin_id').references(() => adminUsers.id, {
+      onDelete: 'set null',
+    }),
+    verifiedAt: timestamp('verified_at'),
+    expiresAt: timestamp('expires_at'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (t) => [
+    index('aadhaar_verifications_user_idx').on(t.userId),
+    index('aadhaar_verifications_status_idx').on(t.status),
+  ]
+);
+
+export const passwordResetTokens = pgTable(
+  'password_reset_tokens',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    userId: uuid('user_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull(),
+    tokenHash: text('token_hash').notNull().unique(),
+    expiresAt: timestamp('expires_at').notNull(),
+    usedAt: timestamp('used_at'),
+    requestedIp: text('requested_ip').default('').notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (t) => [
+    index('password_reset_user_idx').on(t.userId),
+    index('password_reset_expires_idx').on(t.expiresAt),
+  ]
+);
+
+export const userSessions = pgTable(
+  'user_sessions',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    userId: uuid('user_id').references(() => users.id, { onDelete: 'cascade' }),
+    adminUserId: uuid('admin_user_id').references(() => adminUsers.id, { onDelete: 'cascade' }),
+    sessionType: text('session_type').default('user').notNull(), // 'user' | 'admin'
+    sessionTokenHash: text('session_token_hash').notNull().unique(),
+    csrfTokenHash: text('csrf_token_hash').notNull(),
+    rememberMe: boolean('remember_me').default(false).notNull(),
+    ipAddress: text('ip_address').default('').notNull(),
+    userAgent: text('user_agent').default('').notNull(),
+    expiresAt: timestamp('expires_at').notNull(),
+    revokedAt: timestamp('revoked_at'),
+    lastSeenAt: timestamp('last_seen_at').defaultNow().notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (t) => [
+    index('user_sessions_user_idx').on(t.userId),
+    index('user_sessions_admin_idx').on(t.adminUserId),
+    index('user_sessions_expires_idx').on(t.expiresAt),
+  ]
+);
+
 export const auditLogs = pgTable(
   'audit_logs',
   {
     id: uuid('id').defaultRandom().primaryKey(),
     actorProfileId: uuid('actor_profile_id'),
+    userId: uuid('user_id').references(() => users.id, { onDelete: 'set null' }),
+    adminUserId: uuid('admin_user_id').references(() => adminUsers.id, { onDelete: 'set null' }),
     actorEmail: text('actor_email').default('system').notNull(),
     actorRole: text('actor_role').default('system').notNull(),
     action: text('action').notNull(),
@@ -484,10 +639,25 @@ export const auditLogs = pgTable(
     isDemo: boolean('is_demo').default(false).notNull(),
     createdAt: timestamp('created_at').defaultNow().notNull(),
   },
-  (t) => [index('audit_logs_created_idx').on(t.createdAt)]
+  (t) => [
+    index('audit_logs_created_idx').on(t.createdAt),
+    index('audit_logs_user_idx').on(t.userId),
+    index('audit_logs_admin_idx').on(t.adminUserId),
+  ]
 );
 
 // Relations
+export const usersRelations = relations(users, ({ many, one }) => ({
+  emailVerifications: many(emailVerifications),
+  aadhaarVerifications: many(aadhaarVerifications),
+  passwordResetTokens: many(passwordResetTokens),
+  sessions: many(userSessions),
+  profile: one(profiles, {
+    fields: [users.profileId],
+    references: [profiles.id],
+  }),
+}));
+
 export const profilesRelations = relations(profiles, ({ many, one }) => ({
   roles: many(userRoles),
   driverProfile: one(driverProfiles),

@@ -77,7 +77,7 @@ export function OfferRidePage({ mapsEnabled, quotaExceeded, onNavigate }: OfferR
           <Car className="w-12 h-12 text-[#20A66A] mx-auto" />
           <h1 className="text-2xl font-bold text-[#14213D]">Offer a Ride on RideMitra</h1>
           <p className="text-sm text-slate-600">
-            Verify your mobile number with Twilio OTP to verify your vehicle and publish shared seats.
+            Sign in with your verified email account to register your vehicle and publish shared seats.
           </p>
           <div className="flex flex-wrap items-center justify-center gap-2.5">
             <button
@@ -85,7 +85,7 @@ export function OfferRidePage({ mapsEnabled, quotaExceeded, onNavigate }: OfferR
               onClick={() => onNavigate('login')}
               className="px-5 py-2.5 rounded-xl bg-[#14213D] hover:bg-[#1e2f54] text-white text-sm font-semibold cursor-pointer"
             >
-              Sign In with Mobile OTP
+              Sign In with Email
             </button>
           </div>
         </div>

@@ -10,6 +10,15 @@ import { PassengerDashboard } from './pages/PassengerDashboard';
 import { DriverDashboard } from './pages/DriverDashboard';
 import { AdminDashboard } from './pages/AdminDashboard';
 import { InfoPage } from './pages/InfoPages';
+import {
+  ForgotPasswordPage,
+  LoginPage,
+  RegisterPage,
+  ResetPasswordPage,
+} from './pages/AuthFlowPages';
+import { AadhaarVerificationPage } from './pages/AadhaarVerificationPage';
+import { UserDashboardPage } from './pages/UserDashboardPage';
+import { ComplianceAdminPage } from './pages/ComplianceAdminPage';
 import { AppPage } from './types/ridemitra';
 
 function AppShell({
@@ -19,14 +28,38 @@ function AppShell({
   mapsEnabled: boolean;
   quotaExceeded: boolean;
 }) {
-  const { roles, toasts, dismissToast } = useAuth();
-  const [currentPage, setCurrentPage] = useState<AppPage>('home');
+  const { roles, adminUser, toasts, dismissToast } = useAuth();
+  const [initialUrlState] = useState(() => {
+    const params = new URLSearchParams(window.location.search);
+    const resetToken = params.get('reset_token') || '';
+    const pageParam = params.get('page') || '';
+
+    let startPage: AppPage = 'home';
+    if (resetToken) startPage = 'reset-password';
+    else if (pageParam === 'aadhaar-verify') startPage = 'aadhaar-verify';
+    else if (pageParam === 'admin-login') startPage = 'admin-login';
+    else if (pageParam === 'dashboard') startPage = 'dashboard';
+    else if (pageParam === 'login') startPage = 'login';
+
+    return { startPage, resetToken };
+  });
+
+  const [currentPage, setCurrentPage] = useState<AppPage>(initialUrlState.startPage);
   const [searchParams, setSearchParams] = useState({
     from: 'Hyderabad',
     to: '',
     date: '',
     seats: 1,
   });
+
+  useEffect(() => {
+    if (
+      initialUrlState.resetToken ||
+      window.location.search.includes('page=')
+    ) {
+      window.history.replaceState({}, '', window.location.pathname);
+    }
+  }, [initialUrlState.resetToken]);
 
   const navigate = (page: AppPage) => {
     setCurrentPage(page);
@@ -87,18 +120,24 @@ function AppShell({
         )}
         {currentPage === 'passenger' && <PassengerDashboard onNavigate={navigate} />}
         {currentPage === 'driver' && <DriverDashboard onNavigate={navigate} />}
-        {currentPage === 'admin' && <AdminDashboard onNavigate={navigate} />}
-        {[
-          'how-it-works',
-          'safety',
-          'about',
-          'contact',
-          'login',
-          'register',
-          'terms',
-          'privacy',
-          'refund-policy',
-        ].includes(currentPage) && <InfoPage page={currentPage} onNavigate={navigate} />}
+        {currentPage === 'admin' &&
+          (adminUser ? (
+            <ComplianceAdminPage onNavigate={navigate} />
+          ) : (
+            <AdminDashboard onNavigate={navigate} />
+          ))}
+        {currentPage === 'admin-login' && <ComplianceAdminPage onNavigate={navigate} />}
+        {currentPage === 'login' && <LoginPage onNavigate={navigate} />}
+        {currentPage === 'register' && <RegisterPage onNavigate={navigate} />}
+        {currentPage === 'forgot-password' && <ForgotPasswordPage onNavigate={navigate} />}
+        {currentPage === 'reset-password' && (
+          <ResetPasswordPage token={initialUrlState.resetToken} onNavigate={navigate} />
+        )}
+        {currentPage === 'aadhaar-verify' && <AadhaarVerificationPage onNavigate={navigate} />}
+        {currentPage === 'dashboard' && <UserDashboardPage onNavigate={navigate} />}
+        {['how-it-works', 'safety', 'about', 'contact', 'terms', 'privacy', 'refund-policy'].includes(
+          currentPage
+        ) && <InfoPage page={currentPage} onNavigate={navigate} />}
       </main>
 
       <footer className="bg-[#14213D] text-slate-300 border-t border-slate-800 pb-20 md:pb-10">
@@ -166,6 +205,11 @@ function AppShell({
                 </button>
               </li>
               <li>
+                <button type="button" onClick={() => navigate('dashboard')} className="hover:text-white cursor-pointer">
+                  User Dashboard
+                </button>
+              </li>
+              <li>
                 <button type="button" onClick={() => navigate('passenger')} className="hover:text-white cursor-pointer">
                   Passenger Dashboard
                 </button>
@@ -173,6 +217,15 @@ function AppShell({
               <li>
                 <button type="button" onClick={() => navigate('driver')} className="hover:text-white cursor-pointer">
                   Driver Dashboard
+                </button>
+              </li>
+              <li>
+                <button
+                  type="button"
+                  onClick={() => navigate('admin-login')}
+                  className="text-sky-300 hover:text-white font-semibold cursor-pointer"
+                >
+                  Administrator Login
                 </button>
               </li>
               {isSuperAdmin && (

@@ -237,7 +237,7 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
     }
   };
 
-  const handleSaveProfile = async (e: React.FormEvent, verifyOtp = false) => {
+  const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     setSavingProfile(true);
     try {
@@ -250,12 +250,11 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
         city,
         emergencyContactName: emergencyName,
         emergencyContactPhone: emergencyPhone,
-        verifyMobileOtp: verifyOtp,
       });
       if (!result.ok) {
         return;
       }
-      showToast(verifyOtp ? 'Mobile number verified!' : 'Profile updated.', 'success');
+      showToast('Profile updated.', 'success');
     } finally {
       setSavingProfile(false);
     }
@@ -510,7 +509,7 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
 
             {tab === 'profile' && (
               <form
-                onSubmit={(e) => handleSaveProfile(e, false)}
+                onSubmit={handleSaveProfile}
                 className="bg-white rounded-2xl border border-slate-200 p-6 space-y-4"
               >
                 <h2 className="text-lg font-bold text-[#14213D]">Account &amp; Emergency Contact</h2>
@@ -526,32 +525,21 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-semibold text-slate-600 mb-1">Mobile Number (+91)</label>
-                    <div className="flex gap-2">
-                      <input
-                        type="tel"
-                        value={phone}
-                        onChange={(e) => setPhone(e.target.value)}
-                        placeholder="+91 98480 12345"
-                        className="flex-1 h-11 px-3 rounded-xl border border-slate-200 text-sm"
-                      />
-                      {!profile.mobileVerified && (
-                        <button
-                          type="button"
-                          onClick={(e) => handleSaveProfile(e, true)}
-                          className="px-3 rounded-xl bg-[#20A66A] text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
-                        >
-                          Verify Mobile
-                        </button>
-                      )}
-                    </div>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1">Contact Phone (For Ride Coordination)</label>
+                    <input
+                      type="tel"
+                      value={phone}
+                      onChange={(e) => setPhone(e.target.value)}
+                      placeholder="+91 98480 12345"
+                      className="w-full h-11 px-3 rounded-xl border border-slate-200 text-sm"
+                    />
                     <p className="text-[11px] text-slate-500 mt-1">
-                      {profile.mobileVerified ? (
+                      {profile.emailVerified ? (
                         <span className="text-[#20A66A] font-semibold inline-flex items-center gap-1">
-                          <CheckCircle2 className="w-3.5 h-3.5" /> Mobile Verified
+                          <CheckCircle2 className="w-3.5 h-3.5" /> Email Authorized ({profile.email})
                         </span>
                       ) : (
-                        'Verify your number for trip coordination.'
+                        'Shared only with your confirmed driver or passengers.'
                       )}
                     </p>
                   </div>

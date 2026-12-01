@@ -287,7 +287,7 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
             <ul className="space-y-1.5 text-xs text-slate-600">
               <li><button type="button" onClick={() => onNavigate('about')} className="hover:text-[#14213D] cursor-pointer">About Us</button></li>
               <li><button type="button" onClick={() => onNavigate('contact')} className="hover:text-[#14213D] cursor-pointer">Contact Us</button></li>
-              <li><button type="button" onClick={() => onNavigate('login')} className="hover:text-[#14213D] cursor-pointer">Mobile OTP Login</button></li>
+              <li><button type="button" onClick={() => onNavigate('login')} className="hover:text-[#14213D] cursor-pointer">Email Sign In</button></li>
             </ul>
           </div>
           <div className="space-y-2">

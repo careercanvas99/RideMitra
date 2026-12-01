@@ -288,7 +288,7 @@ export function BookingModal({ ride, onClose, onSuccess, onNavigate }: BookingMo
             {!profile ? (
               <div className="space-y-2.5">
                 <p className="text-xs text-slate-600 text-center">
-                  Verify your mobile number via OTP to complete your booking via Paytm PG.
+                  Sign in with your verified email account to complete your booking via Paytm PG.
                 </p>
                 <button
                   type="button"
@@ -298,7 +298,7 @@ export function BookingModal({ ride, onClose, onSuccess, onNavigate }: BookingMo
                   }}
                   className="w-full h-11 rounded-xl bg-[#14213D] hover:bg-[#1e2f54] text-white font-semibold text-xs cursor-pointer"
                 >
-                  Sign In with Mobile OTP
+                  Sign In with Email
                 </button>
               </div>
             ) : (

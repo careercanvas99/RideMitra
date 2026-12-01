@@ -8,10 +8,21 @@ interface NavbarProps {
 }
 
 export function Navbar({ currentPage, onNavigate }: NavbarProps) {
-  const { profile, roles } = useAuth();
+  const { userAccount, profile, roles, adminUser } = useAuth();
   const safeRoles = Array.isArray(roles) ? roles : [];
-  const isAdmin = safeRoles.includes('super_admin');
+  const isAdmin = safeRoles.includes('super_admin') || Boolean(adminUser);
   const isDriver = safeRoles.includes('driver');
+  const isSignedIn = Boolean(userAccount || profile);
+
+  const accountTarget: AppPage = userAccount
+    ? userAccount.aadhaarStatus !== 'VERIFIED'
+      ? 'aadhaar-verify'
+      : 'dashboard'
+    : profile
+    ? 'passenger'
+    : 'login';
+
+  const displayName = (userAccount?.fullName || profile?.fullName || userAccount?.email || profile?.email || 'Account').split(' ')[0];
 
   return (
     <>
@@ -23,7 +34,7 @@ export function Navbar({ currentPage, onNavigate }: NavbarProps) {
             type="button"
             onClick={() => onNavigate('home')}
             aria-label="RideMitra Home"
-            className="shrink-0 flex items-center cursor-pointer focus-visible:outline-2 focus-visible:outline-[#20A66A] rounded-lg overflow-hidden h-12 w-44 sm:w-48 bg-white"
+            className="shrink-0 flex items-center cursor-pointer focus-visible:outline-2 focus-visible:outline-blue-600 rounded-lg overflow-hidden h-12 w-44 sm:w-48 bg-white"
           >
             <img
               src="/assets/aistudio/Gemini_Generated_Image_u2okrnu2okrnu2ok_9c4a15cb.png"
@@ -39,7 +50,7 @@ export function Navbar({ currentPage, onNavigate }: NavbarProps) {
               onClick={() => onNavigate('find')}
               className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors cursor-pointer ${
                 currentPage === 'find'
-                  ? 'border-[#20A66A] text-[#14213D] font-semibold'
+                  ? 'border-blue-600 text-[#14213D] font-semibold'
                   : 'border-transparent text-slate-600 hover:text-[#14213D]'
               }`}
             >
@@ -50,7 +61,7 @@ export function Navbar({ currentPage, onNavigate }: NavbarProps) {
               onClick={() => onNavigate('offer')}
               className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors cursor-pointer ${
                 currentPage === 'offer'
-                  ? 'border-[#20A66A] text-[#14213D] font-semibold'
+                  ? 'border-blue-600 text-[#14213D] font-semibold'
                   : 'border-transparent text-slate-600 hover:text-[#14213D]'
               }`}
             >
@@ -61,7 +72,7 @@ export function Navbar({ currentPage, onNavigate }: NavbarProps) {
               onClick={() => onNavigate('how-it-works')}
               className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors cursor-pointer ${
                 currentPage === 'how-it-works'
-                  ? 'border-[#20A66A] text-[#14213D] font-semibold'
+                  ? 'border-blue-600 text-[#14213D] font-semibold'
                   : 'border-transparent text-slate-600 hover:text-[#14213D]'
               }`}
             >
@@ -72,44 +83,50 @@ export function Navbar({ currentPage, onNavigate }: NavbarProps) {
               onClick={() => onNavigate('safety')}
               className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors cursor-pointer ${
                 currentPage === 'safety'
-                  ? 'border-[#20A66A] text-[#14213D] font-semibold'
+                  ? 'border-blue-600 text-[#14213D] font-semibold'
                   : 'border-transparent text-slate-600 hover:text-[#14213D]'
               }`}
             >
               Safety
             </button>
-            {profile && (
+            {isSignedIn && (
               <button
                 type="button"
-                onClick={() => onNavigate(isAdmin ? 'admin' : isDriver ? 'driver' : 'passenger')}
+                onClick={() => onNavigate(isDriver ? 'driver' : accountTarget)}
                 className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors cursor-pointer ${
-                  currentPage === 'passenger' || currentPage === 'driver' || currentPage === 'admin'
-                    ? 'border-[#20A66A] text-[#14213D] font-semibold'
+                  ['dashboard', 'aadhaar-verify', 'passenger', 'driver'].includes(currentPage)
+                    ? 'border-blue-600 text-[#14213D] font-semibold'
                     : 'border-transparent text-slate-600 hover:text-[#14213D]'
                 }`}
               >
-                {isAdmin ? 'Admin Console' : isDriver ? 'Driver Hub' : 'My Trips'}
+                {userAccount && userAccount.aadhaarStatus !== 'VERIFIED'
+                  ? 'Verify Aadhaar'
+                  : isDriver
+                  ? 'Driver Hub'
+                  : 'Dashboard'}
               </button>
             )}
           </nav>
 
           {/* Zone 3: Single primary action */}
           <div className="flex items-center shrink-0">
-            {profile ? (
+            {isSignedIn ? (
               <button
                 type="button"
-                onClick={() => onNavigate('passenger')}
-                className="px-4 py-2 text-sm font-semibold text-white bg-[#14213D] rounded-xl hover:bg-[#1e2f54] transition-colors whitespace-nowrap shrink-0 cursor-pointer min-h-[40px]"
+                onClick={() => onNavigate(accountTarget)}
+                className="px-4 py-2 text-sm font-semibold text-white bg-blue-600 rounded-xl hover:bg-blue-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer min-h-[40px]"
               >
-                {(profile.fullName || profile.email || 'Account').split(' ')[0]} · Account
+                {userAccount && userAccount.aadhaarStatus !== 'VERIFIED'
+                  ? `${displayName} · Verify ID`
+                  : `${displayName} · Dashboard`}
               </button>
             ) : (
               <button
                 type="button"
-                onClick={() => onNavigate('login')}
-                className="px-4 py-2 text-sm font-semibold text-white bg-[#14213D] rounded-xl hover:bg-[#1e2f54] transition-colors whitespace-nowrap shrink-0 cursor-pointer min-h-[40px]"
+                onClick={() => onNavigate(adminUser ? 'admin-login' : 'login')}
+                className="px-4 py-2 text-sm font-semibold text-white bg-blue-600 rounded-xl hover:bg-blue-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer min-h-[40px]"
               >
-                Sign In
+                {adminUser ? 'Admin Console' : 'Sign In'}
               </button>
             )}
           </div>
@@ -125,7 +142,7 @@ export function Navbar({ currentPage, onNavigate }: NavbarProps) {
           type="button"
           onClick={() => onNavigate('home')}
           className={`flex flex-col items-center justify-center min-h-[44px] text-[11px] font-medium ${
-            currentPage === 'home' ? 'text-[#20A66A]' : 'text-slate-600'
+            currentPage === 'home' ? 'text-blue-600' : 'text-slate-600'
           }`}
         >
           <Home className="w-5 h-5" />
@@ -135,7 +152,7 @@ export function Navbar({ currentPage, onNavigate }: NavbarProps) {
           type="button"
           onClick={() => onNavigate('find')}
           className={`flex flex-col items-center justify-center min-h-[44px] text-[11px] font-medium ${
-            currentPage === 'find' ? 'text-[#20A66A]' : 'text-slate-600'
+            currentPage === 'find' ? 'text-blue-600' : 'text-slate-600'
           }`}
         >
           <Compass className="w-5 h-5" />
@@ -145,7 +162,7 @@ export function Navbar({ currentPage, onNavigate }: NavbarProps) {
           type="button"
           onClick={() => onNavigate('offer')}
           className={`flex flex-col items-center justify-center min-h-[44px] text-[11px] font-medium ${
-            currentPage === 'offer' ? 'text-[#20A66A]' : 'text-slate-600'
+            currentPage === 'offer' ? 'text-blue-600' : 'text-slate-600'
           }`}
         >
           <PlusCircle className="w-5 h-5" />
@@ -153,15 +170,23 @@ export function Navbar({ currentPage, onNavigate }: NavbarProps) {
         </button>
         <button
           type="button"
-          onClick={() => onNavigate(profile ? (isAdmin ? 'admin' : 'passenger') : 'login')}
+          onClick={() => onNavigate(isSignedIn ? accountTarget : isAdmin ? 'admin-login' : 'login')}
           className={`flex flex-col items-center justify-center min-h-[44px] text-[11px] font-medium ${
-            ['passenger', 'driver', 'admin', 'login'].includes(currentPage)
-              ? 'text-[#20A66A]'
+            ['dashboard', 'aadhaar-verify', 'passenger', 'driver', 'admin', 'admin-login', 'login', 'register'].includes(currentPage)
+              ? 'text-blue-600'
               : 'text-slate-600'
           }`}
         >
           {isAdmin ? <ShieldCheck className="w-5 h-5" /> : <User className="w-5 h-5" />}
-          <span className="mt-0.5">{profile ? (isAdmin ? 'Admin' : 'Trips') : 'Sign In'}</span>
+          <span className="mt-0.5">
+            {isSignedIn
+              ? userAccount && userAccount.aadhaarStatus !== 'VERIFIED'
+                ? 'Verify ID'
+                : 'Account'
+              : isAdmin
+              ? 'Admin'
+              : 'Sign In'}
+          </span>
         </button>
       </nav>
     </>

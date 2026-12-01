@@ -212,6 +212,35 @@ export interface TripwisePaymentsResponse {
   trips: TripwisePaymentGroup[];
 }
 
+export type AadhaarStatus =
+  | 'NOT_STARTED'
+  | 'PENDING'
+  | 'VERIFIED'
+  | 'FAILED'
+  | 'REJECTED'
+  | 'EXPIRED';
+
+export interface AuthUserAccount {
+  id: string;
+  email: string;
+  mobileNumber: string;
+  fullName: string;
+  dateOfBirth: string;
+  gender: string;
+  address: string;
+  state: string;
+  city: string;
+  pinCode: string;
+  emailVerified: boolean;
+  emailVerifiedAt: string | null;
+  aadhaarStatus: AadhaarStatus;
+  verificationMethod: 'aadhaar_provider' | 'alternative_kyc' | string;
+  accountStatus: 'pending_verification' | 'active' | 'suspended' | string;
+  profileId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export type AppPage =
   | 'home'
   | 'find'
@@ -219,6 +248,11 @@ export type AppPage =
   | 'passenger'
   | 'driver'
   | 'admin'
+  | 'admin-login'
+  | 'dashboard'
+  | 'aadhaar-verify'
+  | 'forgot-password'
+  | 'reset-password'
   | 'how-it-works'
   | 'safety'
   | 'about'
@@ -228,4 +262,5 @@ export type AppPage =
   | 'terms'
   | 'privacy'
   | 'refund-policy';
+
 

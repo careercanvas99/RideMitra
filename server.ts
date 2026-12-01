@@ -6,6 +6,8 @@ import { fileURLToPath } from 'url';
 import { and, desc, eq, gte, ilike, inArray, lte, or, sql } from 'drizzle-orm';
 import { db } from './src/db/index.ts';
 import {
+  aadhaarVerifications,
+  adminUsers,
   auditLogs,
   bookingPassengers,
   bookings,
@@ -16,6 +18,7 @@ import {
   messages,
   notifications,
   passengerProfiles,
+  passwordResetTokens,
   payments,
   platformPaymentSettings,
   profiles,
@@ -28,6 +31,8 @@ import {
   tripCommissions,
   userCredentials,
   userRoles,
+  userSessions,
+  users,
   vehicleDocuments,
   vehicles,
 } from './src/db/schema.ts';
@@ -37,10 +42,14 @@ import {
   loadAuthUserByProfileId,
   optionalAuth,
   rateLimit,
+  requireAdminSession,
   requireAuth,
+  requireCsrfProtection,
   requireRole,
+  requireUserSession,
+  requireVerifiedUser,
 } from './src/middleware/auth.ts';
-import type { AuthRequest } from './src/middleware/auth.ts';
+import type { AuthRequest, SessionUserRecord } from './src/middleware/auth.ts';
 import {
   calculateTripCommission,
   DEFAULT_PLATFORM_COMMISSION_RULE,
@@ -51,9 +60,30 @@ import {
 import type { CommissionRuleInput, CommissionType } from './src/lib/commission.ts';
 import { findCityCoordinates, haversineDistanceKm } from './src/lib/indianCities.ts';
 import {
+  ADMIN_SESSION_COOKIE,
+  clearAuthCookie,
   encryptCredentialField,
+  generateRandomToken,
+  hashPasswordArgon2id,
+  hashSecretToken,
+  setAuthCookie,
   signSessionToken,
+  USER_SESSION_COOKIE,
+  validatePasswordStrength,
+  verifyPasswordArgon2id,
 } from './src/lib/security.ts';
+import {
+  buildPasswordChangedEmailContent,
+  buildPasswordResetEmailContent,
+  getMailConfigStatus,
+  sendTransactionalEmail,
+} from './src/lib/mailer.ts';
+import {
+  getAadhaarProviderConfig,
+  initiateAuthorizedAadhaarSession,
+  sanitizeMaskedAadhaar,
+  verifyAadhaarCallbackSignature,
+} from './src/lib/aadhaarProvider.ts';
 import {
   createPaytmDigitalReceiptSvg,
   getPaytmConfig,
@@ -221,6 +251,8 @@ async function assertDriverEligibleForNewBookings(
 
 async function writeAuditLog(
   params: {
+    userId?: string | null;
+    adminUserId?: string | null;
     actorProfileId?: string | null;
     actorEmail?: string;
     actorRole?: string;
@@ -234,6 +266,8 @@ async function writeAuditLog(
   txOrDb: DbTransaction | typeof db = db
 ) {
   await txOrDb.insert(auditLogs).values({
+    userId: params.userId || null,
+    adminUserId: params.adminUserId || null,
     actorProfileId: params.actorProfileId || null,
     actorEmail: params.actorEmail || 'system',
     actorRole: params.actorRole || 'system',
@@ -278,7 +312,23 @@ export async function createExpressApp(options?: {
 }): Promise<express.Express> {
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '4mb' }));
+
+  // Security headers (preserve iframe embed compatibility; no X-Frame-Options)
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(self)');
+    next();
+  });
+
+  app.use(
+    express.json({
+      limit: '4mb',
+      verify: (req, _res, buf) => {
+        (req as express.Request & { rawBody?: string }).rawBody = buf.toString('utf8');
+      },
+    })
+  );
 
   // Ensure platform settings & default commission rules are initialized lazily on API traffic
   app.use('/api', async (_req, _res, next) => {
@@ -327,509 +377,1888 @@ export async function createExpressApp(options?: {
   });
 
   // =========================================================================
-  // SUPABASE AUTH MOBILE OTP LOGIN & REGISTRATION (ONLY SIGN-IN METHOD)
+  // SECURE EMAIL-AS-USERNAME AUTH, REGISTRATION & MANDATORY AADHAAR SYSTEM
   // =========================================================================
 
-  function normalizeMobileE164(raw: string): string | null {
-    const cleaned = (raw || '').replace(/[\s\-().]/g, '').trim();
-    if (!cleaned) return null;
-    if (/^[6-9]\d{9}$/.test(cleaned)) {
-      return `+91${cleaned}`;
+  function normalizeEmailAddress(raw: string): string | null {
+    const cleaned = (raw || '').trim().toLowerCase();
+    if (!cleaned || cleaned.length > 160) return null;
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleaned)) return null;
+    return cleaned;
+  }
+
+  function normalizeIndianMobile(raw: string): string | null {
+    const digits = (raw || '').replace(/[^\d]/g, '');
+    if (/^[6-9]\d{9}$/.test(digits)) {
+      return `+91${digits}`;
     }
-    if (/^0[6-9]\d{9}$/.test(cleaned)) {
-      return `+91${cleaned.slice(1)}`;
+    if (/^91[6-9]\d{9}$/.test(digits)) {
+      return `+${digits}`;
     }
-    if (/^91[6-9]\d{9}$/.test(cleaned)) {
-      return `+${cleaned}`;
-    }
-    if (/^\+[1-9]\d{7,14}$/.test(cleaned)) {
-      return cleaned;
+    if (/^\+[1-9]\d{8,14}$/.test((raw || '').trim())) {
+      return (raw || '').trim();
     }
     return null;
   }
 
-  function maskMobileNumber(e164: string): string {
-    if (e164.length <= 6) return e164;
-    const prefix = e164.slice(0, 3);
-    const suffix = e164.slice(-4);
-    return `${prefix}••••${suffix}`;
-  }
+  const ALLOWED_GENDERS = new Set(['', 'male', 'female', 'other', 'prefer_not_to_say']);
 
-  function getSupabaseAuthConfig() {
-    const explicitUrl = (
-      process.env.SUPABASE_URL ||
-      process.env.NEXT_PUBLIC_SUPABASE_URL ||
-      ''
-    ).trim();
-    const dbUrlFallback = (process.env.DATABASE_URL || '').trim();
-    const candidateUrl =
-      explicitUrl ||
-      (/^https:\/\/[a-z0-9-]+\.supabase\.(?:co|in)/i.test(dbUrlFallback) ? dbUrlFallback : '');
-
-    let supabaseUrl = '';
-    if (candidateUrl) {
-      try {
-        const parsed = new URL(candidateUrl);
-        if (parsed.protocol === 'https:') {
-          supabaseUrl = parsed.origin;
-        }
-      } catch {
-        supabaseUrl = '';
-      }
-    }
-
-    const anonKey = (
-      process.env.SUPABASE_ANON_KEY ||
-      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-      process.env.SUPABASE_KEY ||
-      process.env.SUPABASE_SERVICE_ROLE_KEY ||
-      ''
-    ).trim();
-
-    const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
-
-    return {
-      configured: Boolean(supabaseUrl && anonKey),
-      supabaseUrl,
-      anonKey,
-      serviceRoleKey,
-    };
-  }
-
-  const ALLOWED_GENDERS = new Set(['male', 'female', 'other', 'prefer_not_to_say']);
-
-  function validateRegistrationDetails(input: {
-    fullName?: string;
-    dateOfBirth?: string;
-    address?: string;
-    gender?: string;
-  }): {
-    ok: boolean;
-    error?: string;
-    cleanName: string;
-    cleanDob: string;
-    cleanAddress: string;
-    cleanGender: string;
-  } {
-    const cleanName = (input.fullName || '').trim().slice(0, 120);
-    const cleanDob = (input.dateOfBirth || '').trim();
-    const cleanAddress = (input.address || '').trim().slice(0, 300);
-    const cleanGender = (input.gender || '').trim().toLowerCase();
-
-    if (cleanName.length < 2) {
-      return {
-        ok: false,
-        error: 'Please enter your full name (at least 2 characters) to register.',
-        cleanName,
-        cleanDob,
-        cleanAddress,
-        cleanGender,
-      };
-    }
-
+  function validateDobAndAge(rawDob: string): { ok: boolean; error?: string; cleanDob: string } {
+    const cleanDob = (rawDob || '').trim();
     if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDob)) {
-      return {
-        ok: false,
-        error: 'Please select a valid date of birth (YYYY-MM-DD) to register.',
-        cleanName,
-        cleanDob,
-        cleanAddress,
-        cleanGender,
-      };
+      return { ok: false, error: 'Please select a valid date of birth (YYYY-MM-DD).', cleanDob };
     }
-
     const dobDate = new Date(`${cleanDob}T00:00:00Z`);
     if (Number.isNaN(dobDate.getTime()) || dobDate.toISOString().slice(0, 10) !== cleanDob) {
-      return {
-        ok: false,
-        error: 'Please enter a valid calendar date of birth.',
-        cleanName,
-        cleanDob,
-        cleanAddress,
-        cleanGender,
-      };
+      return { ok: false, error: 'Please enter a valid calendar date of birth.', cleanDob };
     }
-
     const now = new Date();
     let age = now.getUTCFullYear() - dobDate.getUTCFullYear();
     const m = now.getUTCMonth() - dobDate.getUTCMonth();
     if (m < 0 || (m === 0 && now.getUTCDate() < dobDate.getUTCDate())) {
       age -= 1;
     }
-    if (dobDate > now || age < 13 || age > 110) {
+    if (dobDate > now || age < 18 || age > 110) {
       return {
         ok: false,
-        error: 'Date of birth must belong to a user aged between 13 and 110 years.',
-        cleanName,
+        error: 'Users must be between 18 and 110 years of age to register and verify identity.',
         cleanDob,
-        cleanAddress,
-        cleanGender,
       };
     }
-
-    if (!ALLOWED_GENDERS.has(cleanGender)) {
-      return {
-        ok: false,
-        error: 'Please select your gender to complete registration.',
-        cleanName,
-        cleanDob,
-        cleanAddress,
-        cleanGender,
-      };
-    }
-
-    if (cleanAddress.length < 4) {
-      return {
-        ok: false,
-        error: 'Please enter your residential address (at least 4 characters) to register.',
-        cleanName,
-        cleanDob,
-        cleanAddress,
-        cleanGender,
-      };
-    }
-
-    return { ok: true, cleanName, cleanDob, cleanAddress, cleanGender };
+    return { ok: true, cleanDob };
   }
 
-  function formatSupabaseAuthError(
-    payload: { msg?: string; message?: string; error_description?: string; error_code?: string },
-    fallback: string
-  ): string {
-    const raw = (payload.error_description || payload.msg || payload.message || '').trim();
-    if (/phone logins are disabled|unsupported phone provider/i.test(raw)) {
-      return 'Supabase Phone Auth is disabled on your project. Enable Phone provider and SMS settings in Supabase Dashboard → Authentication → Providers → Phone.';
-    }
-    if (/rate limit|too many/i.test(raw)) {
-      return 'Too many OTP requests right now. Please wait 60 seconds and try again.';
-    }
-    return raw || fallback;
+  function getAppOrigin(req: express.Request): string {
+    const envOrigin = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+    if (envOrigin && /^https?:\/\//i.test(envOrigin)) return envOrigin;
+    const host = String(req.headers['x-forwarded-host'] || req.get('host') || 'localhost:3000')
+      .split(',')[0]
+      .trim();
+    const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
+      .split(',')[0]
+      .trim();
+    return `${proto}://${host}`;
   }
 
-  async function findProfileByMobile(
-    e164Phone: string,
-    txOrDb: DbTransaction | typeof db = db,
-    supabaseUserId?: string
-  ) {
-    if (supabaseUserId) {
-      const [bySupaUid] = await txOrDb
-        .select()
-        .from(profiles)
-        .where(eq(profiles.uid, `supabase-${supabaseUserId}`))
-        .limit(1);
-      if (bySupaUid) return bySupaUid;
-    }
-
-    const mobileUid = `mobile-${e164Phone.replace(/\+/g, '')}`;
-    const local10 = e164Phone.startsWith('+91') ? e164Phone.slice(3) : e164Phone;
-    const phoneCandidates = Array.from(
-      new Set([e164Phone, local10, `+91 ${local10}`, `+91-${local10}`, `0${local10}`])
-    );
-    let [existingProf] = await txOrDb.select().from(profiles).where(eq(profiles.uid, mobileUid));
-    if (!existingProf) {
-      [existingProf] = await txOrDb
-        .select()
-        .from(profiles)
-        .where(inArray(profiles.phone, phoneCandidates))
-        .limit(1);
-    }
-    return existingProf || null;
+  function serializeSafeUser(u: typeof users.$inferSelect | SessionUserRecord) {
+    return {
+      id: u.id,
+      email: u.email,
+      mobileNumber: u.mobileNumber,
+      fullName: u.fullName,
+      dateOfBirth: u.dateOfBirth,
+      gender: u.gender,
+      address: u.address,
+      state: u.state,
+      city: u.city,
+      pinCode: u.pinCode,
+      emailVerified: u.emailVerified,
+      emailVerifiedAt: u.emailVerifiedAt ? u.emailVerifiedAt.toISOString() : null,
+      aadhaarStatus: u.aadhaarStatus,
+      verificationMethod: u.verificationMethod,
+      accountStatus: u.accountStatus,
+      profileId: u.profileId,
+      createdAt: u.createdAt.toISOString(),
+      updatedAt: u.updatedAt.toISOString(),
+    };
   }
 
-  app.get('/api/auth/mobile/status', async (_req, res) => {
-    const cfg = getSupabaseAuthConfig();
-    res.json({
-      configured: cfg.configured,
-      mode: 'supabase',
-      provider: 'Supabase Auth SMS OTP',
-      supabaseUrlConfigured: Boolean(cfg.supabaseUrl),
-      anonKeyConfigured: Boolean(cfg.anonKey),
+  async function createUserCookieSession(params: {
+    req: express.Request;
+    res: express.Response;
+    user: typeof users.$inferSelect;
+    rememberMe: boolean;
+  }) {
+    const rawSessionToken = generateRandomToken(32);
+    const rawCsrfToken = generateRandomToken(24);
+    const ttlMs = params.rememberMe ? 30 * 24 * 3600 * 1000 : 12 * 3600 * 1000;
+    const expiresAt = new Date(Date.now() + ttlMs);
+
+    await db.insert(userSessions).values({
+      userId: params.user.id,
+      sessionType: 'user',
+      sessionTokenHash: hashSecretToken(rawSessionToken),
+      csrfTokenHash: hashSecretToken(rawCsrfToken),
+      rememberMe: params.rememberMe,
+      ipAddress: params.req.ip || '',
+      userAgent: String(params.req.headers['user-agent'] || '').slice(0, 250),
+      expiresAt,
     });
-  });
 
-  app.post('/api/auth/mobile/send-otp', rateLimit(8, 60000), async (req, res) => {
+    setAuthCookie(params.req, params.res, USER_SESSION_COOKIE, rawSessionToken, ttlMs);
+
+    const bearerToken = params.user.profileId
+      ? signSessionToken({
+          uid: `usr-${params.user.id}`,
+          profileId: params.user.profileId,
+          email: params.user.email,
+        })
+      : '';
+
+    return { csrfToken: rawCsrfToken, bearerToken, expiresAt };
+  }
+
+  async function ensureEnvAdminUserIfConfigured() {
+    const envEmail = normalizeEmailAddress(process.env.ADMIN_EMAIL || '');
+    const envPass = (process.env.ADMIN_INITIAL_PASSWORD || '').trim();
+    if (!envEmail || !envPass) return;
+
+    const [existing] = await db
+      .select()
+      .from(adminUsers)
+      .where(eq(adminUsers.email, envEmail))
+      .limit(1);
+    if (existing) return;
+
+    const hash = await hashPasswordArgon2id(envPass);
+    await db
+      .insert(adminUsers)
+      .values({
+        email: envEmail,
+        fullName: 'Platform Administrator',
+        passwordHash: hash,
+        role: 'super_admin',
+        isActive: true,
+      })
+      .onConflictDoNothing();
+  }
+
+  // Public system readiness status (booleans & non-secret labels only)
+  app.get('/api/auth/system-status', async (_req, res) => {
     try {
-      const cfg = getSupabaseAuthConfig();
-      if (!cfg.configured) {
-        return res.status(503).json({
-          error:
-            'Supabase Auth Mobile OTP is not configured yet. Add SUPABASE_URL and SUPABASE_ANON_KEY in Secrets, and enable the Phone Auth provider in Supabase Dashboard.',
-        });
-      }
-
-      const { phone } = (req.body || {}) as { phone?: string };
-      const e164Phone = normalizeMobileE164(phone || '');
-      if (!e164Phone) {
-        return res.status(400).json({
-          error: 'Please enter a valid 10-digit Indian mobile number or international number with +country code.',
-        });
-      }
-
-      const existingProf = await findProfileByMobile(e164Phone);
-      const isNewUser = !existingProf;
-
-      const supaRes = await fetch(`${cfg.supabaseUrl}/auth/v1/otp`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          apikey: cfg.anonKey,
-          Authorization: `Bearer ${cfg.anonKey}`,
-        },
-        body: JSON.stringify({
-          phone: e164Phone,
-          create_user: true,
-        }),
-      });
-
-      const supaJson = (await supaRes.json().catch(() => ({}))) as {
-        msg?: string;
-        message?: string;
-        error_description?: string;
-        error_code?: string;
-      };
-
-      if (!supaRes.ok) {
-        console.error('Supabase Auth send-otp error:', supaRes.status, supaJson);
-        return res.status(supaRes.status >= 400 && supaRes.status < 500 ? 400 : 502).json({
-          error: formatSupabaseAuthError(
-            supaJson,
-            'Supabase Auth could not send the SMS OTP. Please verify your Phone provider configuration.'
-          ),
-        });
-      }
-
-      return res.json({
-        ok: true,
-        mode: 'supabase',
-        maskedPhone: maskMobileNumber(e164Phone),
-        isNewUser,
-        expiresInSeconds: 300,
+      await ensureEnvAdminUserIfConfigured();
+      const mail = getMailConfigStatus();
+      const aadhaar = getAadhaarProviderConfig();
+      const [admCountRow] = await db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(adminUsers);
+      res.json({
+        mailConfigured: mail.configured,
+        mailProvider: mail.provider,
+        aadhaarProviderConfigured: aadhaar.configured,
+        aadhaarProviderName: aadhaar.providerName,
+        adminBootstrapped: (admCountRow?.count || 0) > 0,
       });
     } catch (err) {
-      console.error('Supabase Mobile send-otp error:', err);
-      res.status(500).json({ error: 'Failed to send mobile verification OTP.' });
+      console.error('Error checking auth system status:', err);
+      res.status(500).json({ error: 'Unable to check system configuration.' });
     }
   });
 
-  app.post('/api/auth/mobile/verify-otp', rateLimit(12, 60000), async (req, res) => {
+  // Restore active cookie session on page reload + rotate/provide CSRF token
+  app.get('/api/auth/session', async (req: AuthRequest, res) => {
     try {
-      const cfg = getSupabaseAuthConfig();
-      if (!cfg.configured) {
-        return res.status(503).json({
-          error:
-            'Supabase Auth Mobile OTP is not configured on the server. Set SUPABASE_URL and SUPABASE_ANON_KEY in Secrets.',
+      await optionalAuth(req, res, async () => {
+        // Check cookie user session explicitly so unverified/pending-Aadhaar users also restore cleanly
+        const cookieHeader = req.headers.cookie;
+        if (!cookieHeader) {
+          return res.json({ authenticated: false, user: null, adminUser: null });
+        }
+        const rawUserCookie = cookieHeader
+          .split(';')
+          .map((p) => p.trim())
+          .find((p) => p.startsWith(`${USER_SESSION_COOKIE}=`))
+          ?.slice(`${USER_SESSION_COOKIE}=`.length);
+
+        let safeUser: ReturnType<typeof serializeSafeUser> | null = null;
+        let csrfToken: string | null = null;
+        let authUser: Awaited<ReturnType<typeof loadAuthUserByProfileId>> | null = null;
+
+        if (rawUserCookie) {
+          let decodedCookie = rawUserCookie;
+          try {
+            decodedCookie = decodeURIComponent(rawUserCookie);
+          } catch {
+            decodedCookie = rawUserCookie;
+          }
+          const [sess] = await db
+            .select()
+            .from(userSessions)
+            .where(
+              and(
+                eq(userSessions.sessionTokenHash, hashSecretToken(decodedCookie)),
+                eq(userSessions.sessionType, 'user'),
+                sql`${userSessions.revokedAt} IS NULL`,
+                sql`${userSessions.expiresAt} > now()`
+              )
+            )
+            .limit(1);
+
+          if (sess?.userId) {
+            const [usr] = await db.select().from(users).where(eq(users.id, sess.userId)).limit(1);
+            if (usr && usr.accountStatus !== 'suspended') {
+              safeUser = serializeSafeUser(usr);
+              const rotatedCsrf = generateRandomToken(24);
+              await db
+                .update(userSessions)
+                .set({ csrfTokenHash: hashSecretToken(rotatedCsrf), lastSeenAt: new Date() })
+                .where(eq(userSessions.id, sess.id));
+              csrfToken = rotatedCsrf;
+              if (usr.profileId) {
+                authUser = await loadAuthUserByProfileId(usr.profileId);
+              }
+            }
+          }
+        }
+
+        res.json({
+          authenticated: Boolean(safeUser),
+          user: safeUser,
+          csrfToken,
+          authUser,
+          bearerToken:
+            safeUser?.profileId && safeUser.aadhaarStatus === 'VERIFIED'
+              ? signSessionToken({
+                  uid: `usr-${safeUser.id}`,
+                  profileId: safeUser.profileId,
+                  email: safeUser.email,
+                })
+              : null,
         });
-      }
-
-      const { phone, otp, fullName, dateOfBirth, address, gender, city } = (req.body || {}) as {
-        phone?: string;
-        otp?: string;
-        fullName?: string;
-        dateOfBirth?: string;
-        address?: string;
-        gender?: string;
-        city?: string;
-      };
-
-      const e164Phone = normalizeMobileE164(phone || '');
-      if (!e164Phone) {
-        return res.status(400).json({ error: 'Invalid mobile number.' });
-      }
-      const cleanOtp = (otp || '').trim();
-      if (!/^\d{4,8}$/.test(cleanOtp)) {
-        return res.status(400).json({ error: 'Please enter the numeric OTP code sent to your mobile.' });
-      }
-
-      const cleanCity = (city || '').trim().slice(0, 80) || 'Hyderabad';
-      const preCheckProf = await findProfileByMobile(e164Phone);
-      const regValidation = validateRegistrationDetails({
-        fullName,
-        dateOfBirth,
-        address,
-        gender,
       });
+    } catch (err) {
+      console.error('Error reading session:', err);
+      res.status(500).json({ error: 'Unable to check session.' });
+    }
+  });
 
-      // Validate new-user registration fields BEFORE consuming the one-time Supabase SMS OTP
-      if (!preCheckProf && !regValidation.ok) {
+  // Step 1: Register User (Argon2id + Create Account -> Redirect to Aadhaar Verification)
+  app.post('/api/auth/register', rateLimit(8, 60000), async (req, res) => {
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const fullName = String(body.fullName || '').trim().slice(0, 120);
+      const cleanEmail = normalizeEmailAddress(String(body.email || ''));
+      const cleanMobile = normalizeIndianMobile(String(body.mobileNumber || ''));
+      const password = String(body.password || '');
+      const confirmPassword = String(body.confirmPassword || '');
+      const gender = String(body.gender || '').trim().toLowerCase();
+      const address = String(body.address || '').trim().slice(0, 300);
+      const state = String(body.state || '').trim().slice(0, 80);
+      const city = String(body.city || '').trim().slice(0, 80);
+      const pinCode = String(body.pinCode || '').trim();
+      const acceptTerms = Boolean(body.acceptTerms);
+      const acceptPrivacy = Boolean(body.acceptPrivacy);
+
+      if (fullName.length < 2) {
+        return res.status(400).json({ error: 'Full Name must contain at least 2 characters.' });
+      }
+      if (!cleanEmail) {
+        return res.status(400).json({ error: 'Please enter a valid Email Address.' });
+      }
+      if (!cleanMobile) {
+        return res.status(400).json({ error: 'Please enter a valid 10-digit Indian mobile number (or E.164 format).' });
+      }
+      const pwdCheck = validatePasswordStrength(password);
+      if (!pwdCheck.ok) {
+        return res.status(400).json({ error: pwdCheck.error });
+      }
+      if (password !== confirmPassword) {
+        return res.status(400).json({ error: 'Password and Confirm Password do not match.' });
+      }
+      const dobCheck = validateDobAndAge(String(body.dateOfBirth || ''));
+      if (!dobCheck.ok) {
+        return res.status(400).json({ error: dobCheck.error });
+      }
+      if (!ALLOWED_GENDERS.has(gender)) {
+        return res.status(400).json({ error: 'Invalid gender selection.' });
+      }
+      if (address.length < 5) {
+        return res.status(400).json({ error: 'Please enter your complete residential address.' });
+      }
+      if (state.length < 2 || city.length < 2) {
+        return res.status(400).json({ error: 'State and City are required.' });
+      }
+      if (!/^\d{6}$/.test(pinCode)) {
+        return res.status(400).json({ error: 'Please enter a valid 6-digit PIN Code.' });
+      }
+      if (!acceptTerms || !acceptPrivacy) {
         return res.status(400).json({
-          error: regValidation.error,
-          requiresRegistration: true,
+          error: 'You must accept both Terms and Conditions and Privacy Policy to register.',
         });
       }
 
-      const verifyRes = await fetch(`${cfg.supabaseUrl}/auth/v1/verify`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          apikey: cfg.anonKey,
-          Authorization: `Bearer ${cfg.anonKey}`,
-        },
-        body: JSON.stringify({
-          type: 'sms',
-          phone: e164Phone,
-          token: cleanOtp,
-        }),
-      });
-
-      const verifyJson = (await verifyRes.json().catch(() => ({}))) as {
-        access_token?: string;
-        user?: { id?: string; phone?: string };
-        msg?: string;
-        message?: string;
-        error_description?: string;
-        error_code?: string;
-      };
-
-      if (!verifyRes.ok || !verifyJson.user?.id) {
-        return res.status(401).json({
-          error: formatSupabaseAuthError(
-            verifyJson,
-            'Invalid or expired Supabase OTP code. Please try again.'
-          ),
+      // Check duplicate email or mobile
+      const [existingEmail] = await db
+        .select({ id: users.id })
+        .from(users)
+        .where(eq(users.email, cleanEmail))
+        .limit(1);
+      if (existingEmail) {
+        return res.status(409).json({
+          error: 'An account with this email address is already registered. Please sign in instead.',
         });
       }
 
-      const supabaseUserId = verifyJson.user.id;
-      const supabaseUid = `supabase-${supabaseUserId}`;
-      const syntheticEmail = `mobile_${e164Phone.replace(/\+/g, '')}@mobile.ridemitra.local`;
-      const encEmail = encryptCredentialField(syntheticEmail);
-      const encPhone = encryptCredentialField(e164Phone);
-
-      // Best-effort sync of user registration metadata into Supabase Auth user_metadata
-      if (verifyJson.access_token && (regValidation.cleanName || regValidation.cleanDob || regValidation.cleanAddress || regValidation.cleanGender)) {
-        try {
-          await fetch(`${cfg.supabaseUrl}/auth/v1/user`, {
-            method: 'PUT',
-            headers: {
-              'Content-Type': 'application/json',
-              apikey: cfg.anonKey,
-              Authorization: `Bearer ${verifyJson.access_token}`,
-            },
-            body: JSON.stringify({
-              data: {
-                ...(regValidation.cleanName ? { full_name: regValidation.cleanName } : {}),
-                ...(regValidation.cleanDob ? { date_of_birth: regValidation.cleanDob } : {}),
-                ...(regValidation.cleanAddress ? { address: regValidation.cleanAddress } : {}),
-                ...(regValidation.cleanGender ? { gender: regValidation.cleanGender } : {}),
-                city: cleanCity,
-              },
-            }),
-          });
-        } catch {
-          // Non-fatal: RideMitra PostgreSQL remains authoritative for profile records
-        }
+      const [existingMobile] = await db
+        .select({ id: users.id })
+        .from(users)
+        .where(eq(users.mobileNumber, cleanMobile))
+        .limit(1);
+      if (existingMobile) {
+        return res.status(409).json({
+          error: 'This mobile number is already registered with another account.',
+        });
       }
 
-      const { profileId, isNewUser } = await db.transaction(async (tx) => {
-        const existingProf = await findProfileByMobile(e164Phone, tx, supabaseUserId);
+      const passwordHash = await hashPasswordArgon2id(password);
+      const encEmail = encryptCredentialField(cleanEmail);
+      const now = new Date();
 
-        let profId: string;
-        const createdNew = !existingProf;
-        if (existingProf) {
-          await tx
-            .update(profiles)
-            .set({
-              phone: e164Phone,
-              mobileVerified: true,
-              fullName:
-                existingProf.fullName && !existingProf.fullName.startsWith('RideMitra Rider')
-                  ? existingProf.fullName
-                  : regValidation.cleanName || existingProf.fullName,
-              dateOfBirth: existingProf.dateOfBirth || regValidation.cleanDob || '',
-              address: existingProf.address || regValidation.cleanAddress || '',
-              gender: existingProf.gender || regValidation.cleanGender || '',
-              city: existingProf.city || cleanCity,
-              updatedAt: new Date(),
-            })
-            .where(eq(profiles.id, existingProf.id));
-          profId = existingProf.id;
-        } else {
-          const [created] = await tx
-            .insert(profiles)
-            .values({
-              uid: supabaseUid,
-              fullName: regValidation.cleanName,
-              email: syntheticEmail,
-              encryptedEmail: encEmail,
-              encryptedUsername: encPhone,
-              phone: e164Phone,
-              dateOfBirth: regValidation.cleanDob,
-              address: regValidation.cleanAddress,
-              gender: regValidation.cleanGender,
-              city: cleanCity,
-              state: 'Telangana',
-              mobileVerified: true,
-              emailVerified: false,
-              isDemo: false,
-            })
-            .returning();
-          profId = created.id;
-        }
+      const createdUser = await db.transaction(async (tx) => {
+        const tempUid = `usr-${crypto.randomUUID()}`;
+        const [profileRow] = await tx
+          .insert(profiles)
+          .values({
+            uid: tempUid,
+            fullName,
+            email: cleanEmail,
+            encryptedEmail: encEmail,
+            encryptedUsername: encEmail,
+            phone: cleanMobile,
+            dateOfBirth: dobCheck.cleanDob,
+            address,
+            gender,
+            city,
+            state,
+            mobileVerified: false,
+            emailVerified: true,
+            isDemo: false,
+          })
+          .returning();
+
+        const [usr] = await tx
+          .insert(users)
+          .values({
+            email: cleanEmail,
+            mobileNumber: cleanMobile,
+            passwordHash,
+            fullName,
+            dateOfBirth: dobCheck.cleanDob,
+            gender,
+            address,
+            state,
+            city,
+            pinCode,
+            termsAcceptedAt: now,
+            privacyAcceptedAt: now,
+            emailVerified: true,
+            emailVerifiedAt: now,
+            aadhaarStatus: 'NOT_STARTED',
+            verificationMethod: 'aadhaar_provider',
+            accountStatus: 'pending_verification',
+            profileId: profileRow.id,
+          })
+          .returning();
+
+        await tx
+          .update(profiles)
+          .set({ uid: `usr-${usr.id}` })
+          .where(eq(profiles.id, profileRow.id));
 
         await tx
           .insert(passengerProfiles)
-          .values({ profileId: profId, preferredCity: cleanCity })
+          .values({ profileId: profileRow.id, preferredCity: city })
           .onConflictDoNothing();
 
         await tx
           .insert(userRoles)
-          .values({ profileId: profId, role: 'passenger' })
+          .values({ profileId: profileRow.id, role: 'passenger' })
           .onConflictDoNothing();
 
-        const configuredAdminPhone = normalizeMobileE164(process.env.ADMIN_PHONE || '');
-        if (
-          isConfiguredAdminEmail(existingProf?.email || syntheticEmail) ||
-          (configuredAdminPhone && configuredAdminPhone === e164Phone)
-        ) {
+        if (isConfiguredAdminEmail(cleanEmail)) {
           await tx
             .insert(userRoles)
-            .values({ profileId: profId, role: 'super_admin' })
+            .values({ profileId: profileRow.id, role: 'super_admin' })
             .onConflictDoNothing();
         }
 
-        return { profileId: profId, isNewUser: createdNew };
+        await tx.insert(aadhaarVerifications).values({
+          userId: usr.id,
+          providerName: getAadhaarProviderConfig().providerName,
+          providerTransactionId: `init_${crypto.randomUUID()}`,
+          status: 'NOT_STARTED',
+          consentAccepted: false,
+        });
+
+        await writeAuditLog(
+          {
+            userId: usr.id,
+            actorProfileId: profileRow.id,
+            actorEmail: cleanEmail,
+            actorRole: 'user',
+            action: 'USER_REGISTERED_PENDING_AADHAAR',
+            entityType: 'users',
+            entityId: usr.id,
+            details: { city, state },
+            ipAddress: req.ip || '',
+          },
+          tx
+        );
+
+        return usr;
       });
 
-      const authUser = await loadAuthUserByProfileId(profileId);
-      if (!authUser) {
-        return res.status(500).json({ error: 'Unable to initialize your RideMitra account.' });
-      }
-
-      const token = signSessionToken({
-        uid: authUser.uid,
-        profileId: authUser.profileId,
-        email: authUser.email,
+      const session = await createUserCookieSession({
+        req,
+        res,
+        user: createdUser,
+        rememberMe: false,
       });
 
-      await writeAuditLog({
-        actorProfileId: authUser.profileId,
-        actorEmail: authUser.email,
-        actorRole: authUser.roles.includes('super_admin') ? 'super_admin' : 'passenger',
-        action: isNewUser ? 'USER_SUPABASE_OTP_REGISTERED' : 'USER_SUPABASE_OTP_LOGIN',
-        entityType: 'profiles',
-        entityId: authUser.profileId,
-        details: {
-          phone: maskMobileNumber(e164Phone),
-          provider: 'supabase_auth',
-          supabaseUserId,
-          isNewUser,
-        },
+      res.status(201).json({
+        ok: true,
+        email: cleanEmail,
+        aadhaarStatus: createdUser.aadhaarStatus,
+        redirectTo: 'aadhaar-verify',
+        user: serializeSafeUser(createdUser),
+        csrfToken: session.csrfToken,
+        message: 'Account created! Complete mandatory Aadhaar verification to activate your account.',
       });
-
-      const redirectTo = authUser.roles.includes('super_admin')
-        ? 'admin'
-        : authUser.roles.includes('driver')
-        ? 'driver'
-        : 'passenger';
-
-      res.json({ token, user: authUser, isNewUser, redirectTo });
     } catch (err) {
-      console.error('Supabase Mobile verify-otp error:', err);
-      res.status(500).json({ error: 'OTP verification failed. Please try again.' });
+      console.error('Registration error:', err);
+      res.status(500).json({ error: 'Unable to complete registration right now.' });
     }
   });
 
-  // Auth & Profile
+  // Login (Email ID as username + Argon2id password + Remember Me + Mandatory Aadhaar gate)
+  app.post('/api/auth/login', rateLimit(10, 60000), async (req, res) => {
+    try {
+      const { email, password, rememberMe } = (req.body || {}) as {
+        email?: string;
+        password?: string;
+        rememberMe?: boolean;
+      };
+
+      const cleanEmail = normalizeEmailAddress(email || '');
+      if (!cleanEmail) {
+        return res.status(400).json({ error: 'Please enter a valid email address.' });
+      }
+      if (!password || typeof password !== 'string') {
+        return res.status(400).json({ error: 'Please enter your password.' });
+      }
+
+      const [usr] = await db.select().from(users).where(eq(users.email, cleanEmail)).limit(1);
+      if (!usr) {
+        return res.status(404).json({
+          code: 'ACCOUNT_NOT_FOUND',
+          error: 'Your account is not registered. Please create a new account.',
+        });
+      }
+
+      if (usr.lockedUntil && usr.lockedUntil > new Date()) {
+        const minsLeft = Math.max(1, Math.ceil((usr.lockedUntil.getTime() - Date.now()) / 60000));
+        return res.status(423).json({
+          error: `Too many failed login attempts. Try again in ${minsLeft} minute(s) or reset your password.`,
+        });
+      }
+
+      if (usr.accountStatus === 'suspended') {
+        return res.status(403).json({
+          code: 'ACCOUNT_SUSPENDED',
+          error: 'This account has been suspended. Please contact support.',
+        });
+      }
+
+      const validPassword = await verifyPasswordArgon2id(usr.passwordHash, password);
+      if (!validPassword) {
+        const nextAttempts = usr.failedLoginAttempts + 1;
+        const shouldLock = nextAttempts >= 5;
+        await db
+          .update(users)
+          .set({
+            failedLoginAttempts: nextAttempts,
+            lockedUntil: shouldLock ? new Date(Date.now() + 15 * 60 * 1000) : null,
+          })
+          .where(eq(users.id, usr.id));
+
+        await writeAuditLog({
+          userId: usr.id,
+          actorEmail: cleanEmail,
+          actorRole: 'user',
+          action: shouldLock ? 'USER_LOGIN_LOCKED' : 'USER_LOGIN_FAILED',
+          entityType: 'users',
+          entityId: usr.id,
+          ipAddress: req.ip || '',
+        });
+
+        return res.status(401).json({
+          error: shouldLock
+            ? 'Too many incorrect password attempts. Your account is temporarily locked for 15 minutes.'
+            : 'Invalid email or password. Please check your credentials and try again.',
+        });
+      }
+
+      // Reset failed attempt counter
+      const [updatedUser] = await db
+        .update(users)
+        .set({
+          failedLoginAttempts: 0,
+          lockedUntil: null,
+          lastLoginAt: new Date(),
+        })
+        .where(eq(users.id, usr.id))
+        .returning();
+
+      const session = await createUserCookieSession({
+        req,
+        res,
+        user: updatedUser,
+        rememberMe: Boolean(rememberMe),
+      });
+
+      const verified = updatedUser.aadhaarStatus === 'VERIFIED';
+      const authUser =
+        verified && updatedUser.profileId
+          ? await loadAuthUserByProfileId(updatedUser.profileId)
+          : null;
+
+      await writeAuditLog({
+        userId: updatedUser.id,
+        actorProfileId: updatedUser.profileId,
+        actorEmail: updatedUser.email,
+        actorRole: 'user',
+        action: verified ? 'USER_LOGIN_SUCCESS' : 'USER_LOGIN_AADHAAR_PENDING',
+        entityType: 'users',
+        entityId: updatedUser.id,
+        details: { aadhaarStatus: updatedUser.aadhaarStatus },
+        ipAddress: req.ip || '',
+      });
+
+      res.json({
+        ok: true,
+        authenticated: true,
+        verified,
+        aadhaarStatus: updatedUser.aadhaarStatus,
+        redirectTo: verified ? 'dashboard' : 'aadhaar-verify',
+        user: serializeSafeUser(updatedUser),
+        csrfToken: session.csrfToken,
+        token: verified ? session.bearerToken : null,
+        authUser,
+      });
+    } catch (err) {
+      console.error('Login error:', err);
+      res.status(500).json({ error: 'Sign-in failed. Please try again.' });
+    }
+  });
+
+  app.post('/api/auth/logout', optionalAuth, async (req: AuthRequest, res) => {
+    try {
+      const cookies = (req.headers.cookie || '')
+        .split(';')
+        .map((c) => c.trim())
+        .find((c) => c.startsWith(`${USER_SESSION_COOKIE}=`));
+      if (cookies) {
+        const raw = decodeURIComponent(cookies.slice(`${USER_SESSION_COOKIE}=`.length));
+        await db
+          .update(userSessions)
+          .set({ revokedAt: new Date() })
+          .where(eq(userSessions.sessionTokenHash, hashSecretToken(raw)));
+      }
+      clearAuthCookie(req, res, USER_SESSION_COOKIE);
+      res.json({ ok: true });
+    } catch {
+      clearAuthCookie(req, res, USER_SESSION_COOKIE);
+      res.json({ ok: true });
+    }
+  });
+
+  // Forgot Password & Single-Use Reset Token
+  app.post('/api/auth/forgot-password', rateLimit(5, 60000), async (req, res) => {
+    try {
+      const cleanEmail = normalizeEmailAddress(String((req.body || {}).email || ''));
+      if (!cleanEmail) {
+        return res.status(400).json({ error: 'Please enter a valid email address.' });
+      }
+      const mailStatus = getMailConfigStatus();
+      if (!mailStatus.configured) {
+        return res.status(503).json({
+          mailConfigured: false,
+          error:
+            'Transactional email delivery is not configured yet. Set SMTP_HOST, SMTP_USER, SMTP_PASS (or RESEND_API_KEY) in Secrets.',
+        });
+      }
+
+      const [usr] = await db.select().from(users).where(eq(users.email, cleanEmail)).limit(1);
+      if (usr && usr.accountStatus !== 'suspended') {
+        const rawToken = generateRandomToken(32);
+        const expiryMinutes = 30;
+        const expiresAt = new Date(Date.now() + expiryMinutes * 60 * 1000);
+
+        await db.insert(passwordResetTokens).values({
+          userId: usr.id,
+          tokenHash: hashSecretToken(rawToken),
+          expiresAt,
+          requestedIp: req.ip || '',
+        });
+
+        const resetUrl = `${getAppOrigin(req)}/?reset_token=${encodeURIComponent(rawToken)}`;
+        const content = buildPasswordResetEmailContent({
+          fullName: usr.fullName,
+          resetUrl,
+          expiryMinutes,
+        });
+        await sendTransactionalEmail({ to: usr.email, ...content });
+
+        await writeAuditLog({
+          userId: usr.id,
+          actorEmail: usr.email,
+          actorRole: 'user',
+          action: 'PASSWORD_RESET_REQUESTED',
+          entityType: 'users',
+          entityId: usr.id,
+          ipAddress: req.ip || '',
+        });
+      }
+
+      // Always return non-enumerating success response for security
+      res.json({
+        ok: true,
+        message:
+          'If an account exists for that email address, a secure time-limited password reset link has been sent.',
+      });
+    } catch (err) {
+      console.error('Forgot password error:', err);
+      res.status(500).json({ error: 'Unable to process password reset request.' });
+    }
+  });
+
+  app.post('/api/auth/reset-password', rateLimit(10, 60000), async (req, res) => {
+    try {
+      const { token, newPassword, confirmPassword } = (req.body || {}) as {
+        token?: string;
+        newPassword?: string;
+        confirmPassword?: string;
+      };
+      const rawToken = (token || '').trim();
+      if (!rawToken) {
+        return res.status(400).json({ error: 'Password reset token is required.' });
+      }
+      const pwdCheck = validatePasswordStrength(newPassword || '');
+      if (!pwdCheck.ok) {
+        return res.status(400).json({ error: pwdCheck.error });
+      }
+      if (newPassword !== confirmPassword) {
+        return res.status(400).json({ error: 'New password and confirmation do not match.' });
+      }
+
+      const tokenHash = hashSecretToken(rawToken);
+      const [resetRow] = await db
+        .select()
+        .from(passwordResetTokens)
+        .where(eq(passwordResetTokens.tokenHash, tokenHash))
+        .limit(1);
+
+      if (!resetRow || resetRow.usedAt || resetRow.expiresAt < new Date()) {
+        return res.status(400).json({ error: 'This password reset link is invalid or has expired.' });
+      }
+
+      const newHash = await hashPasswordArgon2id(newPassword!);
+      const updatedUser = await db.transaction(async (tx) => {
+        const now = new Date();
+        await tx
+          .update(passwordResetTokens)
+          .set({ usedAt: now })
+          .where(eq(passwordResetTokens.id, resetRow.id));
+
+        const [usr] = await tx
+          .update(users)
+          .set({
+            passwordHash: newHash,
+            failedLoginAttempts: 0,
+            lockedUntil: null,
+            updatedAt: now,
+          })
+          .where(eq(users.id, resetRow.userId))
+          .returning();
+
+        // Revoke all existing sessions for security
+        await tx
+          .update(userSessions)
+          .set({ revokedAt: now })
+          .where(eq(userSessions.userId, usr.id));
+
+        await writeAuditLog(
+          {
+            userId: usr.id,
+            actorEmail: usr.email,
+            actorRole: 'user',
+            action: 'PASSWORD_RESET_COMPLETED',
+            entityType: 'users',
+            entityId: usr.id,
+            ipAddress: req.ip || '',
+          },
+          tx
+        );
+
+        return usr;
+      });
+
+      // Notify user by email
+      if (getMailConfigStatus().configured) {
+        const notice = buildPasswordChangedEmailContent({
+          fullName: updatedUser.fullName,
+          timestampIso: new Date().toISOString(),
+        });
+        await sendTransactionalEmail({ to: updatedUser.email, ...notice }).catch(() => {});
+      }
+
+      res.json({ ok: true, message: 'Password updated successfully. You may now sign in with your new password.' });
+    } catch (err) {
+      console.error('Reset password error:', err);
+      res.status(500).json({ error: 'Failed to reset password.' });
+    }
+  });
+
+  // =========================================================================
+  // STEP 3: MANDATORY AADHAAR VERIFICATION (UIDAI PROVIDER + ALTERNATIVE KYC)
+  // =========================================================================
+
+  app.get('/api/aadhaar/status', requireUserSession, async (req: AuthRequest, res) => {
+    try {
+      const usr = req.sessionUser!;
+      const providerCfg = getAadhaarProviderConfig();
+      const [latest] = await db
+        .select()
+        .from(aadhaarVerifications)
+        .where(eq(aadhaarVerifications.userId, usr.id))
+        .orderBy(desc(aadhaarVerifications.createdAt))
+        .limit(1);
+
+      res.json({
+        fullName: usr.fullName,
+        email: usr.email,
+        aadhaarStatus: usr.aadhaarStatus,
+        verificationMethod: usr.verificationMethod,
+        providerConfigured: providerCfg.configured,
+        providerName: providerCfg.providerName,
+        verificationRecord: latest
+          ? {
+              id: latest.id,
+              providerName: latest.providerName,
+              providerTransactionId: latest.providerTransactionId,
+              verificationMethod: latest.verificationMethod,
+              status: latest.status,
+              consentAccepted: latest.consentAccepted,
+              consentTimestamp: latest.consentTimestamp,
+              maskedAadhaar: latest.maskedAadhaar,
+              alternativeIdType: latest.alternativeIdType,
+              alternativeIdLast4: latest.alternativeIdLast4,
+              failureReason: latest.failureReason,
+              verifiedAt: latest.verifiedAt,
+              updatedAt: latest.updatedAt,
+            }
+          : null,
+      });
+    } catch (err) {
+      console.error('Error loading Aadhaar verification status:', err);
+      res.status(500).json({ error: 'Unable to load Aadhaar verification status.' });
+    }
+  });
+
+  app.post(
+    '/api/aadhaar/initiate',
+    requireUserSession,
+    requireCsrfProtection,
+    rateLimit(6, 60000),
+    async (req: AuthRequest, res) => {
+      try {
+        const usr = req.sessionUser!;
+
+        const { consentAccepted } = (req.body || {}) as { consentAccepted?: boolean };
+        if (!consentAccepted) {
+          return res.status(400).json({
+            error: 'Explicit user consent is legally required before starting Aadhaar verification.',
+          });
+        }
+
+        const transactionId = `rm_aad_${crypto.randomUUID()}`;
+        const origin = getAppOrigin(req);
+        const sessionRes = await initiateAuthorizedAadhaarSession({
+          transactionId,
+          userId: usr.id,
+          fullName: usr.fullName,
+          callbackUrl: `${origin}/api/aadhaar/callback`,
+          redirectUrl: `${origin}/api/aadhaar/redirect-callback?tx=${encodeURIComponent(transactionId)}`,
+        });
+
+        if (!sessionRes.ok) {
+          return res.status(sessionRes.notConfigured ? 503 : 502).json({
+            code: sessionRes.notConfigured ? 'AADHAAR_PROVIDER_NOT_CONFIGURED' : 'AADHAAR_PROVIDER_ERROR',
+            providerConfigured: !sessionRes.notConfigured,
+            error: sessionRes.error,
+          });
+        }
+
+        const now = new Date();
+        await db.transaction(async (tx) => {
+          await tx.insert(aadhaarVerifications).values({
+            userId: usr.id,
+            providerName: sessionRes.providerName,
+            providerTransactionId: transactionId,
+            providerReferenceId: sessionRes.providerReferenceId || transactionId,
+            verificationMethod: 'aadhaar_provider',
+            status: 'PENDING',
+            consentAccepted: true,
+            consentTimestamp: now,
+            expiresAt: new Date(now.getTime() + 30 * 60 * 1000),
+          });
+
+          await tx
+            .update(users)
+            .set({
+              aadhaarStatus: 'PENDING',
+              verificationMethod: 'aadhaar_provider',
+              updatedAt: now,
+            })
+            .where(eq(users.id, usr.id));
+
+          await writeAuditLog(
+            {
+              userId: usr.id,
+              actorEmail: usr.email,
+              actorRole: 'user',
+              action: 'AADHAAR_VERIFICATION_INITIATED',
+              entityType: 'aadhaar_verifications',
+              entityId: transactionId,
+              details: { providerName: sessionRes.providerName },
+              ipAddress: req.ip || '',
+            },
+            tx
+          );
+        });
+
+        res.json({
+          ok: true,
+          transactionId,
+          status: 'PENDING',
+          redirectUrl: sessionRes.redirectUrl,
+        });
+      } catch (err) {
+        console.error('Aadhaar initiate error:', err);
+        res.status(500).json({ error: 'Unable to initiate Aadhaar verification.' });
+      }
+    }
+  );
+
+  // Server-to-server callback from authorized UIDAI-compliant provider
+  app.post('/api/aadhaar/callback', async (req, res) => {
+    try {
+      const rawBody =
+        (req as express.Request & { rawBody?: string }).rawBody ||
+        JSON.stringify(req.body || {});
+      const signatureHeader = String(
+        req.headers['x-aadhaar-signature'] ||
+          req.headers['x-webhook-signature'] ||
+          req.headers['x-signature'] ||
+          ''
+      );
+      const timestampHeader = String(req.headers['x-webhook-timestamp'] || '');
+
+      const sigCheck = verifyAadhaarCallbackSignature({
+        rawBody,
+        signatureHeader,
+        timestampHeader: timestampHeader || undefined,
+      });
+
+      if (!sigCheck.ok) {
+        return res.status(401).json({ error: sigCheck.reason || 'Invalid callback signature.' });
+      }
+
+      const payload = (req.body || {}) as {
+        transactionId?: string;
+        providerReferenceId?: string;
+        status?: string;
+        maskedAadhaar?: string;
+        last4?: string;
+        failureReason?: string;
+      };
+
+      const txId = (payload.transactionId || '').trim();
+      const rawStatus = (payload.status || '').trim().toUpperCase();
+      const allowedStatuses = new Set(['PENDING', 'VERIFIED', 'FAILED', 'REJECTED', 'EXPIRED']);
+      if (!txId || !allowedStatuses.has(rawStatus)) {
+        return res.status(400).json({ error: 'Invalid Aadhaar callback payload.' });
+      }
+
+      const [record] = await db
+        .select()
+        .from(aadhaarVerifications)
+        .where(eq(aadhaarVerifications.providerTransactionId, txId))
+        .limit(1);
+
+      if (!record) {
+        return res.status(404).json({ error: 'Verification transaction not found.' });
+      }
+
+      const safeMasked = sanitizeMaskedAadhaar(payload.maskedAadhaar || payload.last4 || '');
+      const now = new Date();
+
+      await db.transaction(async (tx) => {
+        await tx
+          .update(aadhaarVerifications)
+          .set({
+            status: rawStatus,
+            providerReferenceId: (payload.providerReferenceId || record.providerReferenceId).slice(0, 120),
+            maskedAadhaar: safeMasked || record.maskedAadhaar,
+            failureReason:
+              rawStatus === 'VERIFIED' ? '' : String(payload.failureReason || '').slice(0, 240),
+            verifiedAt: rawStatus === 'VERIFIED' ? now : record.verifiedAt,
+            updatedAt: now,
+          })
+          .where(eq(aadhaarVerifications.id, record.id));
+
+        await tx
+          .update(users)
+          .set({
+            aadhaarStatus: rawStatus,
+            accountStatus: rawStatus === 'VERIFIED' ? 'active' : 'pending_verification',
+            updatedAt: now,
+          })
+          .where(eq(users.id, record.userId));
+
+        await writeAuditLog(
+          {
+            userId: record.userId,
+            actorEmail: 'aadhaar-provider-webhook',
+            actorRole: 'system',
+            action: `AADHAAR_CALLBACK_${rawStatus}`,
+            entityType: 'aadhaar_verifications',
+            entityId: record.id,
+            details: { transactionId: txId, status: rawStatus },
+            ipAddress: req.ip || '',
+          },
+          tx
+        );
+      });
+
+      res.json({ ok: true, status: rawStatus });
+    } catch (err) {
+      console.error('Aadhaar webhook callback error:', err);
+      res.status(500).json({ error: 'Callback processing failed.' });
+    }
+  });
+
+  app.get('/api/aadhaar/redirect-callback', (req, res) => {
+    const tx = encodeURIComponent(String(req.query.tx || ''));
+    res.redirect(`/?page=aadhaar-verify&tx=${tx}`);
+  });
+
+  // Alternative KYC submission when Aadhaar verification is unavailable or legally inappropriate
+  app.post(
+    '/api/aadhaar/alternative',
+    requireUserSession,
+    requireCsrfProtection,
+    rateLimit(5, 60000),
+    async (req: AuthRequest, res) => {
+      try {
+        const usr = req.sessionUser!;
+
+        const { consentAccepted, idType, idLast4, reason } = (req.body || {}) as {
+          consentAccepted?: boolean;
+          idType?: string;
+          idLast4?: string;
+          reason?: string;
+        };
+
+        if (!consentAccepted) {
+          return res.status(400).json({ error: 'Explicit verification consent is required.' });
+        }
+        const allowedAltTypes = new Set(['driving_licence', 'passport', 'voter_id', 'pan_card']);
+        const cleanType = (idType || '').trim().toLowerCase();
+        if (!allowedAltTypes.has(cleanType)) {
+          return res.status(400).json({ error: 'Please select a valid alternative government ID type.' });
+        }
+        const cleanLast4 = (idLast4 || '').trim().toUpperCase();
+        if (!/^[A-Z0-9]{4}$/.test(cleanLast4)) {
+          return res.status(400).json({
+            error: 'Enter only the last 4 alphanumeric characters of your alternative ID (never the full ID number).',
+          });
+        }
+        const cleanReason = (reason || '').trim().slice(0, 240);
+        if (cleanReason.length < 5) {
+          return res.status(400).json({ error: 'Please briefly state why you are requesting alternative verification.' });
+        }
+
+        const now = new Date();
+        const txId = `alt_kyc_${crypto.randomUUID()}`;
+        await db.transaction(async (tx) => {
+          await tx.insert(aadhaarVerifications).values({
+            userId: usr.id,
+            providerName: 'Compliance Alternative KYC',
+            providerTransactionId: txId,
+            verificationMethod: 'alternative_kyc',
+            status: 'PENDING',
+            consentAccepted: true,
+            consentTimestamp: now,
+            alternativeIdType: cleanType,
+            alternativeIdLast4: cleanLast4,
+            alternativeReason: cleanReason,
+          });
+
+          await tx
+            .update(users)
+            .set({
+              aadhaarStatus: 'PENDING',
+              verificationMethod: 'alternative_kyc',
+              updatedAt: now,
+            })
+            .where(eq(users.id, usr.id));
+
+          await writeAuditLog(
+            {
+              userId: usr.id,
+              actorEmail: usr.email,
+              actorRole: 'user',
+              action: 'ALTERNATIVE_KYC_SUBMITTED',
+              entityType: 'aadhaar_verifications',
+              entityId: txId,
+              details: { idType: cleanType },
+              ipAddress: req.ip || '',
+            },
+            tx
+          );
+        });
+
+        res.status(201).json({
+          ok: true,
+          status: 'PENDING',
+          message:
+            'Alternative verification request submitted. An administrator will review and approve your verification status.',
+        });
+      } catch (err) {
+        console.error('Alternative KYC error:', err);
+        res.status(500).json({ error: 'Unable to submit alternative verification request.' });
+      }
+    }
+  );
+
+  // =========================================================================
+  // PROTECTED USER DASHBOARD (REQUIRES AUTH + EMAIL VERIFIED + AADHAAR VERIFIED)
+  // =========================================================================
+
+  app.get('/api/user/dashboard', ...requireVerifiedUser, async (req: AuthRequest, res) => {
+    try {
+      const usr = req.sessionUser!;
+      const [latestAadhaar] = await db
+        .select()
+        .from(aadhaarVerifications)
+        .where(eq(aadhaarVerifications.userId, usr.id))
+        .orderBy(desc(aadhaarVerifications.createdAt))
+        .limit(1);
+
+      const activeSessions = await db
+        .select({ id: userSessions.id })
+        .from(userSessions)
+        .where(
+          and(
+            eq(userSessions.userId, usr.id),
+            sql`${userSessions.revokedAt} IS NULL`,
+            sql`${userSessions.expiresAt} > now()`
+          )
+        );
+
+      res.json({
+        user: serializeSafeUser(usr),
+        verificationSummary: latestAadhaar
+          ? {
+              status: latestAadhaar.status,
+              method: latestAadhaar.verificationMethod,
+              providerName: latestAadhaar.providerName,
+              maskedAadhaar: latestAadhaar.maskedAadhaar,
+              alternativeIdType: latestAadhaar.alternativeIdType,
+              verifiedAt: latestAadhaar.verifiedAt,
+            }
+          : null,
+        activeSessionsCount: activeSessions.length,
+      });
+    } catch (err) {
+      console.error('User dashboard load error:', err);
+      res.status(500).json({ error: 'Unable to load dashboard.' });
+    }
+  });
+
+  app.patch(
+    '/api/user/profile',
+    ...requireVerifiedUser,
+    requireCsrfProtection,
+    rateLimit(20, 60000),
+    async (req: AuthRequest, res) => {
+      try {
+        const usr = req.sessionUser!;
+        const body = (req.body || {}) as Record<string, unknown>;
+        const updates: Partial<typeof users.$inferInsert> = { updatedAt: new Date() };
+
+        if (typeof body.fullName === 'string') {
+          const cleanName = body.fullName.trim().slice(0, 120);
+          if (cleanName.length < 2) {
+            return res.status(400).json({ error: 'Full Name must be at least 2 characters.' });
+          }
+          updates.fullName = cleanName;
+        }
+        if (typeof body.mobileNumber === 'string') {
+          const cleanMobile = normalizeIndianMobile(body.mobileNumber);
+          if (!cleanMobile) {
+            return res.status(400).json({ error: 'Please enter a valid mobile number.' });
+          }
+          if (cleanMobile !== usr.mobileNumber) {
+            const [dup] = await db
+              .select({ id: users.id })
+              .from(users)
+              .where(eq(users.mobileNumber, cleanMobile))
+              .limit(1);
+            if (dup) {
+              return res.status(409).json({ error: 'That mobile number is already registered.' });
+            }
+          }
+          updates.mobileNumber = cleanMobile;
+        }
+        if (typeof body.dateOfBirth === 'string') {
+          const dob = validateDobAndAge(body.dateOfBirth);
+          if (!dob.ok) return res.status(400).json({ error: dob.error });
+          updates.dateOfBirth = dob.cleanDob;
+        }
+        if (typeof body.gender === 'string') {
+          const g = body.gender.trim().toLowerCase();
+          if (!ALLOWED_GENDERS.has(g)) return res.status(400).json({ error: 'Invalid gender value.' });
+          updates.gender = g;
+        }
+        if (typeof body.address === 'string') {
+          const addr = body.address.trim().slice(0, 300);
+          if (addr.length < 5) return res.status(400).json({ error: 'Address must be at least 5 characters.' });
+          updates.address = addr;
+        }
+        if (typeof body.state === 'string') {
+          const st = body.state.trim().slice(0, 80);
+          if (st.length < 2) return res.status(400).json({ error: 'State is required.' });
+          updates.state = st;
+        }
+        if (typeof body.city === 'string') {
+          const ct = body.city.trim().slice(0, 80);
+          if (ct.length < 2) return res.status(400).json({ error: 'City is required.' });
+          updates.city = ct;
+        }
+        if (typeof body.pinCode === 'string') {
+          const pin = body.pinCode.trim();
+          if (!/^\d{6}$/.test(pin)) return res.status(400).json({ error: 'PIN Code must be 6 digits.' });
+          updates.pinCode = pin;
+        }
+
+        const updatedUser = await db.transaction(async (tx) => {
+          const [u] = await tx
+            .update(users)
+            .set(updates)
+            .where(eq(users.id, usr.id))
+            .returning();
+
+          if (u.profileId) {
+            await tx
+              .update(profiles)
+              .set({
+                fullName: u.fullName,
+                phone: u.mobileNumber,
+                dateOfBirth: u.dateOfBirth,
+                gender: u.gender,
+                address: u.address,
+                state: u.state,
+                city: u.city,
+                updatedAt: new Date(),
+              })
+              .where(eq(profiles.id, u.profileId));
+          }
+
+          await writeAuditLog(
+            {
+              userId: u.id,
+              actorProfileId: u.profileId,
+              actorEmail: u.email,
+              actorRole: 'user',
+              action: 'USER_PROFILE_UPDATED',
+              entityType: 'users',
+              entityId: u.id,
+              ipAddress: req.ip || '',
+            },
+            tx
+          );
+
+          return u;
+        });
+
+        res.json({ ok: true, user: serializeSafeUser(updatedUser) });
+      } catch (err) {
+        console.error('User profile update error:', err);
+        res.status(500).json({ error: 'Failed to update profile.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/user/change-password',
+    ...requireVerifiedUser,
+    requireCsrfProtection,
+    rateLimit(6, 60000),
+    async (req: AuthRequest, res) => {
+      try {
+        const usr = req.sessionUser!;
+        const { currentPassword, newPassword, confirmPassword } = (req.body || {}) as {
+          currentPassword?: string;
+          newPassword?: string;
+          confirmPassword?: string;
+        };
+
+        if (!currentPassword) {
+          return res.status(400).json({ error: 'Current password is required.' });
+        }
+        const pwdCheck = validatePasswordStrength(newPassword || '');
+        if (!pwdCheck.ok) {
+          return res.status(400).json({ error: pwdCheck.error });
+        }
+        if (newPassword !== confirmPassword) {
+          return res.status(400).json({ error: 'New password and confirmation do not match.' });
+        }
+        if (currentPassword === newPassword) {
+          return res.status(400).json({ error: 'New password must be different from your current password.' });
+        }
+
+        const [fullUser] = await db.select().from(users).where(eq(users.id, usr.id)).limit(1);
+        if (!fullUser || !(await verifyPasswordArgon2id(fullUser.passwordHash, currentPassword))) {
+          return res.status(401).json({ error: 'Current password is incorrect.' });
+        }
+
+        const newHash = await hashPasswordArgon2id(newPassword!);
+        await db.transaction(async (tx) => {
+          const now = new Date();
+          await tx
+            .update(users)
+            .set({ passwordHash: newHash, updatedAt: now })
+            .where(eq(users.id, fullUser.id));
+
+          // Revoke other active sessions while keeping the current session alive
+          if (req.sessionRecord?.id) {
+            await tx
+              .update(userSessions)
+              .set({ revokedAt: now })
+              .where(
+                and(
+                  eq(userSessions.userId, fullUser.id),
+                  sql`${userSessions.id} <> ${req.sessionRecord.id}`
+                )
+              );
+          }
+
+          await writeAuditLog(
+            {
+              userId: fullUser.id,
+              actorEmail: fullUser.email,
+              actorRole: 'user',
+              action: 'USER_PASSWORD_CHANGED',
+              entityType: 'users',
+              entityId: fullUser.id,
+              ipAddress: req.ip || '',
+            },
+            tx
+          );
+        });
+
+        if (getMailConfigStatus().configured) {
+          const notice = buildPasswordChangedEmailContent({
+            fullName: fullUser.fullName,
+            timestampIso: new Date().toISOString(),
+          });
+          await sendTransactionalEmail({ to: fullUser.email, ...notice }).catch(() => {});
+        }
+
+        res.json({ ok: true, message: 'Password updated successfully.' });
+      } catch (err) {
+        console.error('Change password error:', err);
+        res.status(500).json({ error: 'Failed to change password.' });
+      }
+    }
+  );
+
+  // =========================================================================
+  // SEPARATE ADMINISTRATOR AUTHENTICATION & COMPLIANCE DASHBOARD APIs
+  // =========================================================================
+
+  app.get('/api/admin/auth/status', async (req: AuthRequest, res) => {
+    try {
+      await ensureEnvAdminUserIfConfigured();
+      const [admCountRow] = await db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(adminUsers);
+      const bootstrapped = (admCountRow?.count || 0) > 0;
+
+      // Check existing admin cookie session
+      const cookies = (req.headers.cookie || '')
+        .split(';')
+        .map((c) => c.trim())
+        .find((c) => c.startsWith(`${ADMIN_SESSION_COOKIE}=`));
+
+      let activeAdmin: { id: string; email: string; fullName: string; role: string } | null = null;
+      let csrfToken: string | null = null;
+
+      if (cookies) {
+        const raw = decodeURIComponent(cookies.slice(`${ADMIN_SESSION_COOKIE}=`.length));
+        const [sess] = await db
+          .select()
+          .from(userSessions)
+          .where(
+            and(
+              eq(userSessions.sessionTokenHash, hashSecretToken(raw)),
+              eq(userSessions.sessionType, 'admin'),
+              sql`${userSessions.revokedAt} IS NULL`,
+              sql`${userSessions.expiresAt} > now()`
+            )
+          )
+          .limit(1);
+        if (sess?.adminUserId) {
+          const [adm] = await db
+            .select()
+            .from(adminUsers)
+            .where(eq(adminUsers.id, sess.adminUserId))
+            .limit(1);
+          if (adm && adm.isActive) {
+            activeAdmin = {
+              id: adm.id,
+              email: adm.email,
+              fullName: adm.fullName,
+              role: adm.role,
+            };
+            const rotatedCsrf = generateRandomToken(24);
+            await db
+              .update(userSessions)
+              .set({ csrfTokenHash: hashSecretToken(rotatedCsrf), lastSeenAt: new Date() })
+              .where(eq(userSessions.id, sess.id));
+            csrfToken = rotatedCsrf;
+          }
+        }
+      }
+
+      res.json({
+        bootstrapped,
+        authenticated: Boolean(activeAdmin),
+        adminUser: activeAdmin,
+        csrfToken,
+      });
+    } catch (err) {
+      console.error('Admin auth status error:', err);
+      res.status(500).json({ error: 'Unable to check administrator auth status.' });
+    }
+  });
+
+  // One-time first-run Admin account claim when no admin exists and ADMIN_INITIAL_PASSWORD is unset
+  app.post('/api/admin/auth/bootstrap', rateLimit(5, 60000), async (req, res) => {
+    try {
+      await ensureEnvAdminUserIfConfigured();
+      if ((process.env.ADMIN_INITIAL_PASSWORD || '').trim()) {
+        return res.status(403).json({
+          error: 'Administrator credentials are already configured via environment secrets.',
+        });
+      }
+
+      const { email, fullName, password, confirmPassword } = (req.body || {}) as {
+        email?: string;
+        fullName?: string;
+        password?: string;
+        confirmPassword?: string;
+      };
+      const cleanEmail = normalizeEmailAddress(email || '');
+      const cleanName = (fullName || '').trim().slice(0, 120);
+      if (!cleanEmail || cleanName.length < 2) {
+        return res.status(400).json({ error: 'Valid administrator email and full name are required.' });
+      }
+      const pwdCheck = validatePasswordStrength(password || '');
+      if (!pwdCheck.ok) {
+        return res.status(400).json({ error: pwdCheck.error });
+      }
+      if (password !== confirmPassword) {
+        return res.status(400).json({ error: 'Password and confirmation do not match.' });
+      }
+
+      const passwordHash = await hashPasswordArgon2id(password!);
+      const created = await db.transaction(async (tx) => {
+        await tx.execute(sql`LOCK TABLE admin_users IN EXCLUSIVE MODE`);
+        const [cnt] = await tx.select({ count: sql<number>`count(*)::int` }).from(adminUsers);
+        if ((cnt?.count || 0) > 0) {
+          throw new Error('ADMIN_ALREADY_BOOTSTRAPPED');
+        }
+        const [adm] = await tx
+          .insert(adminUsers)
+          .values({
+            email: cleanEmail,
+            fullName: cleanName,
+            passwordHash,
+            role: 'super_admin',
+            isActive: true,
+          })
+          .returning();
+
+        await writeAuditLog(
+          {
+            adminUserId: adm.id,
+            actorEmail: adm.email,
+            actorRole: adm.role,
+            action: 'ADMIN_ACCOUNT_BOOTSTRAPPED',
+            entityType: 'admin_users',
+            entityId: adm.id,
+            ipAddress: req.ip || '',
+          },
+          tx
+        );
+
+        return adm;
+      });
+
+      const rawSession = generateRandomToken(32);
+      const rawCsrf = generateRandomToken(24);
+      const ttlMs = 8 * 3600 * 1000;
+      await db.insert(userSessions).values({
+        adminUserId: created.id,
+        sessionType: 'admin',
+        sessionTokenHash: hashSecretToken(rawSession),
+        csrfTokenHash: hashSecretToken(rawCsrf),
+        rememberMe: false,
+        ipAddress: req.ip || '',
+        userAgent: String(req.headers['user-agent'] || '').slice(0, 250),
+        expiresAt: new Date(Date.now() + ttlMs),
+      });
+      setAuthCookie(req, res, ADMIN_SESSION_COOKIE, rawSession, ttlMs);
+
+      res.status(201).json({
+        ok: true,
+        adminUser: {
+          id: created.id,
+          email: created.email,
+          fullName: created.fullName,
+          role: created.role,
+        },
+        csrfToken: rawCsrf,
+      });
+    } catch (err: any) {
+      if (err?.message === 'ADMIN_ALREADY_BOOTSTRAPPED') {
+        return res.status(409).json({ error: 'Administrator account already exists. Please sign in.' });
+      }
+      console.error('Admin bootstrap error:', err);
+      res.status(500).json({ error: 'Failed to create initial administrator account.' });
+    }
+  });
+
+  app.post('/api/admin/auth/login', rateLimit(8, 60000), async (req, res) => {
+    try {
+      await ensureEnvAdminUserIfConfigured();
+      const { email, password } = (req.body || {}) as { email?: string; password?: string };
+      const cleanEmail = normalizeEmailAddress(email || '');
+      if (!cleanEmail || !password) {
+        return res.status(400).json({ error: 'Administrator email and password are required.' });
+      }
+
+      const [adm] = await db
+        .select()
+        .from(adminUsers)
+        .where(eq(adminUsers.email, cleanEmail))
+        .limit(1);
+
+      if (!adm || !adm.isActive) {
+        return res.status(401).json({ error: 'Invalid administrator credentials.' });
+      }
+      if (adm.lockedUntil && adm.lockedUntil > new Date()) {
+        return res.status(423).json({
+          error: 'Administrator account temporarily locked due to repeated failed sign-in attempts.',
+        });
+      }
+
+      const ok = await verifyPasswordArgon2id(adm.passwordHash, password);
+      if (!ok) {
+        const nextAttempts = adm.failedLoginAttempts + 1;
+        await db
+          .update(adminUsers)
+          .set({
+            failedLoginAttempts: nextAttempts,
+            lockedUntil: nextAttempts >= 5 ? new Date(Date.now() + 15 * 60 * 1000) : null,
+          })
+          .where(eq(adminUsers.id, adm.id));
+        await writeAuditLog({
+          adminUserId: adm.id,
+          actorEmail: adm.email,
+          actorRole: adm.role,
+          action: 'ADMIN_LOGIN_FAILED',
+          entityType: 'admin_users',
+          entityId: adm.id,
+          ipAddress: req.ip || '',
+        });
+        return res.status(401).json({ error: 'Invalid administrator credentials.' });
+      }
+
+      await db
+        .update(adminUsers)
+        .set({ failedLoginAttempts: 0, lockedUntil: null, lastLoginAt: new Date() })
+        .where(eq(adminUsers.id, adm.id));
+
+      const rawSession = generateRandomToken(32);
+      const rawCsrf = generateRandomToken(24);
+      const ttlMs = 8 * 3600 * 1000;
+      await db.insert(userSessions).values({
+        adminUserId: adm.id,
+        sessionType: 'admin',
+        sessionTokenHash: hashSecretToken(rawSession),
+        csrfTokenHash: hashSecretToken(rawCsrf),
+        rememberMe: false,
+        ipAddress: req.ip || '',
+        userAgent: String(req.headers['user-agent'] || '').slice(0, 250),
+        expiresAt: new Date(Date.now() + ttlMs),
+      });
+      setAuthCookie(req, res, ADMIN_SESSION_COOKIE, rawSession, ttlMs);
+
+      await writeAuditLog({
+        adminUserId: adm.id,
+        actorEmail: adm.email,
+        actorRole: adm.role,
+        action: 'ADMIN_LOGIN_SUCCESS',
+        entityType: 'admin_users',
+        entityId: adm.id,
+        ipAddress: req.ip || '',
+      });
+
+      res.json({
+        ok: true,
+        adminUser: {
+          id: adm.id,
+          email: adm.email,
+          fullName: adm.fullName,
+          role: adm.role,
+        },
+        csrfToken: rawCsrf,
+      });
+    } catch (err) {
+      console.error('Admin login error:', err);
+      res.status(500).json({ error: 'Administrator sign-in failed.' });
+    }
+  });
+
+  app.post('/api/admin/auth/logout', async (req, res) => {
+    try {
+      const cookies = (req.headers.cookie || '')
+        .split(';')
+        .map((c) => c.trim())
+        .find((c) => c.startsWith(`${ADMIN_SESSION_COOKIE}=`));
+      if (cookies) {
+        const raw = decodeURIComponent(cookies.slice(`${ADMIN_SESSION_COOKIE}=`.length));
+        await db
+          .update(userSessions)
+          .set({ revokedAt: new Date() })
+          .where(eq(userSessions.sessionTokenHash, hashSecretToken(raw)));
+      }
+      clearAuthCookie(req, res, ADMIN_SESSION_COOKIE);
+      res.json({ ok: true });
+    } catch {
+      clearAuthCookie(req, res, ADMIN_SESSION_COOKIE);
+      res.json({ ok: true });
+    }
+  });
+
+  app.get('/api/admin/compliance/overview', requireAdminSession, async (_req: AuthRequest, res) => {
+    try {
+      const [stats] = await db
+        .select({
+          totalRegisteredUsers: sql<number>`count(*)::int`,
+          emailVerifiedUsers: sql<number>`count(*) FILTER (WHERE ${users.emailVerified} = true)::int`,
+          aadhaarVerifiedUsers: sql<number>`count(*) FILTER (WHERE ${users.aadhaarStatus} = 'VERIFIED')::int`,
+          pendingAadhaarVerification: sql<number>`count(*) FILTER (WHERE ${users.aadhaarStatus} IN ('NOT_STARTED', 'PENDING'))::int`,
+          failedVerification: sql<number>`count(*) FILTER (WHERE ${users.aadhaarStatus} IN ('FAILED', 'REJECTED', 'EXPIRED'))::int`,
+          suspendedUsers: sql<number>`count(*) FILTER (WHERE ${users.accountStatus} = 'suspended')::int`,
+        })
+        .from(users);
+
+      res.json({
+        stats: stats || {
+          totalRegisteredUsers: 0,
+          emailVerifiedUsers: 0,
+          aadhaarVerifiedUsers: 0,
+          pendingAadhaarVerification: 0,
+          failedVerification: 0,
+          suspendedUsers: 0,
+        },
+      });
+    } catch (err) {
+      console.error('Admin compliance overview error:', err);
+      res.status(500).json({ error: 'Unable to load compliance metrics.' });
+    }
+  });
+
+  app.get('/api/admin/compliance/users', requireAdminSession, async (req: AuthRequest, res) => {
+    try {
+      const q = String(req.query.q || '').trim().toLowerCase();
+      const status = String(req.query.status || 'all').trim().toUpperCase();
+
+      const rows = await db.select().from(users).orderBy(desc(users.createdAt)).limit(300);
+      const verifRows = await db
+        .select()
+        .from(aadhaarVerifications)
+        .orderBy(desc(aadhaarVerifications.createdAt));
+
+      const latestByUser = new Map<string, typeof aadhaarVerifications.$inferSelect>();
+      for (const v of verifRows) {
+        if (!latestByUser.has(v.userId)) {
+          latestByUser.set(v.userId, v);
+        }
+      }
+
+      const filtered = rows
+        .filter((u) => {
+          if (q && !u.email.toLowerCase().includes(q) && !u.fullName.toLowerCase().includes(q)) {
+            return false;
+          }
+          if (status !== 'ALL') {
+            if (status === 'SUSPENDED') return u.accountStatus === 'suspended';
+            if (status === 'ACTIVE') return u.accountStatus === 'active';
+            if (status === 'FAILED_ANY') {
+              return ['FAILED', 'REJECTED', 'EXPIRED'].includes(u.aadhaarStatus);
+            }
+            return u.aadhaarStatus === status;
+          }
+          return true;
+        })
+        .map((u) => {
+          const latest = latestByUser.get(u.id);
+          // Strictly omit password hashes, OTPs, and full Aadhaar numbers
+          return {
+            id: u.id,
+            fullName: u.fullName,
+            email: u.email,
+            mobileNumber: u.mobileNumber,
+            city: u.city,
+            state: u.state,
+            pinCode: u.pinCode,
+            emailVerified: u.emailVerified,
+            aadhaarStatus: u.aadhaarStatus,
+            verificationMethod: u.verificationMethod,
+            accountStatus: u.accountStatus,
+            suspensionReason: u.suspensionReason,
+            createdAt: u.createdAt.toISOString(),
+            verificationRef: latest
+              ? {
+                  providerName: latest.providerName,
+                  providerTransactionId: latest.providerTransactionId,
+                  maskedAadhaar: latest.maskedAadhaar,
+                  alternativeIdType: latest.alternativeIdType,
+                  alternativeIdLast4: latest.alternativeIdLast4,
+                  alternativeReason: latest.alternativeReason,
+                  consentAccepted: latest.consentAccepted,
+                  consentTimestamp: latest.consentTimestamp,
+                }
+              : null,
+          };
+        });
+
+      res.json({ users: filtered });
+    } catch (err) {
+      console.error('Admin compliance users error:', err);
+      res.status(500).json({ error: 'Unable to load users list.' });
+    }
+  });
+
+  app.patch(
+    '/api/admin/compliance/users/:id/status',
+    requireAdminSession,
+    requireCsrfProtection,
+    async (req: AuthRequest, res) => {
+      try {
+        const userId = req.params.id;
+        const { accountStatus, reason } = (req.body || {}) as {
+          accountStatus?: 'active' | 'suspended';
+          reason?: string;
+        };
+        if (accountStatus !== 'active' && accountStatus !== 'suspended') {
+          return res.status(400).json({ error: 'Invalid target account status.' });
+        }
+
+        const [existing] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
+        if (!existing) {
+          return res.status(404).json({ error: 'User not found.' });
+        }
+
+        const targetStatus =
+          accountStatus === 'suspended'
+            ? 'suspended'
+            : existing.aadhaarStatus === 'VERIFIED'
+            ? 'active'
+            : 'pending_verification';
+
+        await db.transaction(async (tx) => {
+          await tx
+            .update(users)
+            .set({
+              accountStatus: targetStatus,
+              suspensionReason:
+                accountStatus === 'suspended' ? String(reason || 'Admin suspended').slice(0, 200) : '',
+              updatedAt: new Date(),
+            })
+            .where(eq(users.id, userId));
+
+          if (accountStatus === 'suspended') {
+            await tx
+              .update(userSessions)
+              .set({ revokedAt: new Date() })
+              .where(eq(userSessions.userId, userId));
+          }
+
+          await writeAuditLog(
+            {
+              userId,
+              adminUserId: req.adminUser?.id,
+              actorEmail: req.adminUser?.email || 'admin',
+              actorRole: 'admin',
+              action: accountStatus === 'suspended' ? 'ADMIN_SUSPENDED_USER' : 'ADMIN_ACTIVATED_USER',
+              entityType: 'users',
+              entityId: userId,
+              details: { reason: reason || '', resultingStatus: targetStatus },
+              ipAddress: req.ip || '',
+            },
+            tx
+          );
+        });
+
+        res.json({ ok: true, accountStatus: targetStatus });
+      } catch (err) {
+        console.error('Admin user status update error:', err);
+        res.status(500).json({ error: 'Unable to update user status.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/admin/compliance/users/:id/kyc-review',
+    requireAdminSession,
+    requireCsrfProtection,
+    async (req: AuthRequest, res) => {
+      try {
+        const userId = req.params.id;
+        const { decision, notes } = (req.body || {}) as {
+          decision?: 'VERIFIED' | 'REJECTED';
+          notes?: string;
+        };
+        if (decision !== 'VERIFIED' && decision !== 'REJECTED') {
+          return res.status(400).json({ error: 'Decision must be VERIFIED or REJECTED.' });
+        }
+
+        const [latest] = await db
+          .select()
+          .from(aadhaarVerifications)
+          .where(eq(aadhaarVerifications.userId, userId))
+          .orderBy(desc(aadhaarVerifications.createdAt))
+          .limit(1);
+
+        if (!latest || latest.verificationMethod !== 'alternative_kyc') {
+          return res.status(400).json({
+            error: 'No pending Alternative KYC submission found for this user.',
+          });
+        }
+
+        const now = new Date();
+        await db.transaction(async (tx) => {
+          await tx
+            .update(aadhaarVerifications)
+            .set({
+              status: decision,
+              failureReason: decision === 'REJECTED' ? String(notes || 'Rejected by compliance admin').slice(0, 200) : '',
+              reviewedByAdminId: req.adminUser?.id || null,
+              verifiedAt: decision === 'VERIFIED' ? now : null,
+              updatedAt: now,
+            })
+            .where(eq(aadhaarVerifications.id, latest.id));
+
+          await tx
+            .update(users)
+            .set({
+              aadhaarStatus: decision,
+              accountStatus: decision === 'VERIFIED' ? 'active' : 'pending_verification',
+              updatedAt: now,
+            })
+            .where(eq(users.id, userId));
+
+          await writeAuditLog(
+            {
+              userId,
+              adminUserId: req.adminUser?.id,
+              actorEmail: req.adminUser?.email || 'admin',
+              actorRole: 'admin',
+              action: `ADMIN_ALT_KYC_${decision}`,
+              entityType: 'aadhaar_verifications',
+              entityId: latest.id,
+              details: { notes: notes || '' },
+              ipAddress: req.ip || '',
+            },
+            tx
+          );
+        });
+
+        res.json({ ok: true, aadhaarStatus: decision });
+      } catch (err) {
+        console.error('Admin KYC review error:', err);
+        res.status(500).json({ error: 'Unable to review alternative KYC.' });
+      }
+    }
+  );
+
+  app.get('/api/admin/compliance/users/export.csv', requireAdminSession, async (req: AuthRequest, res) => {
+    try {
+      const rows = await db.select().from(users).orderBy(desc(users.createdAt));
+      const headers = [
+        'User ID',
+        'Full Name',
+        'Email',
+        'Mobile Number',
+        'City',
+        'State',
+        'PIN Code',
+        'Email Verified',
+        'Identity Status',
+        'Verification Method',
+        'Account Status',
+        'Created At',
+      ];
+      const csvLines = [
+        headers.map(escapeCsvCell).join(','),
+        ...rows.map((u) =>
+          [
+            u.id,
+            u.fullName,
+            u.email,
+            u.mobileNumber,
+            u.city,
+            u.state,
+            u.pinCode,
+            u.emailVerified ? 'Yes' : 'No',
+            u.aadhaarStatus,
+            u.verificationMethod,
+            u.accountStatus,
+            u.createdAt.toISOString(),
+          ]
+            .map(escapeCsvCell)
+            .join(',')
+        ),
+      ];
+
+      await writeAuditLog({
+        adminUserId: req.adminUser?.id,
+        actorEmail: req.adminUser?.email || 'admin',
+        actorRole: 'admin',
+        action: 'ADMIN_EXPORTED_PERMITTED_USERS_CSV',
+        entityType: 'users',
+        entityId: 'export',
+        details: { count: rows.length },
+        ipAddress: req.ip || '',
+      });
+
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="ridemitra-permitted-users.csv"');
+      res.send(csvLines.join('\r\n'));
+    } catch (err) {
+      console.error('Admin CSV export error:', err);
+      res.status(500).json({ error: 'Failed to export CSV.' });
+    }
+  });
+
+  // Auth & Profile (RideMitra context endpoint)
   app.get('/api/auth/me', requireAuth, async (req: AuthRequest, res) => {
     try {
       const ctx = req.authUser!;
@@ -878,7 +2307,6 @@ export async function createExpressApp(options?: {
         bio,
         emergencyContactName,
         emergencyContactPhone,
-        verifyMobileOtp,
       } = req.body as Record<string, unknown>;
 
       const updates: Partial<typeof profiles.$inferInsert> = {
@@ -895,29 +2323,16 @@ export async function createExpressApp(options?: {
       if (typeof phone === 'string') {
         const cleaned = phone.trim();
         if (cleaned && !/^[+\d\s-]{8,18}$/.test(cleaned)) {
-          return res.status(400).json({ error: 'Please enter a valid Indian mobile number.' });
+          return res.status(400).json({ error: 'Please enter a valid contact phone number.' });
         }
         updates.phone = cleaned;
       }
       if (typeof dateOfBirth === 'string' && dateOfBirth.trim()) {
-        const dobStr = dateOfBirth.trim();
-        if (!/^\d{4}-\d{2}-\d{2}$/.test(dobStr)) {
-          return res.status(400).json({ error: 'Date of birth must be in YYYY-MM-DD format.' });
+        const dobCheck = validateDobAndAge(dateOfBirth);
+        if (!dobCheck.ok) {
+          return res.status(400).json({ error: dobCheck.error });
         }
-        const dobDate = new Date(`${dobStr}T00:00:00Z`);
-        if (Number.isNaN(dobDate.getTime()) || dobDate.toISOString().slice(0, 10) !== dobStr) {
-          return res.status(400).json({ error: 'Please enter a valid calendar date of birth.' });
-        }
-        const now = new Date();
-        let age = now.getUTCFullYear() - dobDate.getUTCFullYear();
-        const m = now.getUTCMonth() - dobDate.getUTCMonth();
-        if (m < 0 || (m === 0 && now.getUTCDate() < dobDate.getUTCDate())) {
-          age -= 1;
-        }
-        if (dobDate > now || age < 13 || age > 110) {
-          return res.status(400).json({ error: 'Date of birth must belong to a user aged between 13 and 110 years.' });
-        }
-        updates.dateOfBirth = dobStr;
+        updates.dateOfBirth = dobCheck.cleanDob;
       }
       if (typeof address === 'string') {
         const cleanedAddr = address.trim();
@@ -926,7 +2341,7 @@ export async function createExpressApp(options?: {
         }
         updates.address = cleanedAddr.slice(0, 300);
       }
-      if (typeof gender === 'string' && gender.trim()) {
+      if (typeof gender === 'string') {
         const g = gender.trim().toLowerCase();
         if (!ALLOWED_GENDERS.has(g)) {
           return res.status(400).json({ error: 'Invalid gender selection.' });
@@ -942,42 +2357,12 @@ export async function createExpressApp(options?: {
       if (typeof emergencyContactPhone === 'string') {
         updates.emergencyContactPhone = emergencyContactPhone.trim().slice(0, 20);
       }
-      if (verifyMobileOtp === true) {
-        updates.mobileVerified = true;
-      }
 
       const [updated] = await db
         .update(profiles)
         .set(updates)
         .where(eq(profiles.id, ctx.profileId))
         .returning();
-
-      // Best-effort sync to Supabase Auth user_metadata when Service Role key is configured
-      const supaCfg = getSupabaseAuthConfig();
-      if (supaCfg.supabaseUrl && supaCfg.serviceRoleKey && ctx.uid.startsWith('supabase-')) {
-        const supabaseUserId = ctx.uid.slice('supabase-'.length);
-        try {
-          await fetch(`${supaCfg.supabaseUrl}/auth/v1/admin/users/${encodeURIComponent(supabaseUserId)}`, {
-            method: 'PUT',
-            headers: {
-              'Content-Type': 'application/json',
-              apikey: supaCfg.serviceRoleKey,
-              Authorization: `Bearer ${supaCfg.serviceRoleKey}`,
-            },
-            body: JSON.stringify({
-              user_metadata: {
-                full_name: updated.fullName,
-                date_of_birth: updated.dateOfBirth || '',
-                address: updated.address || '',
-                gender: updated.gender || '',
-                city: updated.city || 'Hyderabad',
-              },
-            }),
-          });
-        } catch {
-          // Non-fatal: PostgreSQL profiles remains authoritative
-        }
-      }
 
       res.json({ profile: updated });
     } catch (err) {

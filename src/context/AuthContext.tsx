@@ -1,5 +1,11 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
-import { DriverProfile, NotificationItem, UserProfile, Vehicle } from '../types/ridemitra';
+import {
+  AuthUserAccount,
+  DriverProfile,
+  NotificationItem,
+  UserProfile,
+  Vehicle,
+} from '../types/ridemitra';
 
 export interface ToastItem {
   id: string;
@@ -9,11 +15,29 @@ export interface ToastItem {
 
 export interface AuthActionResult {
   ok: boolean;
+  status?: number;
+  code?: string;
   error?: string;
-  roles?: string[];
-  isNewUser?: boolean;
-  redirectTo?: 'passenger' | 'driver' | 'admin';
-  requiresRegistration?: boolean;
+  email?: string;
+  message?: string;
+  mailConfigured?: boolean;
+  aadhaarStatus?: string;
+  redirectTo?: 'dashboard' | 'aadhaar-verify' | 'passenger' | 'driver' | 'admin';
+}
+
+export interface SystemStatus {
+  mailConfigured: boolean;
+  mailProvider: string;
+  aadhaarProviderConfigured: boolean;
+  aadhaarProviderName: string;
+  adminBootstrapped: boolean;
+}
+
+export interface AdminUserSessionInfo {
+  id: string;
+  email: string;
+  fullName: string;
+  role: string;
 }
 
 export function extractErrorMessage(value: unknown, fallback = 'Something went wrong.'): string {
@@ -43,8 +67,7 @@ export function extractErrorMessage(value: unknown, fallback = 'Something went w
   return fallback;
 }
 
-export const ALLOWED_GENDERS = ['male', 'female', 'other', 'prefer_not_to_say'] as const;
-export type AllowedGender = (typeof ALLOWED_GENDERS)[number];
+export const ALLOWED_GENDERS = ['', 'male', 'female', 'other', 'prefer_not_to_say'] as const;
 
 export interface RegistrationFieldsInput {
   fullName?: string;
@@ -52,58 +75,56 @@ export interface RegistrationFieldsInput {
   address?: string;
   gender?: string;
   city?: string;
+  state?: string;
+  pinCode?: string;
+  mobileNumber?: string;
 }
 
-export interface RegistrationValidationResult {
-  ok: boolean;
-  error?: string;
-  sanitized: {
-    fullName: string;
-    dateOfBirth: string;
-    address: string;
-    gender: string;
-    city: string;
-  };
+export function validatePasswordStrengthClient(password: string): { ok: boolean; error?: string } {
+  if (!password || password.length < 8) {
+    return { ok: false, error: 'Password must be at least 8 characters long.' };
+  }
+  if (!/[A-Z]/.test(password)) {
+    return { ok: false, error: 'Password must include at least one uppercase letter.' };
+  }
+  if (!/[a-z]/.test(password)) {
+    return { ok: false, error: 'Password must include at least one lowercase letter.' };
+  }
+  if (!/\d/.test(password)) {
+    return { ok: false, error: 'Password must include at least one number.' };
+  }
+  if (!/[^A-Za-z0-9\s]/.test(password)) {
+    return { ok: false, error: 'Password must include at least one special character.' };
+  }
+  return { ok: true };
 }
 
 export function validateRegistrationFields(
   input: RegistrationFieldsInput,
   options?: { minAge?: number; maxAge?: number }
-): RegistrationValidationResult {
-  const minAge = options?.minAge ?? 13;
+) {
+  const minAge = options?.minAge ?? 18;
   const maxAge = options?.maxAge ?? 110;
 
   const fullName = (input.fullName || '').trim().slice(0, 120);
   const dateOfBirth = (input.dateOfBirth || '').trim();
   const address = (input.address || '').trim().slice(0, 300);
   const gender = (input.gender || '').trim().toLowerCase();
-  const city = (input.city || '').trim().slice(0, 80) || 'Hyderabad';
+  const city = (input.city || '').trim().slice(0, 80);
+  const state = (input.state || '').trim().slice(0, 80);
+  const pinCode = (input.pinCode || '').trim();
+  const mobileNumber = (input.mobileNumber || '').trim();
 
   if (fullName.length < 2) {
-    return {
-      ok: false,
-      error: 'Please enter your full name (at least 2 characters) to register.',
-      sanitized: { fullName, dateOfBirth, address, gender, city },
-    };
+    return { ok: false, error: 'Full Name must contain at least 2 characters.' };
   }
-
   if (!/^\d{4}-\d{2}-\d{2}$/.test(dateOfBirth)) {
-    return {
-      ok: false,
-      error: 'Please enter a valid date of birth (YYYY-MM-DD).',
-      sanitized: { fullName, dateOfBirth, address, gender, city },
-    };
+    return { ok: false, error: 'Please select a valid Date of Birth (YYYY-MM-DD).' };
   }
-
   const dobDate = new Date(`${dateOfBirth}T00:00:00Z`);
   if (Number.isNaN(dobDate.getTime()) || dobDate.toISOString().slice(0, 10) !== dateOfBirth) {
-    return {
-      ok: false,
-      error: 'Please enter a valid calendar date of birth.',
-      sanitized: { fullName, dateOfBirth, address, gender, city },
-    };
+    return { ok: false, error: 'Please enter a valid calendar Date of Birth.' };
   }
-
   const now = new Date();
   let age = now.getUTCFullYear() - dobDate.getUTCFullYear();
   const m = now.getUTCMonth() - dobDate.getUTCMonth();
@@ -113,60 +134,101 @@ export function validateRegistrationFields(
   if (dobDate > now || age < minAge || age > maxAge) {
     return {
       ok: false,
-      error: `Date of birth must belong to a user aged between ${minAge} and ${maxAge} years.`,
-      sanitized: { fullName, dateOfBirth, address, gender, city },
+      error: `Users must be aged between ${minAge} and ${maxAge} years to register.`,
     };
   }
-
-  if (!ALLOWED_GENDERS.includes(gender as AllowedGender)) {
-    return {
-      ok: false,
-      error: 'Please select your gender to complete registration.',
-      sanitized: { fullName, dateOfBirth, address, gender, city },
-    };
+  if (address.length < 5) {
+    return { ok: false, error: 'Please enter your complete residential Address.' };
   }
-
-  if (address.length < 4) {
-    return {
-      ok: false,
-      error: 'Please enter your residential address (at least 4 characters).',
-      sanitized: { fullName, dateOfBirth, address, gender, city },
-    };
+  if (state && state.length < 2) {
+    return { ok: false, error: 'Please enter your State.' };
   }
-
-  return {
-    ok: true,
-    sanitized: { fullName, dateOfBirth, address, gender, city },
-  };
-}
-
-export interface MobileOtpSendResult {
-  ok: boolean;
-  status?: number;
-  mode?: 'supabase';
-  maskedPhone?: string;
-  isNewUser?: boolean;
-  error?: string;
+  if (city && city.length < 2) {
+    return { ok: false, error: 'Please enter your City.' };
+  }
+  if (pinCode && !/^\d{6}$/.test(pinCode)) {
+    return { ok: false, error: 'PIN Code must be a valid 6-digit postal code.' };
+  }
+  if (mobileNumber) {
+    const digits = mobileNumber.replace(/[^\d]/g, '');
+    if (!(/^[6-9]\d{9}$/.test(digits) || /^91[6-9]\d{9}$/.test(digits) || /^\+[1-9]\d{8,14}$/.test(mobileNumber))) {
+      return { ok: false, error: 'Please enter a valid 10-digit Indian mobile number.' };
+    }
+  }
+  return { ok: true };
 }
 
 interface AuthContextValue {
+  // Verified user account (cookie-backed) + RideMitra profile
+  userAccount: AuthUserAccount | null;
   profile: UserProfile | null;
   roles: string[];
   driverProfile: DriverProfile | null;
   vehicles: Vehicle[];
   notifications: NotificationItem[];
   loading: boolean;
-  validateRegistrationFields: typeof validateRegistrationFields;
-  sendMobileOtp: (phone: string) => Promise<MobileOtpSendResult>;
-  verifyMobileOtp: (input: {
-    phone: string;
-    otp: string;
-    isNewUser?: boolean;
+  systemStatus: SystemStatus;
+  refreshSystemStatus: () => Promise<void>;
+  refreshSession: () => Promise<AuthUserAccount | null>;
+
+  // Auth workflows
+  loginWithPassword: (input: {
+    email: string;
+    password: string;
+    rememberMe: boolean;
+  }) => Promise<AuthActionResult>;
+  registerAccount: (input: {
+    fullName: string;
+    email: string;
+    mobileNumber: string;
+    password: string;
+    confirmPassword: string;
+    dateOfBirth: string;
+    gender: string;
+    address: string;
+    state: string;
+    city: string;
+    pinCode: string;
+    acceptTerms: boolean;
+    acceptPrivacy: boolean;
+  }) => Promise<AuthActionResult>;
+  forgotPassword: (email: string) => Promise<AuthActionResult>;
+  resetPassword: (input: {
+    token: string;
+    newPassword: string;
+    confirmPassword: string;
+  }) => Promise<AuthActionResult>;
+
+  // Aadhaar Verification
+  initiateAadhaarVerification: (consentAccepted: boolean) => Promise<{
+    ok: boolean;
+    redirectUrl?: string;
+    transactionId?: string;
+    notConfigured?: boolean;
+    error?: string;
+  }>;
+  submitAlternativeVerification: (input: {
+    consentAccepted: boolean;
+    idType: string;
+    idLast4: string;
+    reason: string;
+  }) => Promise<AuthActionResult>;
+
+  // Verified User Profile & Password
+  updateVerifiedProfile: (updates: {
     fullName?: string;
+    mobileNumber?: string;
     dateOfBirth?: string;
-    address?: string;
     gender?: string;
+    address?: string;
+    state?: string;
     city?: string;
+    pinCode?: string;
+  }) => Promise<{ ok: boolean; error?: string; user?: AuthUserAccount }>;
+  changePassword: (input: {
+    currentPassword: string;
+    newPassword: string;
+    confirmPassword: string;
   }) => Promise<AuthActionResult>;
   updateUserProfile: (updates: {
     fullName?: string;
@@ -177,11 +239,26 @@ interface AuthContextValue {
     city?: string;
     emergencyContactName?: string;
     emergencyContactPhone?: string;
-    verifyMobileOtp?: boolean;
   }) => Promise<{ ok: boolean; error?: string; profile?: UserProfile }>;
   logout: () => Promise<void>;
   refreshProfile: () => Promise<void>;
   authFetch: (url: string, init?: RequestInit) => Promise<Response>;
+
+  // Separate Admin Session
+  adminUser: AdminUserSessionInfo | null;
+  adminBootstrapped: boolean;
+  refreshAdminAuth: () => Promise<AdminUserSessionInfo | null>;
+  bootstrapAdmin: (input: {
+    email: string;
+    fullName: string;
+    password: string;
+    confirmPassword: string;
+  }) => Promise<AuthActionResult>;
+  loginAdmin: (input: { email: string; password: string }) => Promise<AuthActionResult>;
+  logoutAdmin: () => Promise<void>;
+  adminFetch: (url: string, init?: RequestInit) => Promise<Response>;
+
+  validateRegistrationFields: typeof validateRegistrationFields;
   toasts: ToastItem[];
   showToast: (message: unknown, type?: 'success' | 'error' | 'info') => void;
   dismissToast: (id: string) => void;
@@ -189,53 +266,19 @@ interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
-async function postAuthWithRetry(
-  url: string,
-  payload: unknown
-): Promise<{ status: number; ok: boolean; data: Record<string, any> }> {
-  let lastErr: unknown = null;
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      const res = await fetch(url, {
-        method: 'POST',
-        credentials: 'same-origin',
-        cache: 'no-store',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
-        body: JSON.stringify(payload),
-      });
-
-      const rawText = await res.text();
-      let data: Record<string, any> = {};
-      if (rawText) {
-        try {
-          const parsed = JSON.parse(rawText);
-          data = parsed && typeof parsed === 'object' ? parsed : {};
-        } catch {
-          data = {};
-        }
-      }
-
-      if ((res.status === 502 || res.status === 503 || res.status === 504) && attempt === 0) {
-        await new Promise((r) => setTimeout(r, 450));
-        continue;
-      }
-
-      return { status: res.status, ok: res.ok, data };
-    } catch (err) {
-      lastErr = err;
-      if (attempt === 0) {
-        await new Promise((r) => setTimeout(r, 450));
-        continue;
-      }
-    }
+async function parseJsonSafe(res: Response): Promise<Record<string, any>> {
+  const rawText = await res.text();
+  if (!rawText) return {};
+  try {
+    const parsed = JSON.parse(rawText);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
   }
-  throw lastErr instanceof Error ? lastErr : new Error('Request failed');
 }
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
+  const [userAccount, setUserAccount] = useState<AuthUserAccount | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [roles, setRoles] = useState<string[]>([]);
   const [driverProfile, setDriverProfile] = useState<DriverProfile | null>(null);
@@ -244,8 +287,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState(true);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
-  // In-memory auth token reference (never persisted to localStorage/sessionStorage)
+  const [systemStatus, setSystemStatus] = useState<SystemStatus>({
+    mailConfigured: false,
+    mailProvider: 'none',
+    aadhaarProviderConfigured: false,
+    aadhaarProviderName: 'Authorized UIDAI KUA / DigiLocker Provider',
+    adminBootstrapped: false,
+  });
+
+  const [adminUser, setAdminUser] = useState<AdminUserSessionInfo | null>(null);
+  const [adminBootstrapped, setAdminBootstrapped] = useState(false);
+
+  // In-memory CSRF & optional RideMitra Bearer token (never persisted to localStorage)
   const tokenRef = useRef<string | null>(null);
+  const csrfTokenRef = useRef<string | null>(null);
+  const adminCsrfRef = useRef<string | null>(null);
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -268,21 +324,48 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (tokenRef.current) {
       headers.set('Authorization', `Bearer ${tokenRef.current}`);
     }
+    if (csrfTokenRef.current) {
+      headers.set('X-CSRF-Token', csrfTokenRef.current);
+    }
+    headers.set('X-Requested-With', 'XMLHttpRequest');
     if (init.body && !headers.has('Content-Type')) {
       headers.set('Content-Type', 'application/json');
     }
     return fetch(url, { credentials: 'same-origin', ...init, headers });
   }, []);
 
-  const refreshProfile = useCallback(async () => {
-    if (!tokenRef.current) {
-      setProfile(null);
-      setRoles([]);
-      setDriverProfile(null);
-      setVehicles([]);
-      setNotifications([]);
-      return;
+  const adminFetch = useCallback(async (url: string, init: RequestInit = {}) => {
+    const headers = new Headers(init.headers || {});
+    if (adminCsrfRef.current) {
+      headers.set('X-CSRF-Token', adminCsrfRef.current);
     }
+    headers.set('X-Requested-With', 'XMLHttpRequest');
+    if (init.body && !headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json');
+    }
+    return fetch(url, { credentials: 'same-origin', ...init, headers });
+  }, []);
+
+  const refreshSystemStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/auth/system-status', { cache: 'no-store' });
+      if (res.ok) {
+        const d = await res.json();
+        setSystemStatus({
+          mailConfigured: Boolean(d.mailConfigured),
+          mailProvider: String(d.mailProvider || 'none'),
+          aadhaarProviderConfigured: Boolean(d.aadhaarProviderConfigured),
+          aadhaarProviderName: String(d.aadhaarProviderName || 'Authorized UIDAI Provider'),
+          adminBootstrapped: Boolean(d.adminBootstrapped),
+        });
+        setAdminBootstrapped(Boolean(d.adminBootstrapped));
+      }
+    } catch {
+      // Ignore transient network errors
+    }
+  }, []);
+
+  const refreshProfile = useCallback(async () => {
     try {
       const res = await authFetch('/api/auth/me');
       if (res.ok) {
@@ -306,196 +389,342 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setVehicles([]);
         setNotifications([]);
       }
-    } catch (err) {
-      console.error('Failed to sync user profile:', err);
+    } catch {
+      // Ignore
     }
   }, [authFetch]);
 
-  useEffect(() => {
-    setLoading(false);
+  const refreshSession = useCallback(async (): Promise<AuthUserAccount | null> => {
+    try {
+      const res = await fetch('/api/auth/session', {
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+      if (!res.ok) return null;
+      const data = await res.json();
+      if (data.authenticated && data.user) {
+        setUserAccount(data.user);
+        if (typeof data.csrfToken === 'string') csrfTokenRef.current = data.csrfToken;
+        if (typeof data.bearerToken === 'string' && data.bearerToken) {
+          tokenRef.current = data.bearerToken;
+        }
+        if (data.user.aadhaarStatus === 'VERIFIED') {
+          await refreshProfile();
+        }
+        return data.user as AuthUserAccount;
+      }
+      setUserAccount(null);
+      csrfTokenRef.current = null;
+      tokenRef.current = null;
+      setProfile(null);
+      setRoles([]);
+      return null;
+    } catch {
+      return null;
+    }
+  }, [refreshProfile]);
+
+  const refreshAdminAuth = useCallback(async (): Promise<AdminUserSessionInfo | null> => {
+    try {
+      const res = await fetch('/api/admin/auth/status', {
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+      if (!res.ok) return null;
+      const d = await res.json();
+      setAdminBootstrapped(Boolean(d.bootstrapped));
+      if (d.authenticated && d.adminUser) {
+        setAdminUser(d.adminUser);
+        if (typeof d.csrfToken === 'string') adminCsrfRef.current = d.csrfToken;
+        return d.adminUser as AdminUserSessionInfo;
+      }
+      setAdminUser(null);
+      adminCsrfRef.current = null;
+      return null;
+    } catch {
+      return null;
+    }
   }, []);
 
-  const hydrateSession = useCallback(
-    async (data: Record<string, any>): Promise<string[]> => {
-      tokenRef.current = String(data.token);
-      const initialRoles = Array.isArray(data.user?.roles)
-        ? data.user.roles.filter((r: unknown): r is string => typeof r === 'string')
-        : ['passenger'];
-      if (data.user && typeof data.user === 'object') {
-        setRoles(initialRoles);
-        setProfile((prev) =>
-          prev || {
-            id: String(data.user.profileId || ''),
-            uid: String(data.user.uid || ''),
-            fullName: String(data.user.fullName || 'RideMitra User'),
-            email: String(data.user.email || ''),
-            phone: String(data.user.phone || ''),
-            dateOfBirth: String(data.user.dateOfBirth || ''),
-            address: String(data.user.address || ''),
-            gender: String(data.user.gender || ''),
-            city: String(data.user.city || 'Hyderabad'),
-            state: 'Telangana',
-            avatarUrl: '',
-            bio: '',
-            mobileVerified: true,
-            emailVerified: false,
-            emergencyContactName: '',
-            emergencyContactPhone: '',
-            isDemo: false,
-          }
-        );
+  useEffect(() => {
+    Promise.all([refreshSystemStatus(), refreshSession(), refreshAdminAuth()]).finally(() =>
+      setLoading(false)
+    );
+  }, [refreshAdminAuth, refreshSession, refreshSystemStatus]);
+
+  const loginWithPassword = useCallback(
+    async (input: { email: string; password: string; rememberMe: boolean }): Promise<AuthActionResult> => {
+      try {
+        const res = await fetch('/api/auth/login', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(input),
+        });
+        const data = await parseJsonSafe(res);
+        if (!res.ok) {
+          return {
+            ok: false,
+            status: res.status,
+            code: typeof data.code === 'string' ? data.code : undefined,
+            email: typeof data.email === 'string' ? data.email : input.email,
+            error: extractErrorMessage(data.error, 'Sign-in failed.'),
+            redirectTo: data.redirectTo,
+          };
+        }
+
+        if (typeof data.csrfToken === 'string') csrfTokenRef.current = data.csrfToken;
+        if (typeof data.token === 'string' && data.token) tokenRef.current = data.token;
+        if (data.user) setUserAccount(data.user);
+
+        if (data.verified) {
+          await refreshProfile();
+          showToast('Signed in successfully.', 'success');
+          return {
+            ok: true,
+            status: res.status,
+            aadhaarStatus: data.aadhaarStatus,
+            redirectTo: 'dashboard',
+          };
+        }
+
+        showToast('Please complete Aadhaar verification to activate your account.', 'info');
+        return {
+          ok: true,
+          status: res.status,
+          aadhaarStatus: data.aadhaarStatus,
+          redirectTo: 'aadhaar-verify',
+        };
+      } catch {
+        return { ok: false, error: 'Unable to reach the authentication server.' };
       }
-      await refreshProfile();
-      return initialRoles;
     },
-    [refreshProfile]
+    [refreshProfile, showToast]
   );
 
-  const formatAuthHttpError = useCallback(
-    (endpoint: string, status: number, data: Record<string, any>, fallback: string): string => {
-      const rawMsg = extractErrorMessage(data?.error ?? data, '');
-      console.error(`[RideMitra Auth] ${endpoint} returned HTTP ${status}:`, data);
-      if (status === 404) {
-        if (!rawMsg || /page could not be found/i.test(rawMsg)) {
-          return 'Backend login API could not be found (HTTP 404). If you opened a Shared App link, please re-share/republish the app so the full-stack server runs with the latest build.';
+  const registerAccount = useCallback(
+    async (input: {
+      fullName: string;
+      email: string;
+      mobileNumber: string;
+      password: string;
+      confirmPassword: string;
+      dateOfBirth: string;
+      gender: string;
+      address: string;
+      state: string;
+      city: string;
+      pinCode: string;
+      acceptTerms: boolean;
+      acceptPrivacy: boolean;
+    }): Promise<AuthActionResult> => {
+      try {
+        const res = await fetch('/api/auth/register', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(input),
+        });
+        const data = await parseJsonSafe(res);
+        if (!res.ok) {
+          return {
+            ok: false,
+            status: res.status,
+            mailConfigured: data.mailConfigured,
+            error: extractErrorMessage(data.error, 'Registration failed.'),
+          };
         }
-        return rawMsg;
+        if (typeof data.csrfToken === 'string') csrfTokenRef.current = data.csrfToken;
+        if (data.user) setUserAccount(data.user);
+        showToast('Account created! Complete Aadhaar verification to activate your account.', 'success');
+        return {
+          ok: true,
+          status: res.status,
+          email: data.email || input.email,
+          message: data.message,
+          aadhaarStatus: data.aadhaarStatus,
+          redirectTo: 'aadhaar-verify',
+        };
+      } catch {
+        return { ok: false, error: 'Network error during registration.' };
       }
-      if (status >= 500) {
-        return rawMsg || `Server is temporarily unavailable (HTTP ${status}). Please try again in a moment.`;
+    },
+    [showToast]
+  );
+
+  const forgotPassword = useCallback(
+    async (email: string): Promise<AuthActionResult> => {
+      try {
+        const res = await fetch('/api/auth/forgot-password', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email }),
+        });
+        const data = await parseJsonSafe(res);
+        if (!res.ok) {
+          return {
+            ok: false,
+            status: res.status,
+            mailConfigured: data.mailConfigured,
+            error: extractErrorMessage(data.error, 'Unable to send reset link.'),
+          };
+        }
+        return { ok: true, message: data.message };
+      } catch {
+        return { ok: false, error: 'Network error sending password reset request.' };
       }
-      return rawMsg || fallback;
     },
     []
   );
 
-  const sendMobileOtp = useCallback(
-    async (phone: string): Promise<MobileOtpSendResult> => {
-      try {
-        const { ok, status, data } = await postAuthWithRetry('/api/auth/mobile/send-otp', { phone });
-        if (!ok) {
-          const msg = formatAuthHttpError(
-            '/api/auth/mobile/send-otp',
-            status,
-            data,
-            'Could not send SMS verification code.'
-          );
-          if (status !== 503) {
-            showToast(msg, 'error');
-          }
-          return { ok: false, status, error: msg };
-        }
-        showToast(`OTP sent via SMS to ${String(data.maskedPhone || phone)}.`, 'success');
-        return {
-          ok: true,
-          status,
-          mode: 'supabase',
-          maskedPhone: typeof data.maskedPhone === 'string' ? data.maskedPhone : phone,
-          isNewUser: Boolean(data.isNewUser),
-        };
-      } catch (err) {
-        console.error('Send mobile OTP failed:', err);
-        const msg = 'Unable to reach the SMS verification server. Please check your connection.';
-        showToast(msg, 'error');
-        return { ok: false, error: msg };
-      }
-    },
-    [formatAuthHttpError, showToast]
-  );
-
-  const verifyMobileOtp = useCallback(
+  const resetPassword = useCallback(
     async (input: {
-      phone: string;
-      otp: string;
-      isNewUser?: boolean;
-      fullName?: string;
-      dateOfBirth?: string;
-      address?: string;
-      gender?: string;
-      city?: string;
+      token: string;
+      newPassword: string;
+      confirmPassword: string;
     }): Promise<AuthActionResult> => {
-      const cleanPhone = (input.phone || '').trim();
-      const cleanOtp = (input.otp || '').trim();
-      if (!cleanPhone) {
-        const msg = 'Please enter a valid mobile number.';
-        showToast(msg, 'error');
-        return { ok: false, error: msg };
-      }
-      if (!/^\d{4,8}$/.test(cleanOtp)) {
-        const msg = 'Please enter the numeric OTP code sent to your mobile.';
-        showToast(msg, 'error');
-        return { ok: false, error: msg };
-      }
-
-      let payload: Record<string, unknown> = {
-        phone: cleanPhone,
-        otp: cleanOtp,
-        city: (input.city || '').trim() || 'Hyderabad',
-      };
-
-      if (input.isNewUser) {
-        const regCheck = validateRegistrationFields({
-          fullName: input.fullName,
-          dateOfBirth: input.dateOfBirth,
-          address: input.address,
-          gender: input.gender,
-          city: input.city,
-        });
-        if (!regCheck.ok) {
-          const msg = regCheck.error || 'Please complete all required registration fields.';
-          showToast(msg, 'error');
-          return { ok: false, error: msg, requiresRegistration: true };
-        }
-        payload = {
-          ...payload,
-          ...regCheck.sanitized,
-        };
-      } else {
-        if (input.fullName?.trim()) payload.fullName = input.fullName.trim();
-        if (input.dateOfBirth?.trim()) payload.dateOfBirth = input.dateOfBirth.trim();
-        if (input.address?.trim()) payload.address = input.address.trim();
-        if (input.gender?.trim()) payload.gender = input.gender.trim();
-      }
-
       try {
-        const { ok, status, data } = await postAuthWithRetry('/api/auth/mobile/verify-otp', payload);
-        if (!ok || typeof data?.token !== 'string' || !data.token) {
-          const msg = formatAuthHttpError(
-            '/api/auth/mobile/verify-otp',
-            status,
-            data,
-            'Invalid or expired OTP code.'
-          );
-          showToast(msg, 'error');
+        const res = await fetch('/api/auth/reset-password', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(input),
+        });
+        const data = await parseJsonSafe(res);
+        if (!res.ok) {
           return {
             ok: false,
-            error: msg,
-            requiresRegistration: Boolean(data?.requiresRegistration),
+            status: res.status,
+            error: extractErrorMessage(data.error, 'Password reset failed.'),
           };
         }
-        const resolvedRoles = await hydrateSession(data);
-        const isNew = Boolean(data.isNewUser);
-        const target: 'passenger' | 'driver' | 'admin' =
-          data.redirectTo === 'admin' || resolvedRoles.includes('super_admin')
-            ? 'admin'
-            : data.redirectTo === 'driver' || resolvedRoles.includes('driver')
-            ? 'driver'
-            : 'passenger';
-        showToast(
-          isNew
-            ? 'Mobile registered & verified! Redirecting to your dashboard...'
-            : 'Mobile verified! Redirecting to your dashboard...',
-          'success'
-        );
-        return { ok: true, roles: resolvedRoles, isNewUser: isNew, redirectTo: target };
-      } catch (err) {
-        console.error('Verify mobile OTP failed:', err);
-        const msg = 'Unable to verify OTP right now. Please try again.';
-        showToast(msg, 'error');
-        return { ok: false, error: msg };
+        showToast('Password updated. Please sign in with your new password.', 'success');
+        return { ok: true, message: data.message };
+      } catch {
+        return { ok: false, error: 'Network error resetting password.' };
       }
     },
-    [formatAuthHttpError, hydrateSession, showToast]
+    [showToast]
+  );
+
+  const initiateAadhaarVerification = useCallback(
+    async (consentAccepted: boolean) => {
+      try {
+        const res = await authFetch('/api/aadhaar/initiate', {
+          method: 'POST',
+          body: JSON.stringify({ consentAccepted }),
+        });
+        const data = await parseJsonSafe(res);
+        if (!res.ok) {
+          return {
+            ok: false,
+            notConfigured: data.code === 'AADHAAR_PROVIDER_NOT_CONFIGURED',
+            error: extractErrorMessage(data.error, 'Unable to start Aadhaar verification.'),
+          };
+        }
+        await refreshSession();
+        return {
+          ok: true,
+          redirectUrl: data.redirectUrl,
+          transactionId: data.transactionId,
+        };
+      } catch {
+        return { ok: false, error: 'Network error starting Aadhaar verification.' };
+      }
+    },
+    [authFetch, refreshSession]
+  );
+
+  const submitAlternativeVerification = useCallback(
+    async (input: {
+      consentAccepted: boolean;
+      idType: string;
+      idLast4: string;
+      reason: string;
+    }): Promise<AuthActionResult> => {
+      try {
+        const res = await authFetch('/api/aadhaar/alternative', {
+          method: 'POST',
+          body: JSON.stringify(input),
+        });
+        const data = await parseJsonSafe(res);
+        if (!res.ok) {
+          return {
+            ok: false,
+            status: res.status,
+            error: extractErrorMessage(data.error, 'Unable to submit alternative verification.'),
+          };
+        }
+        await refreshSession();
+        showToast('Alternative KYC submitted for administrator review.', 'success');
+        return { ok: true, status: res.status, aadhaarStatus: data.status, message: data.message };
+      } catch {
+        return { ok: false, error: 'Network error submitting alternative verification.' };
+      }
+    },
+    [authFetch, refreshSession, showToast]
+  );
+
+  const updateVerifiedProfile = useCallback(
+    async (updates: {
+      fullName?: string;
+      mobileNumber?: string;
+      dateOfBirth?: string;
+      gender?: string;
+      address?: string;
+      state?: string;
+      city?: string;
+      pinCode?: string;
+    }) => {
+      try {
+        const res = await authFetch('/api/user/profile', {
+          method: 'PATCH',
+          body: JSON.stringify(updates),
+        });
+        const data = await parseJsonSafe(res);
+        if (!res.ok) {
+          const msg = extractErrorMessage(data.error, 'Could not update profile.');
+          showToast(msg, 'error');
+          return { ok: false, error: msg };
+        }
+        if (data.user) setUserAccount(data.user);
+        await refreshProfile();
+        showToast('Profile updated successfully.', 'success');
+        return { ok: true, user: data.user as AuthUserAccount };
+      } catch {
+        return { ok: false, error: 'Network error updating profile.' };
+      }
+    },
+    [authFetch, refreshProfile, showToast]
+  );
+
+  const changePassword = useCallback(
+    async (input: {
+      currentPassword: string;
+      newPassword: string;
+      confirmPassword: string;
+    }): Promise<AuthActionResult> => {
+      try {
+        const res = await authFetch('/api/user/change-password', {
+          method: 'POST',
+          body: JSON.stringify(input),
+        });
+        const data = await parseJsonSafe(res);
+        if (!res.ok) {
+          return {
+            ok: false,
+            status: res.status,
+            error: extractErrorMessage(data.error, 'Could not change password.'),
+          };
+        }
+        showToast('Password changed successfully.', 'success');
+        return { ok: true, message: data.message };
+      } catch {
+        return { ok: false, error: 'Network error changing password.' };
+      }
+    },
+    [authFetch, showToast]
   );
 
   const updateUserProfile = useCallback(
@@ -508,54 +737,39 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       city?: string;
       emergencyContactName?: string;
       emergencyContactPhone?: string;
-      verifyMobileOtp?: boolean;
     }) => {
-      if (
-        updates.fullName !== undefined ||
-        updates.dateOfBirth !== undefined ||
-        updates.address !== undefined ||
-        updates.gender !== undefined
-      ) {
-        const regCheck = validateRegistrationFields({
-          fullName: updates.fullName ?? profile?.fullName ?? '',
-          dateOfBirth: updates.dateOfBirth ?? profile?.dateOfBirth ?? '',
-          address: updates.address ?? profile?.address ?? '',
-          gender: updates.gender ?? profile?.gender ?? '',
-          city: updates.city ?? profile?.city ?? 'Hyderabad',
-        });
-        if (!regCheck.ok) {
-          const msg = regCheck.error || 'Please check your profile details.';
-          showToast(msg, 'error');
-          return { ok: false, error: msg };
-        }
-      }
       try {
         const res = await authFetch('/api/profile', {
           method: 'PATCH',
           body: JSON.stringify(updates),
         });
-        const data = await res.json().catch(() => ({}));
+        const data = await parseJsonSafe(res);
         if (!res.ok) {
-          const msg = extractErrorMessage(data?.error, 'Could not update profile.');
+          const msg = extractErrorMessage(data.error, 'Could not update profile.');
           showToast(msg, 'error');
           return { ok: false, error: msg };
         }
-        if (data?.profile) {
-          setProfile(data.profile);
-        }
+        if (data.profile) setProfile(data.profile);
         await refreshProfile();
-        return { ok: true, profile: data?.profile };
+        return { ok: true, profile: data.profile as UserProfile };
       } catch {
         const msg = 'Network error saving profile.';
         showToast(msg, 'error');
         return { ok: false, error: msg };
       }
     },
-    [authFetch, profile, refreshProfile, showToast]
+    [authFetch, refreshProfile, showToast]
   );
 
   const logout = useCallback(async () => {
+    try {
+      await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' });
+    } catch {
+      // Ignore
+    }
     tokenRef.current = null;
+    csrfTokenRef.current = null;
+    setUserAccount(null);
     setProfile(null);
     setRoles([]);
     setDriverProfile(null);
@@ -564,22 +778,112 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     showToast('Signed out cleanly.', 'info');
   }, [showToast]);
 
+  const bootstrapAdmin = useCallback(
+    async (input: {
+      email: string;
+      fullName: string;
+      password: string;
+      confirmPassword: string;
+    }): Promise<AuthActionResult> => {
+      try {
+        const res = await fetch('/api/admin/auth/bootstrap', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(input),
+        });
+        const data = await parseJsonSafe(res);
+        if (!res.ok) {
+          return {
+            ok: false,
+            status: res.status,
+            error: extractErrorMessage(data.error, 'Could not create administrator account.'),
+          };
+        }
+        setAdminBootstrapped(true);
+        setAdminUser(data.adminUser);
+        if (typeof data.csrfToken === 'string') adminCsrfRef.current = data.csrfToken;
+        showToast('Administrator account created and signed in.', 'success');
+        return { ok: true };
+      } catch {
+        return { ok: false, error: 'Network error creating administrator.' };
+      }
+    },
+    [showToast]
+  );
+
+  const loginAdmin = useCallback(
+    async (input: { email: string; password: string }): Promise<AuthActionResult> => {
+      try {
+        const res = await fetch('/api/admin/auth/login', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(input),
+        });
+        const data = await parseJsonSafe(res);
+        if (!res.ok) {
+          return {
+            ok: false,
+            status: res.status,
+            error: extractErrorMessage(data.error, 'Administrator sign-in failed.'),
+          };
+        }
+        setAdminUser(data.adminUser);
+        if (typeof data.csrfToken === 'string') adminCsrfRef.current = data.csrfToken;
+        showToast('Signed in to Administrator Console.', 'success');
+        return { ok: true };
+      } catch {
+        return { ok: false, error: 'Network error signing in.' };
+      }
+    },
+    [showToast]
+  );
+
+  const logoutAdmin = useCallback(async () => {
+    try {
+      await fetch('/api/admin/auth/logout', { method: 'POST', credentials: 'same-origin' });
+    } catch {
+      // Ignore
+    }
+    adminCsrfRef.current = null;
+    setAdminUser(null);
+    showToast('Administrator signed out.', 'info');
+  }, [showToast]);
+
   return (
     <AuthContext.Provider
       value={{
+        userAccount,
         profile,
         roles,
         driverProfile,
         vehicles,
         notifications,
         loading,
-        validateRegistrationFields,
-        sendMobileOtp,
-        verifyMobileOtp,
+        systemStatus,
+        refreshSystemStatus,
+        refreshSession,
+        loginWithPassword,
+        registerAccount,
+        forgotPassword,
+        resetPassword,
+        initiateAadhaarVerification,
+        submitAlternativeVerification,
+        updateVerifiedProfile,
+        changePassword,
         updateUserProfile,
         logout,
         refreshProfile,
         authFetch,
+        adminUser,
+        adminBootstrapped,
+        refreshAdminAuth,
+        bootstrapAdmin,
+        loginAdmin,
+        logoutAdmin,
+        adminFetch,
+        validateRegistrationFields,
         toasts,
         showToast,
         dismissToast,
