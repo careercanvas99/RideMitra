@@ -249,14 +249,6 @@ export function LoginPage({ onNavigate }: { onNavigate: (page: AppPage) => void 
               Register Now
             </button>
           </div>
-          <button
-            type="button"
-            onClick={() => onNavigate('admin-login')}
-            className="w-full h-10 rounded-xl border border-slate-300 bg-slate-50 hover:bg-slate-100 text-slate-800 font-semibold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
-          >
-            <ShieldCheck className="w-4 h-4 text-blue-600" />
-            Administrator / Team Staff Login
-          </button>
         </div>
       </div>
     </div>

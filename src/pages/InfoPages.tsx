@@ -37,12 +37,12 @@ export function InfoPage({ page }: { page: AppPage; onNavigate?: (p: AppPage) =>
               desc: 'Enter your origin, destination, and travel date in INR. Drivers publish spare seats along their planned route with optional intermediate stops.',
             },
             {
-              step: '02. Book & Pay via Paytm PG',
-              desc: 'Review verified driver profiles, vehicle details, and clear INR breakdown. Pay securely through Paytm Payment Gateway (UPI, Wallet, Cards, NetBanking).',
+              step: '02. Book & Pay via PayU PG',
+              desc: 'Review verified driver profiles, vehicle details, and clear INR breakdown. Pay securely through PayU Payment Gateway (UPI, Wallets, Cards, NetBanking).',
             },
             {
               step: '03. Complete & Track Tripwise',
-              desc: 'Every trip payment records Paytm Order ID, Txn ID, Bank UTR, 90% driver earnings, and 10% platform commission—settled directly via Paytm PG.',
+              desc: 'Every trip payment records PayU Order ID, Txn ID, Bank UTR, 90% driver earnings, and 10% platform commission—settled directly via PayU PG.',
             },
           ].map((s) => (
             <div key={s.step} className="bg-white rounded-2xl border border-slate-200 p-6 space-y-2">

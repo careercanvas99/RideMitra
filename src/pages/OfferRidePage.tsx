@@ -348,9 +348,9 @@ export function OfferRidePage({ mapsEnabled, quotaExceeded, onNavigate }: OfferR
             </h2>
             <p className="text-xs text-red-800">
               {driverProfile.accountStatus === 'payment_verification'
-                ? 'Your Paytm PG commission settlement is currently under review. You can publish rides again as soon as it completes.'
+                ? 'Your PayU PG commission settlement is currently under review. You can publish rides again as soon as it completes.'
                 : driverProfile.restrictionReason ||
-                  'Your commission payment is pending for 2 completed rides. Settle your outstanding balance via Paytm PG to receive new ride bookings.'}
+                  'Your commission payment is pending for 2 completed rides. Settle your outstanding balance via PayU PG to receive new ride bookings.'}
             </p>
           </div>
           <button

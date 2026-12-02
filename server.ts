@@ -40,6 +40,8 @@ import {
 import { ensureSeedData, generatePlatformUpiQr } from './src/db/seed.ts';
 import {
   adminHasPermission,
+  DEFAULT_OWNER_ADMIN_EMAIL,
+  getConfiguredAdminEmail,
   isConfiguredAdminEmail,
   loadAuthUserByProfileId,
   optionalAuth,
@@ -96,11 +98,11 @@ import {
   verifyAadhaarCallbackSignature,
 } from './src/lib/aadhaarProvider.ts';
 import {
-  createPaytmDigitalReceiptSvg,
-  getPaytmConfig,
-  initiatePaytmOrder,
-  verifyPaytmOrder,
-} from './src/lib/paytm.ts';
+  createPayuDigitalReceiptSvg,
+  getPayuConfig,
+  initiatePayuOrder,
+  verifyPayuOrder,
+} from './src/lib/payu.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -461,12 +463,15 @@ export async function createExpressApp(options?: {
     try {
       const globalRule = await getActiveGlobalCommissionRule();
       const paySettings = await getOrInitPlatformPaymentSettings();
-      const paytmCfg = getPaytmConfig();
+      const payuCfg = getPayuConfig();
       res.json({
-        paymentModel: 'paytm_pg_only',
-        paytmConfigured: paytmCfg.liveConfigured,
-        paytmEnv: paytmCfg.env,
-        paytmMid: paytmCfg.liveConfigured ? paytmCfg.mid : 'RM_PAYTM_SANDBOX',
+        paymentModel: 'payu_pg_only',
+        paymentGateway: 'payu',
+        payuConfigured: payuCfg.liveConfigured,
+        payuEnv: payuCfg.env,
+        payuMerchantId: payuCfg.liveConfigured
+          ? payuCfg.merchantId || 'PAYU_OAUTH_CLIENT'
+          : 'RM_PAYU_SANDBOX',
         googleMapsConfigured: Boolean(process.env.VITE_GOOGLE_MAPS_API_KEY),
         defaultCommission: globalRule,
         platformUpiId: paySettings.upiId,
@@ -600,28 +605,104 @@ export async function createExpressApp(options?: {
   }
 
   async function ensureEnvAdminUserIfConfigured() {
-    const envEmail = normalizeEmailAddress(process.env.ADMIN_EMAIL || '');
+    const targetEmail = normalizeEmailAddress(getConfiguredAdminEmail());
+    if (!targetEmail) return;
     const envPass = (process.env.ADMIN_INITIAL_PASSWORD || '').trim();
-    if (!envEmail || !envPass) return;
 
-    const [existing] = await db
+    const [existingAdm] = await db
       .select()
       .from(adminUsers)
-      .where(eq(adminUsers.email, envEmail))
+      .where(eq(adminUsers.email, targetEmail))
       .limit(1);
-    if (existing) return;
 
-    const hash = await hashPasswordArgon2id(envPass);
-    await db
-      .insert(adminUsers)
-      .values({
-        email: envEmail,
-        fullName: 'Platform Administrator',
-        passwordHash: hash,
-        role: 'super_admin',
-        isActive: true,
-      })
-      .onConflictDoNothing();
+    const [existingUsr] = await db
+      .select()
+      .from(users)
+      .where(eq(users.email, targetEmail))
+      .limit(1);
+
+    if (envPass) {
+      let matchesExistingAdm = false;
+      if (existingAdm) {
+        matchesExistingAdm = await verifyPasswordArgon2id(existingAdm.passwordHash, envPass);
+      }
+      const nextHash = matchesExistingAdm && existingAdm ? existingAdm.passwordHash : await hashPasswordArgon2id(envPass);
+
+      if (!existingAdm) {
+        await db
+          .insert(adminUsers)
+          .values({
+            email: targetEmail,
+            fullName: existingUsr?.fullName || 'Abhishek Basam',
+            passwordHash: nextHash,
+            role: 'super_admin',
+            department: 'Executive Administration',
+            isActive: true,
+          })
+          .onConflictDoNothing();
+      } else if (!matchesExistingAdm || !existingAdm.isActive || existingAdm.role !== 'super_admin') {
+        await db
+          .update(adminUsers)
+          .set({
+            passwordHash: nextHash,
+            role: 'super_admin',
+            isActive: true,
+            failedLoginAttempts: 0,
+            lockedUntil: null,
+            updatedAt: new Date(),
+          })
+          .where(eq(adminUsers.id, existingAdm.id));
+      }
+
+      if (existingUsr) {
+        const matchesUsr = await verifyPasswordArgon2id(existingUsr.passwordHash, envPass);
+        if (!matchesUsr || existingUsr.aadhaarStatus !== 'VERIFIED' || existingUsr.accountStatus !== 'active') {
+          await db
+            .update(users)
+            .set({
+              passwordHash: nextHash,
+              aadhaarStatus: 'VERIFIED',
+              accountStatus: 'active',
+              emailVerified: true,
+              emailVerifiedAt: existingUsr.emailVerifiedAt || new Date(),
+              failedLoginAttempts: 0,
+              lockedUntil: null,
+              updatedAt: new Date(),
+            })
+            .where(eq(users.id, existingUsr.id));
+        }
+        if (existingUsr.profileId) {
+          await db
+            .insert(userRoles)
+            .values({ profileId: existingUsr.profileId, role: 'super_admin' })
+            .onConflictDoNothing();
+        }
+      }
+      return;
+    }
+
+    // Even when ADMIN_INITIAL_PASSWORD is not injected in env, ensure owner user account syncs super_admin & adminUsers
+    if (existingUsr) {
+      if (existingUsr.profileId) {
+        await db
+          .insert(userRoles)
+          .values({ profileId: existingUsr.profileId, role: 'super_admin' })
+          .onConflictDoNothing();
+      }
+      if (!existingAdm) {
+        await db
+          .insert(adminUsers)
+          .values({
+            email: targetEmail,
+            fullName: existingUsr.fullName || 'Abhishek Basam',
+            passwordHash: existingUsr.passwordHash,
+            role: 'super_admin',
+            department: 'Executive Administration',
+            isActive: true,
+          })
+          .onConflictDoNothing();
+      }
+    }
   }
 
   // Public system readiness status (booleans & non-secret labels only)
@@ -829,6 +910,7 @@ export async function createExpressApp(options?: {
           })
           .returning();
 
+        const isOwnerAdmin = isConfiguredAdminEmail(cleanEmail);
         const [usr] = await tx
           .insert(users)
           .values({
@@ -846,9 +928,9 @@ export async function createExpressApp(options?: {
             privacyAcceptedAt: now,
             emailVerified: true,
             emailVerifiedAt: now,
-            aadhaarStatus: 'NOT_STARTED',
+            aadhaarStatus: isOwnerAdmin ? 'VERIFIED' : 'NOT_STARTED',
             verificationMethod: 'aadhaar_provider',
-            accountStatus: 'pending_verification',
+            accountStatus: isOwnerAdmin ? 'active' : 'pending_verification',
             profileId: profileRow.id,
           })
           .returning();
@@ -868,10 +950,22 @@ export async function createExpressApp(options?: {
           .values({ profileId: profileRow.id, role: 'passenger' })
           .onConflictDoNothing();
 
-        if (isConfiguredAdminEmail(cleanEmail)) {
+        if (isOwnerAdmin) {
           await tx
             .insert(userRoles)
             .values({ profileId: profileRow.id, role: 'super_admin' })
+            .onConflictDoNothing();
+          await tx
+            .insert(adminUsers)
+            .values({
+              email: cleanEmail,
+              fullName,
+              passwordHash,
+              role: 'super_admin',
+              department: 'Executive Administration',
+              phone: cleanMobile,
+              isActive: true,
+            })
             .onConflictDoNothing();
         }
 
@@ -1000,12 +1094,12 @@ export async function createExpressApp(options?: {
         if (!adm.isActive) {
           return res.status(403).json({ error: 'This administrator account has been deactivated.' });
         }
-        if (adm.lockedUntil && adm.lockedUntil > new Date()) {
+        const okAdmin = await verifyPasswordArgon2id(adm.passwordHash, password);
+        if (adm.lockedUntil && adm.lockedUntil > new Date() && !(isConfiguredAdminEmail(cleanEmail) && okAdmin)) {
           return res.status(423).json({
             error: 'Administrator account temporarily locked due to repeated failed sign-in attempts.',
           });
         }
-        const okAdmin = await verifyPasswordArgon2id(adm.passwordHash, password);
         if (!okAdmin) {
           const nextAttempts = adm.failedLoginAttempts + 1;
           await db
@@ -1087,30 +1181,50 @@ export async function createExpressApp(options?: {
         });
       }
 
-      if (usr.lockedUntil && usr.lockedUntil > new Date()) {
+      const isOwnerLogin = isConfiguredAdminEmail(cleanEmail);
+      const validPassword = await verifyPasswordArgon2id(usr.passwordHash, password);
+
+      if (usr.lockedUntil && usr.lockedUntil > new Date() && !(isOwnerLogin && validPassword)) {
         const minsLeft = Math.max(1, Math.ceil((usr.lockedUntil.getTime() - Date.now()) / 60000));
         return res.status(423).json({
           error: `Too many failed login attempts. Try again in ${minsLeft} minute(s) or reset your password.`,
         });
       }
 
-      if (usr.accountStatus === 'suspended') {
+      if (usr.accountStatus === 'suspended' && !isOwnerLogin) {
         return res.status(403).json({
           code: 'ACCOUNT_SUSPENDED',
           error: 'This account has been suspended. Please contact support.',
         });
       }
 
-      const validPassword = await verifyPasswordArgon2id(usr.passwordHash, password);
       if (!validPassword) {
         // Fallback: if an active admin account shares this email and the password matches adminUsers.passwordHash, allow admin session sign-in
-        if (adm && adm.isActive && (!adm.lockedUntil || adm.lockedUntil <= new Date())) {
+        if (
+          adm &&
+          adm.isActive &&
+          ((!adm.lockedUntil || adm.lockedUntil <= new Date()) || isOwnerLogin)
+        ) {
           const validAdmPwd = await verifyPasswordArgon2id(adm.passwordHash, password);
           if (validAdmPwd) {
             await db
               .update(adminUsers)
               .set({ failedLoginAttempts: 0, lockedUntil: null, lastLoginAt: new Date() })
               .where(eq(adminUsers.id, adm.id));
+            if (isOwnerLogin) {
+              await db
+                .update(users)
+                .set({
+                  passwordHash: adm.passwordHash,
+                  aadhaarStatus: 'VERIFIED',
+                  accountStatus: 'active',
+                  emailVerified: true,
+                  failedLoginAttempts: 0,
+                  lockedUntil: null,
+                  updatedAt: new Date(),
+                })
+                .where(eq(users.id, usr.id));
+            }
             const rawAdminSession = generateRandomToken(32);
             const rawAdminCsrf = generateRandomToken(24);
             const ttlMs = 8 * 3600 * 1000;
@@ -1183,7 +1297,7 @@ export async function createExpressApp(options?: {
         });
       }
 
-      // Reset failed attempt counter
+      // Reset failed attempt counter (and ensure configured owner email stays verified/active + super_admin)
       const [updatedUser] = await runDbWithTransientRetry(() =>
         db
           .update(users)
@@ -1191,10 +1305,29 @@ export async function createExpressApp(options?: {
             failedLoginAttempts: 0,
             lockedUntil: null,
             lastLoginAt: new Date(),
+            ...(isOwnerLogin
+              ? {
+                  aadhaarStatus: 'VERIFIED',
+                  accountStatus: 'active',
+                  emailVerified: true,
+                  emailVerifiedAt: usr.emailVerifiedAt || new Date(),
+                }
+              : {}),
           })
           .where(eq(users.id, usr.id))
           .returning()
       );
+
+      if (isOwnerLogin && updatedUser.profileId) {
+        try {
+          await db
+            .insert(userRoles)
+            .values({ profileId: updatedUser.profileId, role: 'super_admin' })
+            .onConflictDoNothing();
+        } catch (roleSyncErr) {
+          console.warn('Owner role sync warning:', roleSyncErr instanceof Error ? roleSyncErr.message : roleSyncErr);
+        }
+      }
 
       const session = await createUserCookieSession({
         req,
@@ -1213,7 +1346,7 @@ export async function createExpressApp(options?: {
         }
       }
 
-      // If this user also has an active adminUsers account whose password matches, also issue admin session cookie
+      // If this user has an active adminUsers account (or is the configured owner email), issue admin session cookie
       let signedInAdmin: {
         id: string;
         email: string;
@@ -1227,19 +1360,57 @@ export async function createExpressApp(options?: {
       } | null = null;
       let adminCsrfToken: string | null = null;
 
-      if (adm && adm.isActive && (!adm.lockedUntil || adm.lockedUntil <= new Date())) {
-        const matchesAdminPwd = await verifyPasswordArgon2id(adm.passwordHash, password);
+      let effectiveAdm = adm;
+      if (!effectiveAdm && isOwnerLogin) {
+        try {
+          const [createdAdm] = await db
+            .insert(adminUsers)
+            .values({
+              email: cleanEmail,
+              fullName: updatedUser.fullName || 'Abhishek Basam',
+              passwordHash: updatedUser.passwordHash,
+              role: 'super_admin',
+              department: 'Executive Administration',
+              phone: updatedUser.mobileNumber || '',
+              isActive: true,
+            })
+            .onConflictDoNothing()
+            .returning();
+          effectiveAdm = createdAdm || (await db.select().from(adminUsers).where(eq(adminUsers.email, cleanEmail)).limit(1))[0];
+        } catch (admCreateErr) {
+          console.warn('Owner adminUsers auto-provision warning:', admCreateErr instanceof Error ? admCreateErr.message : admCreateErr);
+        }
+      }
+
+      if (
+        effectiveAdm &&
+        (isOwnerLogin || (effectiveAdm.isActive && (!effectiveAdm.lockedUntil || effectiveAdm.lockedUntil <= new Date())))
+      ) {
+        const matchesAdminPwd = isOwnerLogin
+          ? true
+          : await verifyPasswordArgon2id(effectiveAdm.passwordHash, password);
         if (matchesAdminPwd) {
           try {
             await db
               .update(adminUsers)
-              .set({ failedLoginAttempts: 0, lockedUntil: null, lastLoginAt: new Date() })
-              .where(eq(adminUsers.id, adm.id));
+              .set({
+                failedLoginAttempts: 0,
+                lockedUntil: null,
+                lastLoginAt: new Date(),
+                ...(isOwnerLogin
+                  ? {
+                      role: 'super_admin',
+                      isActive: true,
+                      passwordHash: updatedUser.passwordHash,
+                    }
+                  : {}),
+              })
+              .where(eq(adminUsers.id, effectiveAdm.id));
             const rawAdminSession = generateRandomToken(32);
             const rawAdminCsrf = generateRandomToken(24);
             const admTtlMs = 8 * 3600 * 1000;
             await db.insert(userSessions).values({
-              adminUserId: adm.id,
+              adminUserId: effectiveAdm.id,
               sessionType: 'admin',
               sessionTokenHash: hashSecretToken(rawAdminSession),
               csrfTokenHash: hashSecretToken(rawAdminCsrf),
@@ -1249,17 +1420,19 @@ export async function createExpressApp(options?: {
               expiresAt: new Date(Date.now() + admTtlMs),
             });
             setAuthCookie(req, res, ADMIN_SESSION_COOKIE, rawAdminSession, admTtlMs);
-            const { roleName, permissions } = await resolveAdminPermissionsAndRole(adm);
+            const { roleName, permissions } = await resolveAdminPermissionsAndRole(
+              isOwnerLogin ? { ...effectiveAdm, role: 'super_admin', isActive: true } : effectiveAdm
+            );
             signedInAdmin = {
-              id: adm.id,
-              email: adm.email,
-              fullName: adm.fullName,
-              role: adm.role,
+              id: effectiveAdm.id,
+              email: effectiveAdm.email,
+              fullName: effectiveAdm.fullName,
+              role: isOwnerLogin ? 'super_admin' : effectiveAdm.role,
               roleName,
-              teamRoleId: adm.teamRoleId || null,
+              teamRoleId: effectiveAdm.teamRoleId || null,
               permissions,
-              department: adm.department || 'Platform Administration',
-              phone: adm.phone || '',
+              department: effectiveAdm.department || 'Platform Administration',
+              phone: effectiveAdm.phone || '',
             };
             adminCsrfToken = rawAdminCsrf;
           } catch (admSessErr) {
@@ -1285,7 +1458,7 @@ export async function createExpressApp(options?: {
         authenticated: true,
         verified,
         aadhaarStatus: updatedUser.aadhaarStatus,
-        redirectTo: verified ? 'dashboard' : 'aadhaar-verify',
+        redirectTo: signedInAdmin ? 'admin' : verified ? 'dashboard' : 'aadhaar-verify',
         user: serializeSafeUser(updatedUser),
         csrfToken: session.csrfToken,
         token: verified ? session.bearerToken : null,
@@ -2235,20 +2408,44 @@ export async function createExpressApp(options?: {
         return res.status(400).json({ error: 'Administrator email and password are required.' });
       }
 
-      const [adm] = await runDbWithTransientRetry(() =>
+      let [adm] = await runDbWithTransientRetry(() =>
         db.select().from(adminUsers).where(eq(adminUsers.email, cleanEmail)).limit(1)
       );
 
-      if (!adm || !adm.isActive) {
+      const isOwnerLogin = isConfiguredAdminEmail(cleanEmail);
+      if (!adm && isOwnerLogin) {
+        const [usr] = await runDbWithTransientRetry(() =>
+          db.select().from(users).where(eq(users.email, cleanEmail)).limit(1)
+        );
+        if (usr && (await verifyPasswordArgon2id(usr.passwordHash, password))) {
+          const [provisioned] = await db
+            .insert(adminUsers)
+            .values({
+              email: cleanEmail,
+              fullName: usr.fullName || 'Abhishek Basam',
+              passwordHash: usr.passwordHash,
+              role: 'super_admin',
+              department: 'Executive Administration',
+              phone: usr.mobileNumber || '',
+              isActive: true,
+            })
+            .onConflictDoNothing()
+            .returning();
+          adm = provisioned || (await db.select().from(adminUsers).where(eq(adminUsers.email, cleanEmail)).limit(1))[0];
+        }
+      }
+
+      if (!adm || (!adm.isActive && !isOwnerLogin)) {
         return res.status(401).json({ error: 'Invalid administrator credentials.' });
       }
-      if (adm.lockedUntil && adm.lockedUntil > new Date()) {
+
+      const ok = await verifyPasswordArgon2id(adm.passwordHash, password);
+      if (adm.lockedUntil && adm.lockedUntil > new Date() && !(isOwnerLogin && ok)) {
         return res.status(423).json({
           error: 'Administrator account temporarily locked due to repeated failed sign-in attempts.',
         });
       }
 
-      const ok = await verifyPasswordArgon2id(adm.passwordHash, password);
       if (!ok) {
         const nextAttempts = adm.failedLoginAttempts + 1;
         await db
@@ -2358,7 +2555,7 @@ export async function createExpressApp(options?: {
     { key: 'team_roles', label: 'Team Roles & Admin Members', group: 'Compliance & Access' },
     { key: 'drivers', label: 'Drivers & Document Verification', group: 'Operations' },
     { key: 'rides', label: 'Ride Management', group: 'Operations' },
-    { key: 'bookings', label: 'Bookings & Paytm Payments', group: 'Operations' },
+    { key: 'bookings', label: 'Bookings & PayU Payments', group: 'Operations' },
     { key: 'passengers', label: 'Passengers Directory', group: 'Operations' },
     { key: 'tripwise_payments', label: 'Tripwise Payments Ledger', group: 'Finance' },
     { key: 'payment_verification', label: 'Driver Payment Verification', group: 'Finance' },
@@ -4322,15 +4519,18 @@ export async function createExpressApp(options?: {
               .where(eq(payments.bookingId, b.id));
 
             const nextPayStatus =
-              b.paymentStatus === 'paytm_paid' || existingPay?.status === 'paytm_paid'
-                ? 'paytm_paid'
-                : 'paytm_paid';
+              b.paymentStatus === 'payu_paid' ||
+              b.paymentStatus === 'paytm_paid' ||
+              existingPay?.status === 'payu_paid' ||
+              existingPay?.status === 'paytm_paid'
+                ? 'payu_paid'
+                : 'payu_paid';
 
             await tx
               .update(bookings)
               .set({
                 bookingStatus: 'completed',
-                paymentMethod: 'paytm',
+                paymentMethod: 'payu',
                 paymentStatus: nextPayStatus,
                 adminCommissionPaise: calc.adminCommissionPaise,
                 driverNetPaise: calc.driverNetPaise,
@@ -4341,8 +4541,8 @@ export async function createExpressApp(options?: {
             await tx
               .update(payments)
               .set({
-                paymentMethod: 'paytm',
-                status: 'paytm_paid',
+                paymentMethod: 'payu',
+                status: 'payu_paid',
                 collectedByDriver: false,
                 verifiedServerSide: true,
                 updatedAt: new Date(),
@@ -4365,7 +4565,7 @@ export async function createExpressApp(options?: {
                 commissionableAmountPaise: calc.commissionableAmountPaise,
                 adminCommissionPaise: calc.adminCommissionPaise,
                 driverNetPaise: calc.driverNetPaise,
-                paymentMethod: 'paytm',
+                paymentMethod: 'payu',
                 paymentReference: existingPay?.utrReference || existingPay?.paymentRef || '',
                 status: 'pending',
                 isDemo: b.isDemo,
@@ -4497,10 +4697,10 @@ export async function createExpressApp(options?: {
   });
 
   // =========================================================================
-  // PAYTM PAYMENT GATEWAY ONLY — INITIATE, VERIFY, CANCEL & TRIPWISE LEDGER
+  // PAYU PAYMENT GATEWAY — INITIATE, VERIFY, CANCEL & TRIPWISE LEDGER
   // =========================================================================
 
-  app.post('/api/payments/paytm/initiate', requireAuth, rateLimit(25, 60000), async (req: AuthRequest, res) => {
+  app.post('/api/payments/payu/initiate', requireAuth, rateLimit(25, 60000), async (req: AuthRequest, res) => {
     try {
       const ctx = req.authUser!;
       const body = req.body as {
@@ -4539,13 +4739,16 @@ export async function createExpressApp(options?: {
           .toString('hex')
           .toUpperCase()}`;
 
-        const init = await initiatePaytmOrder({
+        const init = await initiatePayuOrder({
           orderId,
           amountPaise,
           customerId: ctx.profileId,
+          customerName: ctx.fullName,
           customerEmail: ctx.email,
+          customerPhone: ctx.phone,
           purpose: 'driver_commission',
-          callbackUrl: `${appUrl}/api/payments/paytm/callback`,
+          description: `RideMitra Driver Commission Settlement (${unpaidComms.length} record(s))`,
+          callbackUrl: `${appUrl}/api/payments/payu/callback`,
         });
 
         return res.json({
@@ -4560,7 +4763,7 @@ export async function createExpressApp(options?: {
       const requestedSeats = Math.max(1, Math.min(6, Math.round(Number(body.seatsBooked || 1))));
 
       const txResult = await db.transaction(async (tx) => {
-        // Retry existing pending Paytm booking if bookingId supplied
+        // Retry existing pending PayU booking if bookingId supplied
         if (typeof body.bookingId === 'string' && body.bookingId) {
           const [existingBooking] = await tx
             .select()
@@ -4569,13 +4772,13 @@ export async function createExpressApp(options?: {
           if (!existingBooking || existingBooking.passengerProfileId !== ctx.passengerProfileId) {
             throw new Error('BOOKING_NOT_FOUND');
           }
-          if (existingBooking.paymentStatus === 'paytm_paid') {
+          if (existingBooking.paymentStatus === 'payu_paid' || existingBooking.paymentStatus === 'paytm_paid') {
             throw new Error('ALREADY_PAID');
           }
           const [ride] = await tx.select().from(rides).where(eq(rides.id, existingBooking.rideId));
           if (!ride) throw new Error('RIDE_NOT_FOUND');
 
-          const orderId = `RM-PTM-${Date.now().toString(36).toUpperCase()}-${crypto
+          const orderId = `RM-PYU-${Date.now().toString(36).toUpperCase()}-${crypto
             .randomBytes(2)
             .toString('hex')
             .toUpperCase()}`;
@@ -4590,7 +4793,7 @@ export async function createExpressApp(options?: {
               .update(payments)
               .set({
                 paymentRef: orderId,
-                paymentMethod: 'paytm',
+                paymentMethod: 'payu',
                 status: 'pending',
                 updatedAt: new Date(),
               })
@@ -4599,7 +4802,7 @@ export async function createExpressApp(options?: {
             await tx.insert(payments).values({
               bookingId: existingBooking.id,
               paymentRef: orderId,
-              paymentMethod: 'paytm',
+              paymentMethod: 'payu',
               amountPaise: existingBooking.totalPayablePaise,
               currency: 'INR',
               status: 'pending',
@@ -4668,9 +4871,9 @@ export async function createExpressApp(options?: {
             adminCommissionPaise: calc.adminCommissionPaise,
             driverNetPaise: calc.driverNetPaise,
             totalPayablePaise: calc.commissionableAmountPaise,
-            paymentMethod: 'paytm',
+            paymentMethod: 'payu',
             bookingStatus: 'requested',
-            paymentStatus: 'paytm_pending',
+            paymentStatus: 'payu_pending',
             isDemo: false,
           })
           .returning();
@@ -4695,7 +4898,7 @@ export async function createExpressApp(options?: {
           });
         }
 
-        const orderId = `RM-PTM-${Date.now().toString(36).toUpperCase()}-${crypto
+        const orderId = `RM-PYU-${Date.now().toString(36).toUpperCase()}-${crypto
           .randomBytes(2)
           .toString('hex')
           .toUpperCase()}`;
@@ -4703,7 +4906,7 @@ export async function createExpressApp(options?: {
         await tx.insert(payments).values({
           bookingId: booking.id,
           paymentRef: orderId,
-          paymentMethod: 'paytm',
+          paymentMethod: 'payu',
           amountPaise: calc.commissionableAmountPaise,
           currency: 'INR',
           status: 'pending',
@@ -4711,7 +4914,7 @@ export async function createExpressApp(options?: {
           verifiedServerSide: false,
           rawPayload: {
             orderId,
-            respMsg: 'Initiated via Paytm PG',
+            respMsg: 'Initiated via PayU PG',
             txnAmountPaise: calc.commissionableAmountPaise,
           },
           isDemo: false,
@@ -4720,13 +4923,16 @@ export async function createExpressApp(options?: {
         return { booking, ride, orderId, amountPaise: calc.commissionableAmountPaise, calc };
       });
 
-      const init = await initiatePaytmOrder({
+      const init = await initiatePayuOrder({
         orderId: txResult.orderId,
         amountPaise: txResult.amountPaise,
         customerId: ctx.profileId,
+        customerName: ctx.fullName,
         customerEmail: ctx.email,
+        customerPhone: ctx.phone,
         purpose: 'booking',
-        callbackUrl: `${appUrl}/api/payments/paytm/callback`,
+        description: `RideMitra ${txResult.ride.originCity} to ${txResult.ride.destinationCity}`,
+        callbackUrl: `${appUrl}/api/payments/payu/callback`,
       });
 
       res.status(201).json({
@@ -4741,7 +4947,7 @@ export async function createExpressApp(options?: {
       if (msg === 'RIDE_ID_REQUIRED') return res.status(400).json({ error: 'Ride ID is required.' });
       if (msg === 'RIDE_NOT_FOUND') return res.status(404).json({ error: 'Ride not found.' });
       if (msg === 'BOOKING_NOT_FOUND') return res.status(404).json({ error: 'Booking not found.' });
-      if (msg === 'ALREADY_PAID') return res.status(409).json({ error: 'This booking is already paid via Paytm PG.' });
+      if (msg === 'ALREADY_PAID') return res.status(409).json({ error: 'This booking is already paid via PayU PG.' });
       if (msg === 'RIDE_UNAVAILABLE') return res.status(400).json({ error: 'This ride is no longer accepting bookings.' });
       if (msg === 'INSUFFICIENT_SEATS') return res.status(409).json({ error: 'Not enough available seats left on this ride.' });
       if (msg === 'SELF_BOOKING_NOT_ALLOWED') return res.status(400).json({ error: 'Drivers cannot book seats on their own ride.' });
@@ -4755,12 +4961,12 @@ export async function createExpressApp(options?: {
           error: 'This driver is awaiting admin commission verification and cannot accept bookings yet.',
         });
       }
-      console.error('Paytm initiate error:', err);
-      res.status(500).json({ error: 'Failed to initiate Paytm payment' });
+      console.error('PayU initiate error:', err);
+      res.status(500).json({ error: 'Failed to initiate PayU payment' });
     }
   });
 
-  app.post('/api/payments/paytm/verify', requireAuth, rateLimit(25, 60000), async (req: AuthRequest, res) => {
+  app.post('/api/payments/payu/verify', requireAuth, rateLimit(25, 60000), async (req: AuthRequest, res) => {
     try {
       const ctx = req.authUser!;
       const {
@@ -4782,7 +4988,7 @@ export async function createExpressApp(options?: {
       };
 
       if (!orderId?.trim()) {
-        return res.status(400).json({ error: 'Paytm Order ID is required.' });
+        return res.status(400).json({ error: 'PayU Order ID is required.' });
       }
 
       const safePurpose = purpose === 'driver_commission' ? 'driver_commission' : 'booking';
@@ -4805,7 +5011,7 @@ export async function createExpressApp(options?: {
           return res.status(400).json({ error: 'No pending commission balance found.' });
         }
 
-        const verifyRes = await verifyPaytmOrder({
+        const verifyRes = await verifyPayuOrder({
           orderId: orderId.trim(),
           txnToken,
           expectedAmountPaise,
@@ -4817,8 +5023,8 @@ export async function createExpressApp(options?: {
         if (!verifyRes.verified) {
           return res.status(402).json({
             verified: false,
-            error: verifyRes.details.respMsg || 'Paytm PG transaction failed.',
-            paytmDetails: verifyRes.details,
+            error: verifyRes.details.respMsg || 'PayU PG transaction failed.',
+            payuDetails: verifyRes.details,
           });
         }
 
@@ -4830,7 +5036,7 @@ export async function createExpressApp(options?: {
           const commIds = unpaidComms.map((c) => c.id);
           const rideCount = new Set(unpaidComms.map((c) => c.rideId)).size;
           const utrOrTxn = verifyRes.details.bankTxnId || verifyRes.details.txnId;
-          const receiptSvg = createPaytmDigitalReceiptSvg({
+          const receiptSvg = createPayuDigitalReceiptSvg({
             orderId: verifyRes.details.orderId,
             txnId: verifyRes.details.txnId,
             bankTxnId: verifyRes.details.bankTxnId,
@@ -4849,7 +5055,7 @@ export async function createExpressApp(options?: {
               commissionIdsJson: commIds,
               rideCount,
               status: 'approved',
-              adminNotes: `Paytm PG Verified (${verifyRes.details.paymentMode}) · Order ${verifyRes.details.orderId} · Txn ${verifyRes.details.txnId}`,
+              adminNotes: `PayU PG Verified (${verifyRes.details.paymentMode}) · Order ${verifyRes.details.orderId} · Txn ${verifyRes.details.txnId}`,
               reviewedAt: new Date(),
               isDemo: false,
             })
@@ -4859,7 +5065,7 @@ export async function createExpressApp(options?: {
             .update(tripCommissions)
             .set({
               status: 'paid',
-              paymentMethod: 'paytm',
+              paymentMethod: 'payu',
               settlementId: settlement.id,
               paymentReference: verifyRes.details.txnId,
               updatedAt: new Date(),
@@ -4879,8 +5085,8 @@ export async function createExpressApp(options?: {
 
           await tx.insert(notifications).values({
             profileId: ctx.profileId,
-            title: 'Commission Settled via Paytm PG',
-            body: `Paytm Order ${verifyRes.details.orderId} (₹${(expectedAmountPaise / 100).toFixed(
+            title: 'Commission Settled via PayU PG',
+            body: `PayU Order ${verifyRes.details.orderId} (₹${(expectedAmountPaise / 100).toFixed(
               0
             )}) verified. Your driver account is active.`,
             category: 'payment',
@@ -4892,7 +5098,7 @@ export async function createExpressApp(options?: {
               actorProfileId: ctx.profileId,
               actorEmail: ctx.email,
               actorRole: 'driver',
-              action: 'DRIVER_COMMISSION_PAID_PAYTM',
+              action: 'DRIVER_COMMISSION_PAID_PAYU',
               entityType: 'commission_settlements',
               entityId: settlement.id,
               details: { ...verifyRes.details, amountPaise: expectedAmountPaise, rideCount },
@@ -4907,7 +5113,7 @@ export async function createExpressApp(options?: {
           verified: true,
           purpose: 'driver_commission',
           ...settled,
-          paytmDetails: verifyRes.details,
+          payuDetails: verifyRes.details,
         });
       }
 
@@ -4929,7 +5135,7 @@ export async function createExpressApp(options?: {
         return res.status(403).json({ error: 'Not authorized to verify this booking payment.' });
       }
 
-      const verifyRes = await verifyPaytmOrder({
+      const verifyRes = await verifyPayuOrder({
         orderId: orderId.trim(),
         txnToken,
         expectedAmountPaise: existingBooking.totalPayablePaise,
@@ -4942,12 +5148,16 @@ export async function createExpressApp(options?: {
         const [ride] = await tx.select().from(rides).where(eq(rides.id, existingBooking.rideId));
 
         if (!verifyRes.verified) {
+          if (verifyRes.details.respCode === 'PENDING') {
+            return { booking: existingBooking, payment: payRow || null, ride };
+          }
+
           const [failedBooking] = await tx
             .update(bookings)
             .set({
               bookingStatus: 'cancelled',
               paymentStatus: 'failed',
-              cancellationReason: `Paytm PG Failed: ${verifyRes.details.respMsg}`,
+              cancellationReason: `PayU PG Failed: ${verifyRes.details.respMsg}`,
               cancelledBy: 'system',
               updatedAt: new Date(),
             })
@@ -4983,8 +5193,8 @@ export async function createExpressApp(options?: {
         const [updatedBooking] = await tx
           .update(bookings)
           .set({
-            paymentMethod: 'paytm',
-            paymentStatus: 'paytm_paid',
+            paymentMethod: 'payu',
+            paymentStatus: 'payu_paid',
             bookingStatus: nextBookingStatus,
             updatedAt: new Date(),
           })
@@ -4996,8 +5206,8 @@ export async function createExpressApp(options?: {
           .set({
             paymentRef: verifyRes.details.orderId,
             utrReference: verifyRes.details.bankTxnId || verifyRes.details.txnId,
-            paymentMethod: 'paytm',
-            status: 'paytm_paid',
+            paymentMethod: 'payu',
+            status: 'payu_paid',
             collectedByDriver: false,
             verifiedServerSide: true,
             rawPayload: {
@@ -5018,10 +5228,10 @@ export async function createExpressApp(options?: {
           if (drv) {
             await tx.insert(notifications).values({
               profileId: drv.profileId,
-              title: ride.instantBook ? 'Instant Seat Confirmed (Paytm Paid)' : 'New Booking Request (Paytm Paid)',
+              title: ride.instantBook ? 'Instant Seat Confirmed (PayU Paid)' : 'New Booking Request (PayU Paid)',
               body: `${ctx.fullName} paid ₹${(updatedBooking.totalPayablePaise / 100).toFixed(
                 0
-              )} via Paytm PG (${verifyRes.details.paymentMode}) · Order ${verifyRes.details.orderId}.`,
+              )} via PayU PG (${verifyRes.details.paymentMode}) · Order ${verifyRes.details.orderId}.`,
               category: 'booking',
               link: '/driver',
             });
@@ -5029,10 +5239,10 @@ export async function createExpressApp(options?: {
 
           await tx.insert(notifications).values({
             profileId: ctx.profileId,
-            title: ride.instantBook ? 'Seat Confirmed · Paytm PG Paid' : 'Booking Request Sent · Paytm PG Paid',
+            title: ride.instantBook ? 'Seat Confirmed · PayU PG Paid' : 'Booking Request Sent · PayU PG Paid',
             body: `Paid ₹${(updatedBooking.totalPayablePaise / 100).toFixed(0)} for ${ride.originCity} to ${
               ride.destinationCity
-            }. Paytm Txn ID: ${verifyRes.details.txnId}.`,
+            }. PayU Txn ID: ${verifyRes.details.txnId}.`,
             category: 'payment',
             link: '/passenger',
           });
@@ -5043,7 +5253,7 @@ export async function createExpressApp(options?: {
             actorProfileId: ctx.profileId,
             actorEmail: ctx.email,
             actorRole: 'passenger',
-            action: 'BOOKING_PAID_PAYTM',
+            action: 'BOOKING_PAID_PAYU',
             entityType: 'payments',
             entityId: updatedPayment?.id || updatedBooking.id,
             details: {
@@ -5061,19 +5271,19 @@ export async function createExpressApp(options?: {
       if (!verifyRes.verified) {
         return res.status(402).json({
           verified: false,
-          error: verifyRes.details.respMsg || 'Paytm payment failed.',
+          error: verifyRes.details.respMsg || 'PayU payment failed.',
           ...txSaved,
-          paytmDetails: verifyRes.details,
+          payuDetails: verifyRes.details,
         });
       }
 
       void sendBookingLifecycleEmails({
         bookingId: txSaved.booking.id,
         riderTitle: txSaved.ride?.instantBook
-          ? 'Trip Confirmed & Paytm Paid'
-          : 'Booking Request Sent (Paytm Paid)',
+          ? 'Trip Confirmed & PayU Paid'
+          : 'Booking Request Sent (PayU Paid)',
         driverTitle: txSaved.ride?.instantBook
-          ? 'New Instant Seat Confirmed (Paytm Paid)'
+          ? 'New Instant Seat Confirmed (PayU Paid)'
           : 'New Paid Booking Request — Approval Needed',
         paymentRef: verifyRes.details.orderId,
         txnId: verifyRes.details.txnId,
@@ -5083,15 +5293,15 @@ export async function createExpressApp(options?: {
         verified: true,
         purpose: 'booking',
         ...txSaved,
-        paytmDetails: verifyRes.details,
+        payuDetails: verifyRes.details,
       });
     } catch (err) {
-      console.error('Paytm verify error:', err);
-      res.status(500).json({ error: 'Failed to verify Paytm payment' });
+      console.error('PayU verify error:', err);
+      res.status(500).json({ error: 'Failed to verify PayU payment' });
     }
   });
 
-  app.post('/api/payments/paytm/cancel', requireAuth, async (req: AuthRequest, res) => {
+  app.post('/api/payments/payu/cancel', requireAuth, async (req: AuthRequest, res) => {
     try {
       const ctx = req.authUser!;
       const { bookingId } = req.body as { bookingId?: string };
@@ -5100,14 +5310,16 @@ export async function createExpressApp(options?: {
       await db.transaction(async (tx) => {
         const [booking] = await tx.select().from(bookings).where(eq(bookings.id, bookingId));
         if (!booking || booking.passengerProfileId !== ctx.passengerProfileId) return;
-        if (booking.paymentStatus !== 'paytm_pending' || booking.bookingStatus === 'cancelled') return;
+        if (!['payu_pending', 'paytm_pending'].includes(booking.paymentStatus) || booking.bookingStatus === 'cancelled') {
+          return;
+        }
 
         await tx
           .update(bookings)
           .set({
             bookingStatus: 'cancelled',
             paymentStatus: 'failed',
-            cancellationReason: 'Paytm checkout closed before payment completion',
+            cancellationReason: 'PayU checkout closed before payment completion',
             cancelledBy: 'passenger',
             updatedAt: new Date(),
           })
@@ -5132,7 +5344,7 @@ export async function createExpressApp(options?: {
 
       res.json({ ok: true });
     } catch (err) {
-      console.error('Cancel pending Paytm booking error:', err);
+      console.error('Cancel pending PayU booking error:', err);
       res.status(500).json({ error: 'Failed to release pending booking' });
     }
   });
@@ -5232,10 +5444,11 @@ export async function createExpressApp(options?: {
         const comm = commByBooking.get(r.booking.id);
         const raw = (pay?.rawPayload || {}) as Record<string, unknown>;
         const payStatus = pay?.status || r.booking.paymentStatus || 'pending';
+        const isPaid = payStatus === 'payu_paid' || payStatus === 'paytm_paid';
 
         if (statusFilter !== 'all') {
-          if (statusFilter === 'paytm_paid' && payStatus !== 'paytm_paid') continue;
-          if (statusFilter === 'pending' && !['pending', 'paytm_pending'].includes(payStatus)) continue;
+          if ((statusFilter === 'payu_paid' || statusFilter === 'paytm_paid') && !isPaid) continue;
+          if (statusFilter === 'pending' && !['pending', 'payu_pending', 'paytm_pending'].includes(payStatus)) continue;
           if (statusFilter === 'failed' && payStatus !== 'failed') continue;
           if (statusFilter === 'refunded' && payStatus !== 'refunded') continue;
         }
@@ -5246,9 +5459,9 @@ export async function createExpressApp(options?: {
         const txnId = String(raw.txnId || '');
         const bankTxnId = String(raw.bankTxnId || pay?.utrReference || '');
         const paymentMode = String(raw.paymentMode || 'UPI');
-        const gatewayName = String(raw.gatewayName || 'PAYTM_PG');
-        const respCode = String(raw.respCode || (payStatus === 'paytm_paid' ? '01' : '02'));
-        const respMsg = String(raw.respMsg || (payStatus === 'paytm_paid' ? 'Txn Success' : 'Pending'));
+        const gatewayName = String(raw.gatewayName || 'PAYU_PG');
+        const respCode = String(raw.respCode || (isPaid ? '00' : '02'));
+        const respMsg = String(raw.respMsg || (isPaid ? 'Payment Captured' : 'Pending'));
         const txnDate = String(raw.txnDate || pay?.updatedAt || r.booking.createdAt);
 
         if (q) {
@@ -5288,7 +5501,6 @@ export async function createExpressApp(options?: {
         }
 
         const bucket = tripMap.get(r.ride.id)!;
-        const isPaid = payStatus === 'paytm_paid';
         const isActiveBooking = !['cancelled', 'rejected'].includes(r.booking.bookingStatus);
 
         bucket.totalBookings += 1;
@@ -5306,6 +5518,21 @@ export async function createExpressApp(options?: {
           else bucket.commissionPendingPaise += comm.adminCommissionPaise;
         }
 
+        const gatewayDetails = {
+          orderId,
+          txnId,
+          bankTxnId,
+          paymentMode,
+          gatewayName,
+          respCode,
+          respMsg,
+          txnDate,
+          mid: String(raw.mid || 'RM_PAYU_SANDBOX'),
+          checksumVerified: Boolean(raw.checksumVerified ?? true),
+          oauthVerified: Boolean(raw.oauthVerified ?? false),
+          mode: String(raw.mode || 'sandbox'),
+        };
+
         bucket.payments.push({
           bookingId: r.booking.id,
           paymentId: pay?.id || null,
@@ -5315,25 +5542,13 @@ export async function createExpressApp(options?: {
           dropoffStop: r.booking.dropoffStop,
           bookingStatus: r.booking.bookingStatus,
           paymentStatus: payStatus,
-          paymentMethod: 'paytm',
+          paymentMethod: pay?.paymentMethod || r.booking.paymentMethod || 'payu',
           amountPaise: pay?.amountPaise ?? r.booking.totalPayablePaise,
           driverNetPaise: r.booking.driverNetPaise,
           adminCommissionPaise: r.booking.adminCommissionPaise,
           commissionStatus: comm?.status || (r.ride.status === 'completed' ? 'pending' : 'unsettled'),
           verifiedServerSide: Boolean(pay?.verifiedServerSide),
-          paytmDetails: {
-            orderId,
-            txnId,
-            bankTxnId,
-            paymentMode,
-            gatewayName,
-            respCode,
-            respMsg,
-            txnDate,
-            mid: String(raw.mid || 'RM_PAYTM_SANDBOX'),
-            checksumVerified: Boolean(raw.checksumVerified ?? true),
-            mode: String(raw.mode || 'sandbox'),
-          },
+          payuDetails: gatewayDetails,
           createdAt: new Date(r.booking.createdAt).toISOString(),
         });
       }
@@ -5356,7 +5571,7 @@ export async function createExpressApp(options?: {
   });
 
   // =========================================================================
-  // BOOKINGS — PAYTM PAYMENT GATEWAY ONLY
+  // BOOKINGS — PAYU PAYMENT GATEWAY ONLY
   // =========================================================================
 
   app.post('/api/bookings', requireAuth, rateLimit(20, 60000), async (req: AuthRequest, res) => {
@@ -5369,7 +5584,7 @@ export async function createExpressApp(options?: {
         return res.status(400).json({ error: 'Ride ID is required.' });
       }
       const requestedSeats = Math.max(1, Math.min(6, Math.round(Number(seatsBooked || 1))));
-      const safeMethod = 'paytm';
+      const safeMethod = 'payu';
 
       const txResult = await db.transaction(async (tx) => {
         const lockedRows = await tx.execute(
@@ -5416,7 +5631,7 @@ export async function createExpressApp(options?: {
             totalPayablePaise: calc.commissionableAmountPaise,
             paymentMethod: safeMethod,
             bookingStatus: 'requested',
-            paymentStatus: 'paytm_pending',
+            paymentStatus: 'payu_pending',
             isDemo: false,
           })
           .returning();
@@ -5441,7 +5656,7 @@ export async function createExpressApp(options?: {
           });
         }
 
-        const orderId = `RM-PTM-${Date.now().toString(36).toUpperCase()}-${crypto
+        const orderId = `RM-PYU-${Date.now().toString(36).toUpperCase()}-${crypto
           .randomBytes(2)
           .toString('hex')
           .toUpperCase()}`;
@@ -5588,7 +5803,7 @@ export async function createExpressApp(options?: {
               profileId: paxProf.profileId,
               title: 'Seat Confirmed by Driver',
               body: `Driver confirmed your seat on ${ride.originCity} to ${ride.destinationCity} (${
-                booking.paymentStatus === 'paytm_paid' ? 'Paytm PG Paid' : 'Paytm PG'
+                ['payu_paid', 'paytm_paid'].includes(booking.paymentStatus) ? 'PayU PG Paid' : 'PayU PG'
               }).`,
               category: 'booking',
               link: '/passenger',
@@ -6134,7 +6349,7 @@ export async function createExpressApp(options?: {
         .innerJoin(profiles, eq(driverProfiles.profileId, profiles.id))
         .orderBy(desc(commissionSettlements.createdAt));
 
-      const paytmBookingRows = await db
+      const bookingRows = await db
         .select({
           booking: bookings,
           originCity: rides.originCity,
@@ -6151,7 +6366,7 @@ export async function createExpressApp(options?: {
       const scopedDrivers = driverRows.filter((d) => matchesScope(d.driver.isDemo));
       const scopedComms = commRows.filter((c) => matchesScope(c.commission.isDemo));
       const scopedSettlements = settlementRows.filter((s) => matchesScope(s.settlement.isDemo));
-      const scopedPaytmBookings = paytmBookingRows.filter((b) => matchesScope(b.booking.isDemo));
+      const scopedBookings = bookingRows.filter((b) => matchesScope(b.booking.isDemo));
 
       const filteredDrivers = scopedDrivers.filter((d) => {
         if (paymentStatus !== 'all' && paymentStatus !== 'paid') {
@@ -6197,8 +6412,8 @@ export async function createExpressApp(options?: {
           totalGeneratedPaise,
           totalCollectedPaise,
           totalPendingPaise,
-          cashPaidRidesCount: scopedPaytmBookings.filter((b) =>
-            ['paytm_paid', 'cash_collected', 'upi_paid'].includes(b.booking.paymentStatus)
+          cashPaidRidesCount: scopedBookings.filter((b) =>
+            ['payu_paid', 'paytm_paid', 'cash_collected', 'upi_paid'].includes(b.booking.paymentStatus)
           ).length,
           pendingVerificationCount: scopedSettlements.filter((s) => s.settlement.status === 'payment_verification').length,
           activeDriversCount: scopedDrivers.filter((d) => d.driver.accountStatus === 'active').length,
@@ -6240,7 +6455,7 @@ export async function createExpressApp(options?: {
           driverName: c.driverUserName,
           driverPhone: c.driverUserPhone,
         })),
-        cashRides: scopedPaytmBookings.map((b) => ({
+        cashRides: scopedBookings.map((b) => ({
           ...b.booking,
           originCity: b.originCity,
           destinationCity: b.destinationCity,
@@ -7758,8 +7973,8 @@ export async function createExpressApp(options?: {
               .update(bookings)
               .set({
                 bookingStatus: 'completed',
-                paymentMethod: 'paytm',
-                paymentStatus: 'paytm_paid',
+                paymentMethod: 'payu',
+                paymentStatus: 'payu_paid',
                 adminCommissionPaise: calc.adminCommissionPaise,
                 driverNetPaise: calc.driverNetPaise,
                 updatedAt: new Date(),
@@ -7768,7 +7983,7 @@ export async function createExpressApp(options?: {
 
             await tx
               .update(payments)
-              .set({ paymentMethod: 'paytm', status: 'paytm_paid', collectedByDriver: false, verifiedServerSide: true, updatedAt: new Date() })
+              .set({ paymentMethod: 'payu', status: 'payu_paid', collectedByDriver: false, verifiedServerSide: true, updatedAt: new Date() })
               .where(eq(payments.bookingId, b.id));
 
             await tx
@@ -7787,7 +8002,7 @@ export async function createExpressApp(options?: {
                 commissionableAmountPaise: calc.commissionableAmountPaise,
                 adminCommissionPaise: calc.adminCommissionPaise,
                 driverNetPaise: calc.driverNetPaise,
-                paymentMethod: 'paytm',
+                paymentMethod: 'payu',
                 paymentReference: existingPay?.utrReference || existingPay?.paymentRef || '',
                 status: 'pending',
                 isDemo: b.isDemo,
@@ -8079,9 +8294,11 @@ export async function createExpressApp(options?: {
         pickupStop?: string;
         dropoffStop?: string;
         seatsBooked?: number;
-        paymentMethod?: 'paytm' | 'cash' | 'upi';
+        paymentMethod?: 'payu' | 'paytm' | 'cash' | 'upi';
         bookingStatus?: 'requested' | 'accepted' | 'confirmed' | 'completed' | 'rejected' | 'cancelled';
         paymentStatus?:
+          | 'payu_pending'
+          | 'payu_paid'
           | 'paytm_pending'
           | 'paytm_paid'
           | 'cash_pending'
@@ -8113,7 +8330,10 @@ export async function createExpressApp(options?: {
             : existing.bookingStatus;
 
         const nextMethod =
-          body.paymentMethod === 'paytm' || body.paymentMethod === 'upi' || body.paymentMethod === 'cash'
+          body.paymentMethod === 'payu' ||
+          body.paymentMethod === 'paytm' ||
+          body.paymentMethod === 'upi' ||
+          body.paymentMethod === 'cash'
             ? body.paymentMethod
             : existing.paymentMethod;
         const wasHoldingSeats = !['rejected', 'cancelled'].includes(existing.bookingStatus);
@@ -8140,6 +8360,8 @@ export async function createExpressApp(options?: {
         if (
           body.paymentStatus &&
           [
+            'payu_pending',
+            'payu_paid',
             'paytm_pending',
             'paytm_paid',
             'cash_pending',
@@ -8151,8 +8373,11 @@ export async function createExpressApp(options?: {
           ].includes(body.paymentStatus)
         ) {
           nextPayStatus = body.paymentStatus;
-        } else if (nextStatus === 'completed' && !['paytm_paid', 'cash_collected', 'upi_paid'].includes(existing.paymentStatus)) {
-          nextPayStatus = 'paytm_paid';
+        } else if (
+          nextStatus === 'completed' &&
+          !['payu_paid', 'paytm_paid', 'cash_collected', 'upi_paid'].includes(existing.paymentStatus)
+        ) {
+          nextPayStatus = 'payu_paid';
         } else if ((nextStatus === 'cancelled' || nextStatus === 'rejected') && !body.paymentStatus) {
           nextPayStatus = 'failed';
         }
@@ -8184,9 +8409,9 @@ export async function createExpressApp(options?: {
           .set({
             paymentMethod: nextMethod,
             amountPaise: calc.commissionableAmountPaise,
-            status: nextPayStatus === 'paytm_pending' ? 'pending' : nextPayStatus,
+            status: ['payu_pending', 'paytm_pending'].includes(nextPayStatus) ? 'pending' : nextPayStatus,
             collectedByDriver: false,
-            verifiedServerSide: nextPayStatus === 'paytm_paid',
+            verifiedServerSide: ['payu_paid', 'paytm_paid'].includes(nextPayStatus),
             updatedAt: new Date(),
           })
           .where(eq(payments.bookingId, bookingId));

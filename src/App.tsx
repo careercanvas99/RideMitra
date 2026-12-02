@@ -222,15 +222,6 @@ function AppShell({
                   Driver Dashboard
                 </button>
               </li>
-              <li>
-                <button
-                  type="button"
-                  onClick={() => navigate('admin-login')}
-                  className="text-sky-300 hover:text-white font-semibold cursor-pointer"
-                >
-                  Administrator Login
-                </button>
-              </li>
               {(isSuperAdmin || Boolean(adminUser)) && (
                 <li>
                   <button

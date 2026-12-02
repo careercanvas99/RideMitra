@@ -22,8 +22,8 @@ import {
   formatINR,
 } from '../lib/commission';
 import { AppPage, DriverAccountStatus, TripwisePaymentsResponse } from '../types/ridemitra';
-import { PaytmCheckoutModal, PaytmInitPayload } from '../components/PaytmCheckoutModal';
-import { formatPaytmStatusLabel, TripwisePaymentsView } from '../components/TripwisePaymentsView';
+import { PayUCheckoutModal, PayUInitPayload } from '../components/PaytmCheckoutModal';
+import { formatPayuStatusLabel, TripwisePaymentsView } from '../components/TripwisePaymentsView';
 
 interface DriverDashboardData {
   registered: boolean;
@@ -160,9 +160,9 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
     'all' | 'pending' | 'payment_verification' | 'paid' | 'reversed'
   >('all');
 
-  // Paytm PG Commission Settlement Modal State
-  const [paytmCommInit, setPaytmCommInit] = useState<PaytmInitPayload | null>(null);
-  const [initiatingPaytm, setInitiatingPaytm] = useState(false);
+  // PayU PG Commission Settlement Modal State
+  const [payuCommInit, setPayuCommInit] = useState<PayUInitPayload | null>(null);
+  const [initiatingPayu, setInitiatingPayu] = useState(false);
   const [receiptPreview, setReceiptPreview] = useState<{
     utrNumber: string;
     amountPaise: number;
@@ -215,7 +215,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
         <div className="bg-white rounded-2xl border border-slate-200 p-8 space-y-4">
           <h1 className="text-xl font-bold text-[#14213D]">Sign In Required</h1>
           <p className="text-sm text-slate-600">
-            Sign in to manage your published rides, tripwise Paytm payments, and 10% Commission Wallet.
+            Sign in to manage your published rides, tripwise PayU payments, and 10% Commission Wallet.
           </p>
           <button
             type="button"
@@ -270,19 +270,19 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
     (s) => s.status === 'payment_verification'
   );
 
-  const handlePayCommissionViaPaytm = async () => {
-    setInitiatingPaytm(true);
+  const handlePayCommissionViaPayu = async () => {
+    setInitiatingPayu(true);
     try {
-      const res = await authFetch('/api/payments/paytm/initiate', {
+      const res = await authFetch('/api/payments/payu/initiate', {
         method: 'POST',
         body: JSON.stringify({ purpose: 'driver_commission' }),
       });
       const d = await res.json();
       if (!res.ok) {
-        showToast(d.error || 'Could not initiate Paytm commission payment.', 'error');
+        showToast(d.error || 'Could not initiate PayU commission payment.', 'error');
         return;
       }
-      setPaytmCommInit({
+      setPayuCommInit({
         purpose: 'driver_commission',
         orderId: d.orderId,
         txnToken: d.txnToken,
@@ -293,11 +293,13 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
         amountPaise: d.amountPaise,
         amountInr: d.amountInr,
         rideCount: d.rideCount,
+        paymentUrl: d.paymentUrl,
+        oauthVerified: d.oauthVerified,
       });
     } catch {
-      showToast('Network error connecting to Paytm PG.', 'error');
+      showToast('Network error connecting to PayU PG.', 'error');
     } finally {
-      setInitiatingPaytm(false);
+      setInitiatingPayu(false);
     }
   };
 
@@ -414,14 +416,14 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
           {pendingPaise > 0 && !hasPendingSettlementSubmission && (
             <button
               type="button"
-              disabled={initiatingPaytm}
-              onClick={handlePayCommissionViaPaytm}
-              className="px-4 py-2 rounded-xl bg-[#002E6E] hover:bg-[#002354] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+              disabled={initiatingPayu}
+              onClick={handlePayCommissionViaPayu}
+              className="px-4 py-2 rounded-xl bg-[#0B7A53] hover:bg-[#096444] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
             >
-              <IndianRupee className="w-3.5 h-3.5 text-[#00BAF2]" />
-              {initiatingPaytm
-                ? 'Connecting Paytm...'
-                : `Pay Commission via Paytm PG (${formatINR(pendingPaise)})`}
+              <IndianRupee className="w-3.5 h-3.5 text-emerald-200" />
+              {initiatingPayu
+                ? 'Connecting PayU...'
+                : `Pay Commission via PayU PG (${formatINR(pendingPaise)})`}
             </button>
           )}
           <button
@@ -479,8 +481,8 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
               : 'text-slate-600 hover:text-[#14213D]'
           }`}
         >
-          <CreditCard className="w-3.5 h-3.5 text-[#00BAF2]" />
-          <span>Tripwise Paytm Payments ({tripwiseData?.summary.totalTrips ?? 0})</span>
+          <CreditCard className="w-3.5 h-3.5 text-[#20A66A]" />
+          <span>Tripwise PayU Payments ({tripwiseData?.summary.totalTrips ?? 0})</span>
         </button>
         <button
           type="button"
@@ -510,18 +512,18 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
                 {wallet?.restrictionReason || DRIVER_RESTRICTION_MESSAGE}
               </p>
               <p className="text-xs text-red-700">
-                Your profile, trip history, and earnings are completely safe. Settle your pending balance via Paytm PG to restore instant ride eligibility.
+                Your profile, trip history, and earnings are completely safe. Settle your pending balance via PayU PG to restore instant ride eligibility.
               </p>
             </div>
           </div>
           {pendingPaise > 0 && !hasPendingSettlementSubmission && (
             <button
               type="button"
-              disabled={initiatingPaytm}
-              onClick={handlePayCommissionViaPaytm}
+              disabled={initiatingPayu}
+              onClick={handlePayCommissionViaPayu}
               className="px-5 py-2.5 rounded-xl bg-red-700 hover:bg-red-800 text-white text-xs font-bold shrink-0 cursor-pointer"
             >
-              Pay {formatINR(pendingPaise)} via Paytm PG
+              Pay {formatINR(pendingPaise)} via PayU PG
             </button>
           )}
         </div>
@@ -553,11 +555,11 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
           {!hasPendingSettlementSubmission && (
             <button
               type="button"
-              disabled={initiatingPaytm}
-              onClick={handlePayCommissionViaPaytm}
-              className="px-4 py-2 rounded-xl bg-[#002E6E] text-white text-xs font-semibold shrink-0 cursor-pointer"
+              disabled={initiatingPayu}
+              onClick={handlePayCommissionViaPayu}
+              className="px-4 py-2 rounded-xl bg-[#0B7A53] text-white text-xs font-semibold shrink-0 cursor-pointer"
             >
-              Pay {formatINR(pendingPaise)} via Paytm PG
+              Pay {formatINR(pendingPaise)} via PayU PG
             </button>
           )}
         </div>
@@ -587,7 +589,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
               <div>
                 <h2 className="text-base font-bold text-[#14213D]">Driver Commission Wallet (90% / 10% Split)</h2>
                 <p className="text-xs text-slate-500">
-                  Track completed rides, Paytm PG collections, driver earnings, and instant Paytm PG commission settlements.
+                  Track completed rides, PayU PG collections, driver earnings, and instant PayU PG commission settlements.
                 </p>
               </div>
             </div>
@@ -604,37 +606,37 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
               {pendingPaise > 0 && !hasPendingSettlementSubmission && (
                 <button
                   type="button"
-                  disabled={initiatingPaytm}
-                  onClick={handlePayCommissionViaPaytm}
-                  className="px-3.5 py-2 rounded-xl bg-[#002E6E] hover:bg-[#002354] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  disabled={initiatingPayu}
+                  onClick={handlePayCommissionViaPayu}
+                  className="px-3.5 py-2 rounded-xl bg-[#0B7A53] hover:bg-[#096444] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                 >
-                  <CreditCard className="w-3.5 h-3.5 text-[#00BAF2]" />
-                  {initiatingPaytm ? 'Opening Paytm...' : 'Pay Commission via Paytm PG'}
+                  <CreditCard className="w-3.5 h-3.5 text-emerald-200" />
+                  {initiatingPayu ? 'Opening PayU...' : 'Pay Commission via PayU PG'}
                 </button>
               )}
             </div>
           </div>
 
           {pendingPaise > 0 && !hasPendingSettlementSubmission && (
-            <div className="rounded-xl border border-sky-200 bg-sky-50/70 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="space-y-0.5">
-                <div className="text-xs font-bold text-[#002E6E]">
+                <div className="text-xs font-bold text-[#0B7A53]">
                   Outstanding Platform Commission:{' '}
                   <span className="font-mono tabular-nums">{formatINR(pendingPaise)}</span> ({unpaidCount} unpaid ride
                   {unpaidCount === 1 ? '' : 's'})
                 </div>
                 <p className="text-xs text-slate-600">
-                  Settle directly using Paytm Payment Gateway (UPI, Paytm Wallet, Cards, NetBanking) for instant server-side verification and automatic eligibility restoration.
+                  Settle directly using PayU Payment Gateway (UPI, Wallets, Cards, NetBanking) for instant server-side verification and automatic eligibility restoration.
                 </p>
               </div>
               <button
                 type="button"
-                disabled={initiatingPaytm}
-                onClick={handlePayCommissionViaPaytm}
-                className="px-4 py-2 rounded-xl bg-[#002E6E] hover:bg-[#002354] text-white text-xs font-bold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+                disabled={initiatingPayu}
+                onClick={handlePayCommissionViaPayu}
+                className="px-4 py-2 rounded-xl bg-[#0B7A53] hover:bg-[#096444] text-white text-xs font-bold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
               >
-                <CreditCard className="w-3.5 h-3.5 text-[#00BAF2]" />
-                {initiatingPaytm ? 'Starting...' : `Pay ${formatINR(pendingPaise)} via Paytm PG`}
+                <CreditCard className="w-3.5 h-3.5 text-emerald-200" />
+                {initiatingPayu ? 'Starting...' : `Pay ${formatINR(pendingPaise)} via PayU PG`}
               </button>
             </div>
           )}
@@ -734,12 +736,12 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
                   <thead>
                     <tr className="border-b border-slate-200 text-slate-500">
                       <th className="py-2 pr-4">Ride / Corridor</th>
-                      <th className="py-2 pr-4">Passenger &amp; Paytm Status</th>
+                      <th className="py-2 pr-4">Passenger &amp; PayU Status</th>
                       <th className="py-2 pr-4 text-right">Trip Fare</th>
                       <th className="py-2 pr-4 text-right">Driver (90%)</th>
                       <th className="py-2 pr-4 text-right">Commission (10%)</th>
                       <th className="py-2 pr-4">Commission Status</th>
-                      <th className="py-2">Paytm Txn / Date</th>
+                      <th className="py-2">PayU Txn / Date</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
@@ -756,7 +758,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
                           <td className="py-2.5 pr-4">
                             <div className="font-medium text-[#14213D]">{t.passengerName}</div>
                             <div className="text-[11px] text-slate-500">
-                              {formatPaytmStatusLabel(t.bookingPaymentStatus)}
+                              {formatPayuStatusLabel(t.bookingPaymentStatus)}
                             </div>
                           </td>
                           <td className="py-2.5 pr-4 text-right font-mono tabular-nums">
@@ -807,13 +809,13 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
           {(walletData?.settlements.length ?? 0) > 0 && (
             <div className="space-y-2.5 pt-3 border-t border-slate-100">
               <h3 className="text-sm font-bold text-[#14213D]">
-                Paytm PG Commission Settlements ({walletData?.settlements.length})
+                PayU PG Commission Settlements ({walletData?.settlements.length})
               </h3>
               <div className="overflow-x-auto">
                 <table className="w-full text-xs text-left">
                   <thead>
                     <tr className="border-b border-slate-200 text-slate-500">
-                      <th className="py-2 pr-4">UTR / Paytm Txn</th>
+                      <th className="py-2 pr-4">UTR / PayU Txn</th>
                       <th className="py-2 pr-4 text-right">Amount</th>
                       <th className="py-2 pr-4">Rides</th>
                       <th className="py-2 pr-4">Status</th>
@@ -903,7 +905,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
                           month: 'short',
                         })}{' '}
                         · Booking: <span className="font-semibold capitalize">{br.bookingStatus}</span> ·{' '}
-                        <span className="font-semibold">{formatPaytmStatusLabel(br.paymentStatus)}</span> · Gross{' '}
+                        <span className="font-semibold">{formatPayuStatusLabel(br.paymentStatus)}</span> · Gross{' '}
                         <span className="font-mono font-semibold text-[#14213D]">
                           {formatINR(br.totalPayablePaise)}
                         </span>{' '}
@@ -1010,22 +1012,22 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
         </div>
       )}
 
-      {/* Paytm PG Commission Settlement Checkout Modal */}
-      {paytmCommInit && (
-        <PaytmCheckoutModal
-          initData={paytmCommInit}
+      {/* PayU PG Commission Settlement Checkout Modal */}
+      {payuCommInit && (
+        <PayUCheckoutModal
+          initData={payuCommInit}
           title="Settle Pending Platform Commission"
-          subtitle={`Covers ${paytmCommInit.rideCount || unpaidCount} unpaid completed ride(s)`}
-          onSuccess={async ({ paytmDetails }) => {
-            setPaytmCommInit(null);
+          subtitle={`Covers ${payuCommInit.rideCount || unpaidCount} unpaid completed ride(s)`}
+          onSuccess={async ({ payuDetails }) => {
+            setPayuCommInit(null);
             showToast(
-              `Commission settled via Paytm PG (Txn ${paytmDetails.txnId}). Driver account active!`,
+              `Commission settled via PayU PG (Txn ${payuDetails.txnId}). Driver account active!`,
               'success'
             );
             await Promise.all([loadDashboard(), refreshProfile()]);
           }}
           onClose={() => {
-            setPaytmCommInit(null);
+            setPayuCommInit(null);
           }}
         />
       )}
@@ -1036,7 +1038,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
           <div className="bg-white rounded-2xl border border-slate-200 w-full max-w-lg p-5 space-y-4">
             <div className="flex items-start justify-between">
               <div>
-                <h3 className="text-base font-bold text-[#14213D]">Paytm PG Settlement Receipt</h3>
+                <h3 className="text-base font-bold text-[#14213D]">PayU PG Settlement Receipt</h3>
                 <p className="text-xs font-mono text-slate-500">
                   UTR / Txn: {receiptPreview.utrNumber} · {formatINR(receiptPreview.amountPaise)}
                 </p>
@@ -1051,7 +1053,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
             </div>
             <img
               src={receiptPreview.screenshotDataUrl}
-              alt={`Paytm receipt ${receiptPreview.utrNumber}`}
+              alt={`PayU receipt ${receiptPreview.utrNumber}`}
               className="w-full rounded-xl border border-slate-200"
             />
             {receiptPreview.adminNotes && (

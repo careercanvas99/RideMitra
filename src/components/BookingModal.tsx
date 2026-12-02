@@ -5,10 +5,10 @@ import {
   ShieldCheck,
   X,
 } from 'lucide-react';
-import { AppPage, PaytmDetails, RideListing } from '../types/ridemitra';
+import { AppPage, PayuDetails, RideListing } from '../types/ridemitra';
 import { calculateTripCommission, CommissionType, formatINR } from '../lib/commission';
 import { useAuth } from '../context/AuthContext';
-import { PaytmCheckoutModal, PaytmInitPayload } from './PaytmCheckoutModal';
+import { PayUCheckoutModal, PayUInitPayload } from './PaytmCheckoutModal';
 
 interface BookingModalProps {
   ride: RideListing;
@@ -29,13 +29,13 @@ export function BookingModal({ ride, onClose, onSuccess, onNavigate }: BookingMo
   const [passengerName, setPassengerName] = useState(profile?.fullName || '');
   const [step, setStep] = useState<'review' | 'done'>('review');
   const [submitting, setSubmitting] = useState(false);
-  const [paytmInit, setPaytmInit] = useState<PaytmInitPayload | null>(null);
+  const [payuInit, setPayuInit] = useState<PayUInitPayload | null>(null);
   const [bookedSummary, setBookedSummary] = useState<{
     bookingId: string;
     bookingStatus: string;
     paymentStatus: string;
     totalPayablePaise: number;
-    paytmDetails: PaytmDetails;
+    payuDetails: PayuDetails;
   } | null>(null);
 
   const pickupOptions = [ride.originCity, ...ride.stops.map((s) => s.city)];
@@ -63,7 +63,7 @@ export function BookingModal({ ride, onClose, onSuccess, onNavigate }: BookingMo
     return calculateTripCommission(subtotalPaise);
   }, [ride, seatsBooked]);
 
-  const handleInitiatePaytmBooking = async (e: React.FormEvent) => {
+  const handleInitiatePayuBooking = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!profile) {
       onClose();
@@ -72,7 +72,7 @@ export function BookingModal({ ride, onClose, onSuccess, onNavigate }: BookingMo
     }
     setSubmitting(true);
     try {
-      const res = await authFetch('/api/payments/paytm/initiate', {
+      const res = await authFetch('/api/payments/payu/initiate', {
         method: 'POST',
         body: JSON.stringify({
           purpose: 'booking',
@@ -87,11 +87,11 @@ export function BookingModal({ ride, onClose, onSuccess, onNavigate }: BookingMo
       });
       const data = await res.json();
       if (!res.ok) {
-        showToast(data.error || 'Could not initiate Paytm PG payment.', 'error');
+        showToast(data.error || 'Could not initiate PayU PG payment.', 'error');
         return;
       }
 
-      setPaytmInit({
+      setPayuInit({
         purpose: 'booking',
         bookingId: data.bookingId,
         rideId: data.rideId,
@@ -103,40 +103,42 @@ export function BookingModal({ ride, onClose, onSuccess, onNavigate }: BookingMo
         mode: data.mode,
         amountPaise: data.amountPaise,
         amountInr: data.amountInr,
+        paymentUrl: data.paymentUrl,
+        oauthVerified: data.oauthVerified,
       });
     } catch {
-      showToast('Network error while connecting to Paytm PG.', 'error');
+      showToast('Network error while connecting to PayU PG.', 'error');
     } finally {
       setSubmitting(false);
     }
   };
 
-  if (paytmInit) {
+  if (payuInit) {
     return (
-      <PaytmCheckoutModal
-        initData={paytmInit}
+      <PayUCheckoutModal
+        initData={payuInit}
         title={`${ride.originCity} to ${ride.destinationCity}`}
         subtitle={`${seatsBooked} seat(s) · Driver: ${ride.driver.fullName}`}
-        onSuccess={({ paytmDetails, booking }) => {
-          setPaytmInit(null);
+        onSuccess={({ payuDetails, booking }) => {
+          setPayuInit(null);
           setBookedSummary({
-            bookingId: booking?.id || paytmInit.bookingId || '',
+            bookingId: booking?.id || payuInit.bookingId || '',
             bookingStatus: booking?.bookingStatus || (ride.instantBook ? 'confirmed' : 'requested'),
-            paymentStatus: booking?.paymentStatus || 'paytm_paid',
-            totalPayablePaise: booking?.totalPayablePaise ?? paytmInit.amountPaise,
-            paytmDetails,
+            paymentStatus: booking?.paymentStatus || 'payu_paid',
+            totalPayablePaise: booking?.totalPayablePaise ?? payuInit.amountPaise,
+            payuDetails,
           });
           setStep('done');
           showToast(
             ride.instantBook
-              ? 'Paytm payment verified & seat confirmed!'
-              : 'Paytm payment verified & booking request sent!',
+              ? 'PayU payment verified & seat confirmed!'
+              : 'PayU payment verified & booking request sent!',
             'success'
           );
           onSuccess();
         }}
         onClose={() => {
-          setPaytmInit(null);
+          setPayuInit(null);
           onSuccess();
         }}
       />
@@ -170,7 +172,7 @@ export function BookingModal({ ride, onClose, onSuccess, onNavigate }: BookingMo
         </div>
 
         {step === 'review' && (
-          <form onSubmit={handleInitiatePaytmBooking} className="p-6 space-y-5">
+          <form onSubmit={handleInitiatePayuBooking} className="p-6 space-y-5">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
                 <label className="block text-xs font-semibold text-slate-600 mb-1.5">
@@ -261,26 +263,26 @@ export function BookingModal({ ride, onClose, onSuccess, onNavigate }: BookingMo
                 </span>
               </div>
               <div className="pt-2 border-t border-slate-200 flex justify-between font-bold text-[#14213D] text-base">
-                <span>Payable via Paytm PG</span>
+                <span>Payable via PayU PG</span>
                 <span className="font-mono tabular-nums text-[#20A66A]">
                   {formatINR(preview.commissionableAmountPaise)}
                 </span>
               </div>
             </div>
 
-            {/* Paytm Payment Gateway Only Box */}
-            <div className="rounded-xl border border-sky-200 bg-sky-50/60 p-3.5 space-y-1.5">
+            {/* PayU Payment Gateway Only Box */}
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 p-3.5 space-y-1.5">
               <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2 text-xs font-bold text-[#002E6E]">
-                  <CreditCard className="w-4 h-4 text-[#00BAF2]" />
-                  <span>Paytm Payment Gateway (Exclusive)</span>
+                <div className="flex items-center gap-2 text-xs font-bold text-[#14213D]">
+                  <CreditCard className="w-4 h-4 text-[#20A66A]" />
+                  <span>PayU Payment Gateway</span>
                 </div>
                 <span className="text-[11px] font-semibold text-[#20A66A]">UPI · Wallet · Cards · NetBanking</span>
               </div>
               <p className="text-[11px] text-slate-600 flex items-center gap-1.5">
                 <ShieldCheck className="w-3.5 h-3.5 text-[#20A66A] shrink-0" />
                 <span>
-                  All bookings are paid online through Paytm PG and recorded tripwise with Order ID, Txn ID &amp; Bank UTR.
+                  All bookings are paid online through PayU PG and recorded tripwise with Order ID, Txn ID &amp; Bank UTR.
                 </span>
               </p>
             </div>
@@ -288,7 +290,7 @@ export function BookingModal({ ride, onClose, onSuccess, onNavigate }: BookingMo
             {!profile ? (
               <div className="space-y-2.5">
                 <p className="text-xs text-slate-600 text-center">
-                  Sign in with your verified email account to complete your booking via Paytm PG.
+                  Sign in with your verified email account to complete your booking via PayU PG.
                 </p>
                 <button
                   type="button"
@@ -305,11 +307,11 @@ export function BookingModal({ ride, onClose, onSuccess, onNavigate }: BookingMo
               <button
                 type="submit"
                 disabled={submitting}
-                className="w-full h-12 rounded-xl bg-[#002E6E] hover:bg-[#002354] text-white font-bold text-sm transition-colors cursor-pointer disabled:opacity-60"
+                className="w-full h-12 rounded-xl bg-[#20A66A] hover:bg-[#198e59] text-white font-bold text-sm transition-colors cursor-pointer disabled:opacity-60"
               >
                 {submitting
-                  ? 'Initiating Paytm PG Order...'
-                  : `Pay ${formatINR(preview.commissionableAmountPaise)} via Paytm PG`}
+                  ? 'Initiating PayU PG Order...'
+                  : `Pay ${formatINR(preview.commissionableAmountPaise)} via PayU PG`}
               </button>
             )}
           </form>
@@ -321,8 +323,8 @@ export function BookingModal({ ride, onClose, onSuccess, onNavigate }: BookingMo
               <CheckCircle2 className="w-12 h-12 text-[#20A66A] mx-auto" />
               <h3 className="text-lg font-bold text-[#14213D]">
                 {bookedSummary.bookingStatus === 'confirmed'
-                  ? 'Seat Confirmed · Paytm PG Paid'
-                  : 'Booking Request Sent · Paytm PG Paid'}
+                  ? 'Seat Confirmed · PayU PG Paid'
+                  : 'Booking Request Sent · PayU PG Paid'}
               </h3>
               <p className="text-xs text-slate-600">
                 {seatsBooked} seat(s) reserved on {ride.originCity} to {ride.destinationCity} with{' '}
@@ -338,33 +340,33 @@ export function BookingModal({ ride, onClose, onSuccess, onNavigate }: BookingMo
                 </span>
               </div>
               <div className="px-3.5 py-2 flex justify-between">
-                <span className="text-slate-500">Paytm Order ID</span>
+                <span className="text-slate-500">PayU Order ID</span>
                 <span className="font-mono font-semibold text-[#14213D]">
-                  {bookedSummary.paytmDetails.orderId}
+                  {bookedSummary.payuDetails.orderId}
                 </span>
               </div>
               <div className="px-3.5 py-2 flex justify-between">
-                <span className="text-slate-500">Paytm Txn ID</span>
+                <span className="text-slate-500">PayU Txn ID</span>
                 <span className="font-mono font-semibold text-[#14213D]">
-                  {bookedSummary.paytmDetails.txnId}
+                  {bookedSummary.payuDetails.txnId}
                 </span>
               </div>
               <div className="px-3.5 py-2 flex justify-between">
                 <span className="text-slate-500">Bank Txn / UTR</span>
                 <span className="font-mono font-semibold text-[#14213D]">
-                  {bookedSummary.paytmDetails.bankTxnId || '—'}
+                  {bookedSummary.payuDetails.bankTxnId || '—'}
                 </span>
               </div>
               <div className="px-3.5 py-2 flex justify-between">
                 <span className="text-slate-500">Payment Mode / Gateway</span>
                 <span className="font-semibold text-[#14213D]">
-                  {bookedSummary.paytmDetails.paymentMode} ({bookedSummary.paytmDetails.gatewayName})
+                  {bookedSummary.payuDetails.paymentMode} ({bookedSummary.payuDetails.gatewayName})
                 </span>
               </div>
               <div className="px-3.5 py-2 flex justify-between">
                 <span className="text-slate-500">Status</span>
                 <span className="font-semibold text-[#20A66A]">
-                  {bookedSummary.paytmDetails.respCode} · {bookedSummary.paytmDetails.respMsg}
+                  {bookedSummary.payuDetails.respCode} · {bookedSummary.payuDetails.respMsg}
                 </span>
               </div>
             </div>
@@ -382,4 +384,3 @@ export function BookingModal({ ride, onClose, onSuccess, onNavigate }: BookingMo
     </div>
   );
 }
-

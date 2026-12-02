@@ -31,7 +31,7 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { calculateTripCommission, CommissionType, formatINR } from '../lib/commission';
 import { AppPage, TripwisePaymentsResponse } from '../types/ridemitra';
-import { TripwisePaymentsView, formatPaytmStatusLabel } from '../components/TripwisePaymentsView';
+import { TripwisePaymentsView, formatPayuStatusLabel } from '../components/TripwisePaymentsView';
 import { ComplianceKycPanel } from '../components/ComplianceKycPanel';
 import { TeamRolesPanel } from '../components/TeamRolesPanel';
 
@@ -185,7 +185,7 @@ export function AdminDashboard({
   const [auditLogs, setAuditLogs] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
 
-  // Filters for Tripwise Paytm Payments
+  // Filters for Tripwise PayU Payments
   const [tripwiseSearch, setTripwiseSearch] = useState('');
   const [tripwiseStatusFilter, setTripwiseStatusFilter] = useState('all');
 
@@ -428,10 +428,10 @@ export function AdminDashboard({
           <div className="flex items-center justify-center gap-3">
             <button
               type="button"
-              onClick={() => onNavigate('admin-login')}
+              onClick={() => onNavigate('login')}
               className="px-5 py-2.5 rounded-xl bg-blue-600 text-white text-sm font-semibold cursor-pointer"
             >
-              Administrator Login
+              Sign In
             </button>
             <button
               type="button"
@@ -462,7 +462,7 @@ export function AdminDashboard({
     { id: 'team-roles', label: 'Team Roles & Staff', group: 'Compliance & Access', permission: 'team_roles', icon: KeyRound },
     { id: 'drivers', label: 'Drivers & Verification', group: 'Operations', permission: 'drivers', icon: UserCheck },
     { id: 'rides', label: 'Ride Management', group: 'Operations', permission: 'rides', icon: Car },
-    { id: 'bookings', label: 'Bookings & Paytm', group: 'Operations', permission: 'bookings', icon: ClipboardList },
+    { id: 'bookings', label: 'Bookings & PayU', group: 'Operations', permission: 'bookings', icon: ClipboardList },
     { id: 'passengers', label: 'Passengers', group: 'Operations', permission: 'passengers', icon: Users },
     { id: 'tripwise-payments', label: 'Tripwise Payments', group: 'Finance', permission: 'tripwise_payments', icon: IndianRupee },
     {
@@ -1069,9 +1069,9 @@ export function AdminDashboard({
       pickupStop: b.pickupStop || '',
       dropoffStop: b.dropoffStop || '',
       seatsBooked: b.seatsBooked || 1,
-      paymentMethod: b.paymentMethod || 'paytm',
+      paymentMethod: b.paymentMethod || 'payu',
       bookingStatus: b.bookingStatus || 'requested',
-      paymentStatus: b.paymentStatus || 'paytm_pending',
+      paymentStatus: b.paymentStatus || 'payu_pending',
       cancellationReason: b.cancellationReason || '',
     });
   };
@@ -1386,7 +1386,7 @@ export function AdminDashboard({
                 </span>
               </div>
               <p className="text-xs text-slate-500 mt-0.5">
-                Full Application Control · Identity KYC, Team Roles, Rides, Bookings, Paytm Payments &amp; Audit · INR (₹)
+                Full Application Control · Identity KYC, Team Roles, Rides, Bookings, PayU Payments &amp; Audit · INR (₹)
               </p>
             </div>
           </div>
@@ -1522,7 +1522,7 @@ export function AdminDashboard({
           </div>
         )}
 
-        {/* TAB: TRIPWISE PAYTM PAYMENTS */}
+        {/* TAB: TRIPWISE PAYU PAYMENTS */}
         {effectiveActiveTab === 'tripwise-payments' && (
           <TripwisePaymentsView
             role="admin"
@@ -1792,7 +1792,7 @@ export function AdminDashboard({
                     { label: 'Generated', val: formatINR(commMgmt.summary.totalGeneratedPaise), mono: true },
                     { label: 'Collected', val: formatINR(commMgmt.summary.totalCollectedPaise), mono: true },
                     { label: 'Pending Dues', val: formatINR(commMgmt.summary.totalPendingPaise), mono: true },
-                    { label: 'Paytm Paid Rides', val: commMgmt.summary.cashPaidRidesCount },
+                    { label: 'PayU Paid Rides', val: commMgmt.summary.cashPaidRidesCount },
                     { label: 'Verify Queue', val: commMgmt.summary.pendingVerificationCount },
                     { label: 'Active Drivers', val: commMgmt.summary.activeDriversCount },
                     { label: 'With Pending Dues', val: commMgmt.summary.pendingCommissionDriversCount },
@@ -2620,14 +2620,14 @@ export function AdminDashboard({
           </div>
         )}
 
-        {/* TAB: BOOKINGS & PAYTM PAYMENTS */}
+        {/* TAB: BOOKINGS & PAYU PAYMENTS */}
         {(effectiveActiveTab === 'bookings' || effectiveActiveTab === 'reports') && (
           <div className="space-y-6">
             {effectiveActiveTab === 'reports' && commMgmt && (
               <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3 overflow-x-auto">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="text-sm font-bold text-[#14213D]">
-                    Paytm &amp; Trip Payment Records ({commMgmt.cashRides.length})
+                    PayU &amp; Trip Payment Records ({commMgmt.cashRides.length})
                   </h3>
                   <button
                     type="button"
@@ -2665,7 +2665,7 @@ export function AdminDashboard({
                           {formatINR(cr.adminCommissionPaise)}
                         </td>
                         <td className="py-2.5 capitalize font-semibold">
-                          {formatPaytmStatusLabel(cr.paymentStatus)} ({cr.bookingStatus})
+                          {formatPayuStatusLabel(cr.paymentStatus)} ({cr.bookingStatus})
                         </td>
                       </tr>
                     ))}
@@ -2736,7 +2736,7 @@ export function AdminDashboard({
                         </td>
                         <td className="py-2.5 pr-4 text-right font-mono tabular-nums">{formatINR(b.driverNetPaise)}</td>
                         <td className="py-2.5 pr-4 capitalize">
-                          <span className="font-semibold">{b.bookingStatus}</span> · {formatPaytmStatusLabel(b.paymentStatus || '')}
+                          <span className="font-semibold">{b.bookingStatus}</span> · {formatPayuStatusLabel(b.paymentStatus || '')}
                         </td>
                         <td className="py-2.5 text-right space-x-1.5 whitespace-nowrap">
                           <button
@@ -3129,7 +3129,7 @@ export function AdminDashboard({
               <div className="rounded-xl bg-slate-50 border border-slate-200 p-3.5 text-xs text-slate-600 space-y-1.5">
                 <div className="font-semibold text-[#14213D]">Automated Email Triggers Active:</div>
                 <ul className="list-disc pl-4 space-y-1">
-                  <li>Rider Trip Details &amp; Paytm Receipt on Booking / Confirmation / Cancellation</li>
+                  <li>Rider Trip Details &amp; PayU Receipt on Booking / Confirmation / Cancellation</li>
                   <li>Driver Offer-a-Ride Confirmation &amp; Booking Alerts</li>
                   <li>Welcome &amp; Security Password Reset Emails</li>
                 </ul>
@@ -3197,11 +3197,11 @@ export function AdminDashboard({
               </div>
               <div className="py-3 flex justify-between">
                 <span className="text-slate-600">Payment Gateway Mode</span>
-                <span className="font-semibold text-[#20A66A]">Paytm Payment Gateway (Exclusive) + Checksum Verification</span>
+                <span className="font-semibold text-[#20A66A]">PayU Payment Gateway (OAuth2 + OneAPI)</span>
               </div>
               <div className="py-3 flex justify-between">
                 <span className="text-slate-600">Driver Commission Settlement</span>
-                <span className="font-semibold text-[#20A66A]">Instant Paytm PG Settlement (or Admin Review Fallback)</span>
+                <span className="font-semibold text-[#20A66A]">Instant PayU PG Settlement (or Admin Review Fallback)</span>
               </div>
               <div className="py-3 flex justify-between">
                 <span className="text-slate-600">PostgreSQL Overbooking &amp; Settlement Lock</span>
@@ -4365,7 +4365,8 @@ export function AdminDashboard({
                   onChange={(e) => setEditBookingModal({ ...editBookingModal, paymentMethod: e.target.value })}
                   className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-sm"
                 >
-                  <option value="paytm">Paytm PG</option>
+                  <option value="payu">PayU PG</option>
+                  <option value="paytm">Legacy Paytm PG</option>
                   <option value="cash">Cash</option>
                   <option value="upi">Direct UPI</option>
                 </select>
@@ -4392,8 +4393,10 @@ export function AdminDashboard({
                   onChange={(e) => setEditBookingModal({ ...editBookingModal, paymentStatus: e.target.value })}
                   className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-sm"
                 >
-                  <option value="paytm_pending">Paytm PG Pending</option>
-                  <option value="paytm_paid">Paytm PG Paid</option>
+                  <option value="payu_pending">PayU PG Pending</option>
+                  <option value="payu_paid">PayU PG Paid</option>
+                  <option value="paytm_pending">Legacy Paytm PG Pending</option>
+                  <option value="paytm_paid">Legacy Paytm PG Paid</option>
                   <option value="cash_pending">Cash Pending</option>
                   <option value="cash_collected">Cash Collected</option>
                   <option value="upi_pending">UPI Pending</option>

@@ -293,7 +293,7 @@ export function ComplianceAdminPage({
             onClick={() => onNavigate('login')}
             className="text-blue-600 hover:text-blue-700 font-semibold cursor-pointer"
           >
-            Return to User Login
+            Return to Sign In
           </button>
         </div>
       </div>

@@ -1,8 +1,9 @@
-import React, { useEffect, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Building2,
   CheckCircle2,
   CreditCard,
+  ExternalLink,
   Lock,
   ShieldAlert,
   ShieldCheck,
@@ -12,55 +13,48 @@ import {
 } from 'lucide-react';
 import { formatINR } from '../lib/commission';
 import { useAuth } from '../context/AuthContext';
-import { PaytmDetails } from '../types/ridemitra';
+import { PayuDetails } from '../types/ridemitra';
 
-export interface PaytmInitPayload {
+export interface PayUInitPayload {
   purpose: 'booking' | 'driver_commission';
   bookingId?: string;
   rideId?: string;
   orderId: string;
   txnToken: string;
   mid: string;
-  env: 'staging' | 'production';
+  env: 'uat' | 'production' | 'staging';
   host: string;
   mode: 'live' | 'sandbox';
   amountPaise: number;
   amountInr: string;
   rideCount?: number;
+  paymentUrl?: string;
+  oauthVerified?: boolean;
 }
 
-interface PaytmCheckoutModalProps {
-  initData: PaytmInitPayload;
+export type PaytmInitPayload = PayUInitPayload;
+
+interface PayUCheckoutModalProps {
+  initData: PayUInitPayload;
   title: string;
   subtitle?: string;
-  onSuccess: (result: { paytmDetails: PaytmDetails; booking?: any; payment?: any }) => void;
+  onSuccess: (result: { payuDetails: PayuDetails; booking?: any; payment?: any }) => void;
   onClose: (reason?: 'cancelled' | 'failed') => void;
 }
 
-declare global {
-  interface Window {
-    Paytm?: {
-      CheckoutJS?: {
-        init: (config: Record<string, unknown>) => Promise<void>;
-        invoke: () => void;
-      };
-    };
-  }
-}
-
-const PAYTM_MODES = [
+const PAYU_MODES = [
   {
     id: 'UPI',
-    label: 'Paytm UPI',
-    sub: 'GPay, PhonePe, Paytm UPI ID',
-    placeholder: 'e.g. passenger@paytm',
+    label: 'UPI / QR',
+    sub: 'GPay, PhonePe, BHIM, Paytm UPI',
+    placeholder: 'e.g. passenger@upi',
     icon: Smartphone,
   },
   {
-    id: 'PAYTM_WALLET',
-    label: 'Paytm Wallet / Postpaid',
-    sub: 'Instant balance debit',
-    placeholder: 'Registered Paytm Mobile (+91)',
+    id: 'WALLET',
+    label: 'Wallets',
+    sub: 'PayU Money, Amazon Pay, Mobikwik',
+    placeholder: 'Registered Wallet Mobile (+91)',
     icon: Wallet,
   },
   {
@@ -79,25 +73,42 @@ const PAYTM_MODES = [
   },
 ] as const;
 
-export function PaytmCheckoutModal({
+function sanitizeSafeHttpsUrl(raw?: string): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol === 'https:') {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function PayUCheckoutModal({
   initData,
   title,
   subtitle,
   onSuccess,
   onClose,
-}: PaytmCheckoutModalProps) {
+}: PayUCheckoutModalProps) {
   const { authFetch, showToast } = useAuth();
   const [selectedMode, setSelectedMode] = useState<string>('UPI');
   const [payerInfo, setPayerInfo] = useState('');
   const [processing, setProcessing] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
-  const [liveSdkReady, setLiveSdkReady] = useState(false);
+
+  const safePaymentUrl = useMemo(
+    () => sanitizeSafeHttpsUrl(initData.paymentUrl),
+    [initData.paymentUrl]
+  );
 
   const verifyWithServer = async (simulateOutcome: 'success' | 'failed' = 'success') => {
     setProcessing(true);
     setErrorMsg('');
     try {
-      const res = await authFetch('/api/payments/paytm/verify', {
+      const res = await authFetch('/api/payments/payu/verify', {
         method: 'POST',
         body: JSON.stringify({
           purpose: initData.purpose,
@@ -111,82 +122,27 @@ export function PaytmCheckoutModal({
       });
       const data = await res.json();
       if (!res.ok || !data.verified) {
-        const msg = data.error || 'Paytm PG transaction declined.';
+        const msg = data.error || 'PayU PG transaction was not completed.';
         setErrorMsg(msg);
         showToast(msg, 'error');
         return;
       }
       onSuccess({
-        paytmDetails: data.paytmDetails,
+        payuDetails: data.payuDetails,
         booking: data.booking,
         payment: data.payment,
       });
     } catch {
-      setErrorMsg('Network error verifying Paytm PG transaction.');
+      setErrorMsg('Network error verifying PayU PG transaction.');
     } finally {
       setProcessing(false);
     }
   };
 
-  useEffect(() => {
-    if (initData.mode !== 'live') return;
-    const scriptId = 'paytm-checkoutjs-sdk';
-    const invokeCheckout = () => {
-      if (!window.Paytm?.CheckoutJS) return;
-      const config = {
-        root: '',
-        flow: 'DEFAULT',
-        data: {
-          orderId: initData.orderId,
-          token: initData.txnToken,
-          tokenType: 'TXN_TOKEN',
-          amount: initData.amountInr,
-        },
-        handler: {
-          notifyMerchant: (eventName: string, eventData: unknown) => {
-            if (eventName === 'APP_CLOSED') {
-              onClose('cancelled');
-            } else if (eventName === 'TRANSACTION_STATUS' || eventData) {
-              void verifyWithServer('success');
-            }
-          },
-          transactionStatus: () => {
-            void verifyWithServer('success');
-          },
-        },
-      };
-      window.Paytm.CheckoutJS.init(config)
-        .then(() => {
-          setLiveSdkReady(true);
-          window.Paytm?.CheckoutJS?.invoke();
-        })
-        .catch(() => {
-          setErrorMsg('Could not launch Paytm CheckoutJS popup. Verify merchant settings.');
-        });
-    };
-
-    const existing = document.getElementById(scriptId) as HTMLScriptElement | null;
-    if (existing && window.Paytm?.CheckoutJS) {
-      invokeCheckout();
-      return;
-    }
-
-    const script = document.createElement('script');
-    script.id = scriptId;
-    script.src = `${initData.host}/merchantpgpui/checkoutjs/merchants/${encodeURIComponent(
-      initData.mid
-    )}.js`;
-    script.crossOrigin = 'anonymous';
-    script.onload = invokeCheckout;
-    script.onerror = () => setErrorMsg('Unable to load Paytm CheckoutJS SDK from gateway.');
-    document.body.appendChild(script);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [initData.orderId]);
-
   const handleClose = async () => {
     if (initData.purpose === 'booking' && initData.bookingId) {
       try {
-        await authFetch('/api/payments/paytm/cancel', {
+        await authFetch('/api/payments/payu/cancel', {
           method: 'POST',
           body: JSON.stringify({ bookingId: initData.bookingId }),
         });
@@ -197,17 +153,17 @@ export function PaytmCheckoutModal({
     onClose('cancelled');
   };
 
-  const activeInstrument = PAYTM_MODES.find((m) => m.id === selectedMode) || PAYTM_MODES[0];
+  const activeInstrument = PAYU_MODES.find((m) => m.id === selectedMode) || PAYU_MODES[0];
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
       <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-md overflow-hidden my-auto">
-        {/* Paytm Branded Top Header */}
-        <div className="bg-[#002E6E] text-white px-5 py-4 flex items-start justify-between gap-3">
+        {/* PayU Branded Top Header */}
+        <div className="bg-[#14213D] text-white px-5 py-4 flex items-start justify-between gap-3">
           <div className="space-y-1">
             <div className="flex items-center gap-2">
-              <span className="font-extrabold tracking-tight text-base text-white">Paytm</span>
-              <span className="text-[11px] font-semibold text-[#00BAF2] uppercase tracking-wider">
+              <span className="font-extrabold tracking-tight text-base text-white">PayU</span>
+              <span className="text-[11px] font-semibold text-[#20A66A] uppercase tracking-wider">
                 Payment Gateway
               </span>
             </div>
@@ -218,7 +174,7 @@ export function PaytmCheckoutModal({
             type="button"
             disabled={processing}
             onClick={handleClose}
-            aria-label="Cancel Paytm payment"
+            aria-label="Cancel PayU payment"
             className="p-1.5 rounded-lg text-slate-200 hover:bg-white/10 hover:text-white cursor-pointer"
           >
             <X className="w-5 h-5" />
@@ -242,36 +198,59 @@ export function PaytmCheckoutModal({
         <div className="p-5 space-y-4">
           <div className="flex items-center justify-between text-[11px] text-slate-500 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2">
             <span>Merchant: RideMitra Mobility India</span>
-            <span className="font-mono font-semibold text-[#002E6E]">
-              {initData.mode === 'live' ? `LIVE · ${initData.mid}` : 'PAYTM PG SANDBOX'}
+            <span className="font-mono font-semibold text-[#14213D]">
+              {initData.mode === 'live'
+                ? `LIVE · ${initData.oauthVerified ? 'OAuth2 Verified' : initData.mid}`
+                : 'PAYU PG SANDBOX'}
             </span>
           </div>
 
-          {initData.mode === 'live' ? (
-            <div className="py-6 text-center space-y-3">
-              <Lock className="w-8 h-8 text-[#00BAF2] mx-auto" />
+          {initData.mode === 'live' && safePaymentUrl ? (
+            <div className="py-4 text-center space-y-3">
+              <Lock className="w-8 h-8 text-[#20A66A] mx-auto" />
               <p className="text-xs text-slate-600">
-                {liveSdkReady
-                  ? 'Complete your payment inside the Paytm CheckoutJS window.'
-                  : 'Initializing secure Paytm Payment Gateway session...'}
+                Your PayU OneAPI payment link is ready. Complete payment on PayU and then verify the transaction status here.
               </p>
+              <a
+                href={safePaymentUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="w-full h-11 rounded-xl bg-[#20A66A] hover:bg-[#198e59] text-white text-xs font-bold inline-flex items-center justify-center gap-2 transition-colors"
+              >
+                <span>Open PayU Payment Link</span>
+                <ExternalLink className="w-4 h-4" />
+              </a>
+              {errorMsg && (
+                <div className="rounded-xl border border-red-200 bg-red-50 p-3 text-xs text-red-800 flex items-start gap-2 text-left">
+                  <ShieldAlert className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                  <span>{errorMsg}</span>
+                </div>
+              )}
               <button
                 type="button"
                 disabled={processing}
                 onClick={() => verifyWithServer('success')}
-                className="w-full h-11 rounded-xl bg-[#002E6E] hover:bg-[#002354] text-white text-xs font-bold cursor-pointer"
+                className="w-full h-11 rounded-xl bg-[#14213D] hover:bg-[#1e2f54] text-white text-xs font-bold cursor-pointer disabled:opacity-60"
               >
-                {processing ? 'Verifying Transaction Status...' : 'Verify Payment Status with Server'}
+                {processing ? 'Verifying with PayU OneAPI...' : 'Verify Payment Status with PayU'}
+              </button>
+              <button
+                type="button"
+                disabled={processing}
+                onClick={handleClose}
+                className="text-[11px] text-slate-500 hover:text-[#14213D] font-semibold cursor-pointer"
+              >
+                Cancel Payment
               </button>
             </div>
           ) : (
             <>
               <div className="space-y-2">
                 <div className="text-xs font-semibold text-slate-600">
-                  Select Paytm PG Instrument
+                  Select PayU PG Instrument
                 </div>
                 <div className="grid grid-cols-2 gap-2">
-                  {PAYTM_MODES.map((m) => {
+                  {PAYU_MODES.map((m) => {
                     const Icon = m.icon;
                     const active = selectedMode === m.id;
                     return (
@@ -281,12 +260,12 @@ export function PaytmCheckoutModal({
                         onClick={() => setSelectedMode(m.id)}
                         className={`p-3 rounded-xl border text-left transition-colors cursor-pointer space-y-1 ${
                           active
-                            ? 'border-[#00BAF2] bg-sky-50/60'
+                            ? 'border-[#20A66A] bg-emerald-50/60'
                             : 'border-slate-200 hover:bg-slate-50'
                         }`}
                       >
                         <div className="flex items-center gap-1.5 text-xs font-bold text-[#14213D]">
-                          <Icon className="w-4 h-4 text-[#002E6E]" />
+                          <Icon className="w-4 h-4 text-[#20A66A]" />
                           <span>{m.label}</span>
                         </div>
                         <div className="text-[11px] text-slate-500 truncate">{m.sub}</div>
@@ -321,11 +300,11 @@ export function PaytmCheckoutModal({
                   type="button"
                   disabled={processing}
                   onClick={() => verifyWithServer('success')}
-                  className="w-full h-11 rounded-xl bg-[#00BAF2] hover:bg-[#00a6d9] disabled:opacity-60 text-[#002E6E] font-extrabold text-sm cursor-pointer transition-colors"
+                  className="w-full h-11 rounded-xl bg-[#20A66A] hover:bg-[#198e59] disabled:opacity-60 text-white font-extrabold text-sm cursor-pointer transition-colors"
                 >
                   {processing
-                    ? 'Verifying Paytm Checksum...'
-                    : `Pay ${formatINR(initData.amountPaise)} via Paytm PG`}
+                    ? 'Verifying PayU Payment...'
+                    : `Pay ${formatINR(initData.amountPaise)} via PayU PG`}
                 </button>
                 <div className="flex items-center justify-between gap-2">
                   <button
@@ -351,7 +330,7 @@ export function PaytmCheckoutModal({
 
           <div className="pt-2 border-t border-slate-100 flex items-center gap-1.5 text-[11px] text-slate-500">
             <ShieldCheck className="w-3.5 h-3.5 text-[#20A66A] shrink-0" />
-            <span>AES-128-CBC + SHA-256 checksum &amp; server-side Paytm PG verification</span>
+            <span>OAuth2 &amp; HMAC-SHA256 server-side PayU PG verification</span>
           </div>
         </div>
       </div>
@@ -359,7 +338,9 @@ export function PaytmCheckoutModal({
   );
 }
 
-export function PaytmReceiptModal({
+export const PaytmCheckoutModal = PayUCheckoutModal;
+
+export function PayUReceiptModal({
   title,
   routeLabel,
   passengerName,
@@ -367,6 +348,7 @@ export function PaytmReceiptModal({
   driverNetPaise,
   adminCommissionPaise,
   paymentStatus,
+  payuDetails,
   paytmDetails,
   onClose,
 }: {
@@ -377,17 +359,32 @@ export function PaytmReceiptModal({
   driverNetPaise: number;
   adminCommissionPaise: number;
   paymentStatus: string;
-  paytmDetails: PaytmDetails;
+  payuDetails?: PayuDetails;
+  paytmDetails?: PayuDetails;
   onClose: () => void;
 }) {
+  const details = payuDetails || paytmDetails || {
+    orderId: '—',
+    txnId: '—',
+    bankTxnId: '—',
+    paymentMode: 'UPI',
+    gatewayName: 'PAYU_PG',
+    respCode: '00',
+    respMsg: 'Success',
+    txnDate: '',
+    mid: 'RM_PAYU_SANDBOX',
+    checksumVerified: true,
+    mode: 'sandbox',
+  };
+
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
       <div className="bg-white rounded-2xl border border-slate-200 shadow-xl w-full max-w-md overflow-hidden my-auto">
-        <div className="bg-[#002E6E] text-white px-5 py-4 flex items-center justify-between">
+        <div className="bg-[#14213D] text-white px-5 py-4 flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <CheckCircle2 className="w-5 h-5 text-[#00BAF2]" />
+            <CheckCircle2 className="w-5 h-5 text-[#20A66A]" />
             <div>
-              <h3 className="text-sm font-bold">{title || 'Paytm PG Transaction Receipt'}</h3>
+              <h3 className="text-sm font-bold">{title || 'PayU PG Transaction Receipt'}</h3>
               <p className="text-[11px] text-slate-200">{routeLabel}</p>
             </div>
           </div>
@@ -403,34 +400,34 @@ export function PaytmReceiptModal({
         <div className="p-5 space-y-4 text-xs">
           <div className="rounded-xl bg-[#F8FAFC] border border-slate-200 p-4 flex items-center justify-between">
             <div>
-              <div className="text-slate-500">Total Paid via Paytm PG</div>
+              <div className="text-slate-500">Total Paid via PayU PG</div>
               <div className="text-2xl font-extrabold font-mono tabular-nums text-[#20A66A]">
                 {formatINR(amountPaise)}
               </div>
             </div>
             <div className="text-right">
               <div className="font-bold text-[#14213D] uppercase">{paymentStatus.replace('_', ' ')}</div>
-              <div className="text-[11px] text-slate-500">{paytmDetails.paymentMode}</div>
+              <div className="text-[11px] text-slate-500">{details.paymentMode}</div>
             </div>
           </div>
 
           <div className="rounded-xl border border-slate-200 divide-y divide-slate-100">
             {[
               { label: 'Passenger', value: passengerName },
-              { label: 'Paytm Order ID', value: paytmDetails.orderId || '—', mono: true },
-              { label: 'Paytm Txn ID', value: paytmDetails.txnId || '—', mono: true },
-              { label: 'Bank Txn / UTR', value: paytmDetails.bankTxnId || '—', mono: true },
-              { label: 'Payment Mode', value: paytmDetails.paymentMode || 'UPI' },
-              { label: 'Gateway / MID', value: `${paytmDetails.gatewayName} (${paytmDetails.mid})` },
-              { label: 'Gateway Response', value: `${paytmDetails.respCode} · ${paytmDetails.respMsg}` },
+              { label: 'PayU Order ID', value: details.orderId || '—', mono: true },
+              { label: 'PayU Txn ID', value: details.txnId || '—', mono: true },
+              { label: 'Bank Txn / UTR', value: details.bankTxnId || '—', mono: true },
+              { label: 'Payment Mode', value: details.paymentMode || 'UPI' },
+              { label: 'Gateway / MID', value: `${details.gatewayName} (${details.mid})` },
+              { label: 'Gateway Response', value: `${details.respCode} · ${details.respMsg}` },
               {
-                label: 'Checksum Verification',
-                value: paytmDetails.checksumVerified ? 'Verified Server-Side' : 'Pending',
+                label: 'Verification',
+                value: details.checksumVerified ? 'Verified Server-Side' : 'Pending',
               },
               {
                 label: 'Transaction Date',
-                value: paytmDetails.txnDate
-                  ? new Date(paytmDetails.txnDate).toLocaleString('en-IN', {
+                value: details.txnDate
+                  ? new Date(details.txnDate).toLocaleString('en-IN', {
                       dateStyle: 'medium',
                       timeStyle: 'short',
                     })
@@ -464,3 +461,5 @@ export function PaytmReceiptModal({
     </div>
   );
 }
+
+export const PaytmReceiptModal = PayUReceiptModal;

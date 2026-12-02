@@ -467,7 +467,7 @@ export function TeamRolesPanel() {
               Team Members &amp; Assigned Roles
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              All team members sign in through the Administrator Login portal with their assigned role permissions.
+              All team members sign in through the standard Sign In page with their assigned role permissions.
             </p>
           </div>
         </div>

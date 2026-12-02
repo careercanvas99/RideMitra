@@ -70,8 +70,10 @@ CREATE TABLE IF NOT EXISTS public.admin_users (
   email text NOT NULL UNIQUE,
   full_name text NOT NULL,
   password_hash text NOT NULL,
-  role text NOT NULL DEFAULT 'super_admin'
-    CHECK (role IN ('super_admin', 'compliance_admin')),
+  role text NOT NULL DEFAULT 'super_admin',
+  team_role_id uuid,
+  department text NOT NULL DEFAULT 'Platform Administration',
+  phone text NOT NULL DEFAULT '',
   is_active boolean NOT NULL DEFAULT true,
   failed_login_attempts integer NOT NULL DEFAULT 0,
   locked_until timestamptz,

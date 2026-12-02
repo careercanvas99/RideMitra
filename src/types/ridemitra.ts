@@ -143,7 +143,7 @@ export interface NotificationItem {
   createdAt: string;
 }
 
-export interface PaytmDetails {
+export interface PayuDetails {
   orderId: string;
   txnId: string;
   bankTxnId: string;
@@ -159,7 +159,7 @@ export interface PaytmDetails {
   oauthVerified?: boolean;
 }
 
-export type PayuDetails = PaytmDetails;
+export type PaytmDetails = PayuDetails;
 
 export interface TripwisePaymentEntry {
   bookingId: string;
@@ -176,8 +176,8 @@ export interface TripwisePaymentEntry {
   adminCommissionPaise: number;
   commissionStatus: string;
   verifiedServerSide: boolean;
-  paytmDetails: PaytmDetails;
-  payuDetails?: PayuDetails;
+  payuDetails: PayuDetails;
+  paytmDetails?: PayuDetails;
   createdAt: string;
 }
 

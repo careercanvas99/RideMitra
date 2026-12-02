@@ -401,8 +401,8 @@ export function buildRiderTripDetailsEmailContent(params: {
     `Est. Arrival: ${arrIst}`,
     `Seats Booked: ${params.seatsBooked}`,
     `Total Amount: ${amount} (INR)`,
-    params.paymentRef ? `Paytm Order ID: ${params.paymentRef}` : '',
-    params.txnId ? `Paytm Txn ID: ${params.txnId}` : '',
+    params.paymentRef ? `PayU Order ID: ${params.paymentRef}` : '',
+    params.txnId ? `PayU Txn ID: ${params.txnId}` : '',
     `Driver: ${params.driverName}`,
     isConfirmed && params.driverPhone ? `Driver Contact: ${params.driverPhone}` : '',
     `Vehicle: ${params.vehicleLabel}${isConfirmed && params.vehiclePlate ? ` (${params.vehiclePlate})` : ''}`,
@@ -429,12 +429,12 @@ export function buildRiderTripDetailsEmailContent(params: {
         <tr><td style="padding: 8px 12px; color: #64748b;">Seats &amp; Total</td><td style="padding: 8px 12px; font-weight: 700;">${params.seatsBooked} seat(s) · ${escapeHtml(amount)}</td></tr>
         ${
           params.paymentRef
-            ? `<tr><td style="padding: 8px 12px; color: #64748b;">Paytm Order ID</td><td style="padding: 8px 12px; font-family: monospace;">${escapeHtml(params.paymentRef)}</td></tr>`
+            ? `<tr><td style="padding: 8px 12px; color: #64748b;">PayU Order ID</td><td style="padding: 8px 12px; font-family: monospace;">${escapeHtml(params.paymentRef)}</td></tr>`
             : ''
         }
         ${
           params.txnId
-            ? `<tr><td style="padding: 8px 12px; color: #64748b;">Paytm Txn ID</td><td style="padding: 8px 12px; font-family: monospace;">${escapeHtml(params.txnId)}</td></tr>`
+            ? `<tr><td style="padding: 8px 12px; color: #64748b;">PayU Txn ID</td><td style="padding: 8px 12px; font-family: monospace;">${escapeHtml(params.txnId)}</td></tr>`
             : ''
         }
         <tr><td style="padding: 8px 12px; color: #64748b;">Driver</td><td style="padding: 8px 12px; font-weight: 600;">${escapeHtml(params.driverName)}</td></tr>

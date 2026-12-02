@@ -1,4 +1,4 @@
-import { count, eq, inArray, like } from 'drizzle-orm';
+import { count, eq, inArray, like, sql } from 'drizzle-orm';
 import QRCode from 'qrcode';
 import { db } from './index.ts';
 import {
@@ -203,7 +203,53 @@ export async function purgeAllDemoData(): Promise<void> {
   });
 }
 
+async function ensureCoreAuthSchema(): Promise<void> {
+  try {
+    await db.execute(sql`
+      CREATE TABLE IF NOT EXISTS public.team_roles (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        name text NOT NULL,
+        slug text NOT NULL UNIQUE,
+        description text NOT NULL DEFAULT '',
+        permissions jsonb NOT NULL DEFAULT '[]'::jsonb,
+        is_system boolean NOT NULL DEFAULT false,
+        is_active boolean NOT NULL DEFAULT true,
+        created_by uuid,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now()
+      )
+    `);
+    await db.execute(sql`
+      CREATE TABLE IF NOT EXISTS public.admin_users (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        email text NOT NULL UNIQUE,
+        full_name text NOT NULL,
+        password_hash text NOT NULL,
+        role text NOT NULL DEFAULT 'super_admin',
+        team_role_id uuid,
+        department text NOT NULL DEFAULT 'Platform Administration',
+        phone text NOT NULL DEFAULT '',
+        is_active boolean NOT NULL DEFAULT true,
+        failed_login_attempts integer NOT NULL DEFAULT 0,
+        locked_until timestamptz,
+        last_login_at timestamptz,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now()
+      )
+    `);
+    await db.execute(sql`ALTER TABLE public.admin_users ADD COLUMN IF NOT EXISTS team_role_id uuid`);
+    await db.execute(sql`ALTER TABLE public.admin_users ADD COLUMN IF NOT EXISTS department text NOT NULL DEFAULT 'Platform Administration'`);
+    await db.execute(sql`ALTER TABLE public.admin_users ADD COLUMN IF NOT EXISTS phone text NOT NULL DEFAULT ''`);
+    await db.execute(sql`ALTER TABLE public.admin_users DROP CONSTRAINT IF EXISTS admin_users_role_check`);
+  } catch (err) {
+    console.warn('ensureCoreAuthSchema warning:', err instanceof Error ? err.message : err);
+  }
+}
+
 export async function runSeedIfEmpty(): Promise<void> {
+  // 0. Self-heal core RBAC / admin schema columns on live databases
+  await ensureCoreAuthSchema();
+
   // 1. Remove any legacy demo passengers, demo drivers, or demo rides
   await purgeAllDemoData();
 
@@ -225,7 +271,7 @@ export async function runSeedIfEmpty(): Promise<void> {
       bankAccountNumber: '50200084910234',
       bankIfsc: 'HDFC0000512',
       paymentInstructions:
-        'All RideMitra passenger bookings and driver commission settlements are processed via Paytm Payment Gateway.',
+        'All RideMitra passenger bookings and driver commission settlements are processed via PayU Payment Gateway.',
       qrCodeDataUrl,
     });
   }
@@ -285,7 +331,7 @@ export async function runSeedIfEmpty(): Promise<void> {
         name: 'Finance & Settlements Lead',
         slug: 'finance_lead',
         description:
-          'Manage tripwise Paytm payments, driver UPI settlements, commission rules, wallets, and revenue reports.',
+          'Manage tripwise PayU payments, driver UPI settlements, commission rules, wallets, and revenue reports.',
         permissions: [
           'dashboard',
           'tripwise_payments',

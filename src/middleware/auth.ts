@@ -92,6 +92,11 @@ export interface AuthRequest extends Request {
 
 export const DEFAULT_OWNER_ADMIN_EMAIL = 'basam.abhishek9@gmail.com';
 
+export function getConfiguredAdminEmail(): string {
+  const envAdmin = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
+  return envAdmin || DEFAULT_OWNER_ADMIN_EMAIL;
+}
+
 export function isConfiguredAdminEmail(email: string): boolean {
   const normalized = email.trim().toLowerCase();
   const envAdmin = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
@@ -106,17 +111,21 @@ export async function resolveAdminPermissionsAndRole(adm: typeof adminUsers.$inf
   if (adm.role === 'super_admin') {
     return { roleName: 'Super Administrator', permissions: ['all'] };
   }
-  const roleRow = adm.teamRoleId
-    ? (await db.select().from(teamRoles).where(eq(teamRoles.id, adm.teamRoleId)).limit(1))[0]
-    : (await db.select().from(teamRoles).where(eq(teamRoles.slug, adm.role)).limit(1))[0];
+  try {
+    const roleRow = adm.teamRoleId
+      ? (await db.select().from(teamRoles).where(eq(teamRoles.id, adm.teamRoleId)).limit(1))[0]
+      : (await db.select().from(teamRoles).where(eq(teamRoles.slug, adm.role)).limit(1))[0];
 
-  if (!roleRow || !roleRow.isActive) {
+    if (!roleRow || !roleRow.isActive) {
+      return { roleName: adm.role, permissions: [] };
+    }
+    const perms = Array.isArray(roleRow.permissions)
+      ? roleRow.permissions.filter((p): p is string => typeof p === 'string')
+      : [];
+    return { roleName: roleRow.name, permissions: perms };
+  } catch {
     return { roleName: adm.role, permissions: [] };
   }
-  const perms = Array.isArray(roleRow.permissions)
-    ? roleRow.permissions.filter((p): p is string => typeof p === 'string')
-    : [];
-  return { roleName: roleRow.name, permissions: perms };
 }
 
 export function adminHasPermission(admin: AdminUserRecord | undefined, permission: string): boolean {

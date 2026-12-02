@@ -12,9 +12,9 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { formatINR } from '../lib/commission';
-import { AppPage, PaytmDetails, TripwisePaymentsResponse } from '../types/ridemitra';
-import { PaytmCheckoutModal, PaytmInitPayload, PaytmReceiptModal } from '../components/PaytmCheckoutModal';
-import { formatPaytmStatusLabel, TripwisePaymentsView } from '../components/TripwisePaymentsView';
+import { AppPage, PayuDetails, TripwisePaymentsResponse } from '../types/ridemitra';
+import { PayUCheckoutModal, PayUInitPayload, PayUReceiptModal } from '../components/PaytmCheckoutModal';
+import { formatPayuStatusLabel, TripwisePaymentsView } from '../components/TripwisePaymentsView';
 
 interface PassengerBookingItem {
   id: string;
@@ -53,7 +53,7 @@ interface PassengerBookingItem {
     paymentMethod: string;
     status: string;
     collectedByDriver: boolean;
-    rawPayload?: Partial<PaytmDetails> | null;
+    rawPayload?: Partial<PayuDetails> | null;
   } | null;
 }
 
@@ -66,9 +66,9 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
   const [loading, setLoading] = useState(true);
   const [tab, setTab] = useState<'upcoming' | 'payments' | 'history' | 'profile' | 'support'>('upcoming');
 
-  // Paytm retry / checkout & receipt inspection state
-  const [paytmInit, setPaytmInit] = useState<PaytmInitPayload | null>(null);
-  const [paytmTitle, setPaytmTitle] = useState('');
+  // PayU retry / checkout & receipt inspection state
+  const [payuInit, setPayuInit] = useState<PayUInitPayload | null>(null);
+  const [payuTitle, setPayuTitle] = useState('');
   const [inspectReceipt, setInspectReceipt] = useState<PassengerBookingItem | null>(null);
 
   // Profile form state
@@ -150,7 +150,7 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
         <div className="bg-white rounded-2xl border border-slate-200 p-8 space-y-4">
           <h1 className="text-xl font-bold text-[#14213D]">Sign In Required</h1>
           <p className="text-sm text-slate-600">
-            Sign in to view your upcoming journeys, tripwise Paytm PG payments, and profile.
+            Sign in to view your upcoming journeys, tripwise PayU PG payments, and profile.
           </p>
           <button
             type="button"
@@ -166,17 +166,17 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
 
   const handlePayPendingBooking = async (bookingId: string, label?: string) => {
     try {
-      const res = await authFetch('/api/payments/paytm/initiate', {
+      const res = await authFetch('/api/payments/payu/initiate', {
         method: 'POST',
         body: JSON.stringify({ purpose: 'booking', bookingId }),
       });
       const data = await res.json();
       if (!res.ok) {
-        showToast(data.error || 'Could not initiate Paytm payment.', 'error');
+        showToast(data.error || 'Could not initiate PayU payment.', 'error');
         return;
       }
-      setPaytmTitle(label || 'Complete Ride Booking Payment');
-      setPaytmInit({
+      setPayuTitle(label || 'Complete Ride Booking Payment');
+      setPayuInit({
         purpose: 'booking',
         bookingId: data.bookingId || bookingId,
         rideId: data.rideId,
@@ -188,9 +188,11 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
         mode: data.mode,
         amountPaise: data.amountPaise,
         amountInr: data.amountInr,
+        paymentUrl: data.paymentUrl,
+        oauthVerified: data.oauthVerified,
       });
     } catch {
-      showToast('Network error initiating Paytm payment.', 'error');
+      showToast('Network error initiating PayU payment.', 'error');
     }
   };
 
@@ -399,7 +401,10 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                   </div>
                 ) : (
                   (tab === 'upcoming' ? upcomingBookings : pastBookings).map((b) => {
-                    const isPaytmPending = b.paymentStatus === 'paytm_pending';
+                    const isPayuPending =
+                      b.paymentStatus === 'payu_pending' || b.paymentStatus === 'paytm_pending';
+                    const isPayuPaid =
+                      b.paymentStatus === 'payu_paid' || b.paymentStatus === 'paytm_paid';
                     return (
                       <div key={b.id} className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3">
                         <div className="flex flex-wrap items-start justify-between gap-3">
@@ -429,14 +434,14 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                               ·{' '}
                               <span
                                 className={`font-semibold ${
-                                  b.paymentStatus === 'paytm_paid'
+                                  isPayuPaid
                                     ? 'text-[#20A66A]'
-                                    : isPaytmPending
+                                    : isPayuPending
                                     ? 'text-amber-700'
                                     : 'text-[#14213D]'
                                 }`}
                               >
-                                {formatPaytmStatusLabel(b.paymentStatus)}
+                                {formatPayuStatusLabel(b.paymentStatus)}
                               </span>
                             </div>
                           </div>
@@ -460,7 +465,7 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                             )}
                           </div>
                           <div className="flex flex-wrap items-center gap-2">
-                            {isPaytmPending && b.bookingStatus !== 'cancelled' && (
+                            {isPayuPending && b.bookingStatus !== 'cancelled' && (
                               <button
                                 type="button"
                                 onClick={() =>
@@ -469,9 +474,9 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                                     `${b.ride.originCity} to ${b.ride.destinationCity}`
                                   )
                                 }
-                                className="px-3 py-1.5 rounded-lg bg-[#002E6E] text-white text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                className="px-3 py-1.5 rounded-lg bg-[#0B7A53] hover:bg-[#096444] text-white text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
                               >
-                                <CreditCard className="w-3.5 h-3.5 text-[#00BAF2]" /> Pay via Paytm PG
+                                <CreditCard className="w-3.5 h-3.5 text-emerald-200" /> Pay via PayU PG
                               </button>
                             )}
                             {b.payment && (
@@ -638,7 +643,7 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                         className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-white text-sm"
                       >
                         <option value="safety">Safety / Report User</option>
-                        <option value="payment">Paytm Payment Issue</option>
+                        <option value="payment">PayU Payment Issue</option>
                         <option value="refund">Refund Request</option>
                         <option value="driver_issue">Driver / Ride Concern</option>
                         <option value="general">General Support</option>
@@ -663,7 +668,7 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                       required
                       value={ticketDesc}
                       onChange={(e) => setTicketDesc(e.target.value)}
-                      placeholder="Provide trip details, booking ID, Paytm Order ID, or user concern..."
+                      placeholder="Provide trip details, booking ID, PayU Order ID, or user concern..."
                       className="w-full p-3 rounded-xl border border-slate-200 text-sm"
                     />
                   </div>
@@ -740,18 +745,18 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
         </div>
       )}
 
-      {/* Paytm Checkout Modal for pending bookings */}
-      {paytmInit && (
-        <PaytmCheckoutModal
-          initData={paytmInit}
-          title={paytmTitle}
-          onSuccess={({ paytmDetails }) => {
-            setPaytmInit(null);
-            showToast(`Paytm payment verified! Txn ID: ${paytmDetails.txnId}`, 'success');
+      {/* PayU Checkout Modal for pending bookings */}
+      {payuInit && (
+        <PayUCheckoutModal
+          initData={payuInit}
+          title={payuTitle}
+          onSuccess={({ payuDetails }) => {
+            setPayuInit(null);
+            showToast(`PayU payment verified! Txn ID: ${payuDetails.txnId}`, 'success');
             loadData();
           }}
           onClose={() => {
-            setPaytmInit(null);
+            setPayuInit(null);
             loadData();
           }}
         />
@@ -759,24 +764,24 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
 
       {/* Receipt Inspection Modal */}
       {inspectReceipt && inspectReceipt.payment && (
-        <PaytmReceiptModal
+        <PayUReceiptModal
           routeLabel={`${inspectReceipt.ride.originCity} → ${inspectReceipt.ride.destinationCity}`}
           passengerName={profile.fullName}
           amountPaise={inspectReceipt.totalPayablePaise}
           driverNetPaise={inspectReceipt.driverNetPaise}
           adminCommissionPaise={inspectReceipt.adminCommissionPaise}
           paymentStatus={inspectReceipt.paymentStatus}
-          paytmDetails={{
+          payuDetails={{
             orderId: inspectReceipt.payment.rawPayload?.orderId || inspectReceipt.payment.paymentRef || '',
             txnId: inspectReceipt.payment.rawPayload?.txnId || '',
             bankTxnId:
               inspectReceipt.payment.rawPayload?.bankTxnId || inspectReceipt.payment.utrReference || '',
             paymentMode: inspectReceipt.payment.rawPayload?.paymentMode || 'UPI',
-            gatewayName: inspectReceipt.payment.rawPayload?.gatewayName || 'PAYTM_PG',
+            gatewayName: inspectReceipt.payment.rawPayload?.gatewayName || 'PAYU_PG',
             respCode: inspectReceipt.payment.rawPayload?.respCode || '01',
             respMsg: inspectReceipt.payment.rawPayload?.respMsg || 'Txn Success',
             txnDate: inspectReceipt.payment.rawPayload?.txnDate || inspectReceipt.createdAt,
-            mid: inspectReceipt.payment.rawPayload?.mid || 'RM_PAYTM_SANDBOX',
+            mid: inspectReceipt.payment.rawPayload?.mid || 'RM_PAYU_SANDBOX',
             checksumVerified: Boolean(inspectReceipt.payment.rawPayload?.checksumVerified ?? true),
             mode: inspectReceipt.payment.rawPayload?.mode || 'sandbox',
           }}

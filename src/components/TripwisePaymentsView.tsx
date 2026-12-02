@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { Calendar, Car, CheckCircle2, CreditCard, Receipt, Search, ShieldCheck } from 'lucide-react';
 import { formatINR } from '../lib/commission';
 import { TripwisePaymentEntry, TripwisePaymentGroup, TripwisePaymentsResponse } from '../types/ridemitra';
-import { PaytmReceiptModal } from './PaytmCheckoutModal';
+import { PayUReceiptModal } from './PaytmCheckoutModal';
 
 interface TripwisePaymentsViewProps {
   role: 'passenger' | 'driver' | 'admin';
@@ -15,13 +15,16 @@ interface TripwisePaymentsViewProps {
   onPayPendingBooking?: (bookingId: string) => void;
 }
 
-export function formatPaytmStatusLabel(status: string): string {
+export function formatPayuStatusLabel(status: string): string {
   switch (status) {
+    case 'payu_paid':
+      return 'PayU PG Paid';
     case 'paytm_paid':
-      return 'Paytm PG Paid';
+      return 'PayU PG Paid';
+    case 'payu_pending':
     case 'paytm_pending':
     case 'pending':
-      return 'Paytm PG Pending';
+      return 'PayU PG Pending';
     case 'failed':
       return 'Payment Failed';
     case 'refunded':
@@ -34,6 +37,8 @@ export function formatPaytmStatusLabel(status: string): string {
       return status.replace('_', ' ');
   }
 }
+
+export const formatPaytmStatusLabel = formatPayuStatusLabel;
 
 export function TripwisePaymentsView({
   role,
@@ -70,16 +75,16 @@ export function TripwisePaymentsView({
             {summary.totalTrips}
           </div>
           <div className="text-[11px] text-slate-500 mt-0.5">
-            {summary.paidTransactions} of {summary.totalTransactions} Paytm txn(s) paid
+            {summary.paidTransactions} of {summary.totalTransactions} PayU txn(s) paid
           </div>
         </div>
 
         <div className="bg-white rounded-2xl border border-slate-200 p-4">
-          <div className="text-[11px] font-semibold text-slate-500">Total Paid via Paytm PG</div>
+          <div className="text-[11px] font-semibold text-slate-500">Total Paid via PayU PG</div>
           <div className="text-xl font-extrabold font-mono tabular-nums text-[#20A66A] mt-1">
             {formatINR(summary.totalPaidPaise)}
           </div>
-          <div className="text-[11px] text-slate-500 mt-0.5">Verified Paytm transactions</div>
+          <div className="text-[11px] text-slate-500 mt-0.5">Verified PayU transactions</div>
         </div>
 
         <div className="bg-white rounded-2xl border border-slate-200 p-4">
@@ -87,7 +92,7 @@ export function TripwisePaymentsView({
             {role === 'passenger' ? 'Gateway Method' : 'Driver Net Earnings (90%)'}
           </div>
           <div className="text-xl font-extrabold font-mono tabular-nums text-[#14213D] mt-1">
-            {role === 'passenger' ? 'Paytm PG' : formatINR(summary.totalDriverNetPaise)}
+            {role === 'passenger' ? 'PayU PG' : formatINR(summary.totalDriverNetPaise)}
           </div>
           <div className="text-[11px] text-slate-500 mt-0.5">
             {role === 'passenger' ? 'UPI · Wallet · Cards · NB' : 'Share credited per trip'}
@@ -96,7 +101,7 @@ export function TripwisePaymentsView({
 
         <div className="bg-white rounded-2xl border border-slate-200 p-4">
           <div className="text-[11px] font-semibold text-slate-500">Platform Commission (10%)</div>
-          <div className="text-xl font-extrabold font-mono tabular-nums text-[#002E6E] mt-1">
+          <div className="text-xl font-extrabold font-mono tabular-nums text-[#14213D] mt-1">
             {formatINR(summary.totalCommissionPaise)}
           </div>
           <div className="text-[11px] text-slate-500 mt-0.5">Transparent 90 / 10 split</div>
@@ -106,9 +111,9 @@ export function TripwisePaymentsView({
       {/* Filter Bar */}
       <div className="bg-white rounded-2xl border border-slate-200 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div className="flex items-center gap-2">
-          <CreditCard className="w-4 h-4 text-[#00BAF2]" />
+          <CreditCard className="w-4 h-4 text-[#20A66A]" />
           <h2 className="text-sm font-bold text-[#14213D]">
-            Tripwise Paytm PG Payment Records ({trips.length} trip{trips.length === 1 ? '' : 's'})
+            Tripwise PayU PG Payment Records ({trips.length} trip{trips.length === 1 ? '' : 's'})
           </h2>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -128,7 +133,7 @@ export function TripwisePaymentsView({
             className="h-9 px-3 rounded-xl border border-slate-200 bg-white text-xs font-medium"
           >
             <option value="all">All Payment Statuses</option>
-            <option value="paytm_paid">Paytm PG Paid</option>
+            <option value="payu_paid">PayU PG Paid</option>
             <option value="pending">Pending</option>
             <option value="failed">Failed</option>
             <option value="refunded">Refunded</option>
@@ -139,14 +144,14 @@ export function TripwisePaymentsView({
       {/* Tripwise List */}
       {loading ? (
         <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center text-xs text-slate-500">
-          Loading tripwise Paytm payment records...
+          Loading tripwise PayU payment records...
         </div>
       ) : trips.length === 0 ? (
         <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center space-y-2">
           <Receipt className="w-8 h-8 text-slate-300 mx-auto" />
           <p className="text-sm font-semibold text-[#14213D]">No tripwise payments found</p>
           <p className="text-xs text-slate-500">
-            Completed and pending Paytm PG transactions appear here grouped by trip.
+            Completed and pending PayU PG transactions appear here grouped by trip.
           </p>
         </div>
       ) : (
@@ -172,7 +177,7 @@ export function TripwisePaymentsView({
                           ? 'text-[#20A66A]'
                           : trip.rideStatus === 'cancelled'
                           ? 'text-red-700'
-                          : 'text-[#002E6E]'
+                          : 'text-[#14213D]'
                       }`}
                     >
                       · {trip.rideStatus}
@@ -197,7 +202,7 @@ export function TripwisePaymentsView({
                 {/* Trip Totals Summary */}
                 <div className="flex flex-wrap items-center gap-4 text-xs bg-white border border-slate-200 rounded-xl px-4 py-2.5">
                   <div>
-                    <div className="text-[10px] text-slate-500">Trip Paytm Paid</div>
+                    <div className="text-[10px] text-slate-500">Trip PayU Paid</div>
                     <div className="font-mono tabular-nums font-extrabold text-[#20A66A] text-sm">
                       {formatINR(trip.totalPaidPaise)}
                     </div>
@@ -210,7 +215,7 @@ export function TripwisePaymentsView({
                   </div>
                   <div>
                     <div className="text-[10px] text-slate-500">Platform Fee (10%)</div>
-                    <div className="font-mono tabular-nums font-bold text-[#002E6E]">
+                    <div className="font-mono tabular-nums font-bold text-[#14213D]">
                       {formatINR(trip.totalCommissionPaise)}
                     </div>
                   </div>
@@ -231,13 +236,13 @@ export function TripwisePaymentsView({
                 </div>
               </div>
 
-              {/* Recorded Paytm Transactions for this Trip */}
+              {/* Recorded PayU Transactions for this Trip */}
               <div className="p-4 sm:px-5 overflow-x-auto">
                 <table className="w-full text-xs text-left">
                   <thead>
                     <tr className="border-b border-slate-200 text-slate-500">
                       <th className="py-2 pr-4">Passenger &amp; Seats</th>
-                      <th className="py-2 pr-4">Paytm Order ID / Txn ID</th>
+                      <th className="py-2 pr-4">PayU Order ID / Txn ID</th>
                       <th className="py-2 pr-4">Bank Txn / UTR</th>
                       <th className="py-2 pr-4">Mode &amp; Gateway</th>
                       <th className="py-2 pr-4 text-right">Amount Paid</th>
@@ -248,9 +253,12 @@ export function TripwisePaymentsView({
                   </thead>
                   <tbody className="divide-y divide-slate-100">
                     {trip.payments.map((p) => {
-                      const isPaid = p.paymentStatus === 'paytm_paid';
+                      const details = p.payuDetails || p.paytmDetails!;
+                      const isPaid = p.paymentStatus === 'payu_paid' || p.paymentStatus === 'paytm_paid';
                       const isPending =
-                        p.paymentStatus === 'paytm_pending' || p.paymentStatus === 'pending';
+                        p.paymentStatus === 'payu_pending' ||
+                        p.paymentStatus === 'paytm_pending' ||
+                        p.paymentStatus === 'pending';
                       return (
                         <tr key={p.bookingId}>
                           <td className="py-3 pr-4">
@@ -260,22 +268,22 @@ export function TripwisePaymentsView({
                             </div>
                           </td>
                           <td className="py-3 pr-4 font-mono">
-                            <div className="font-semibold text-[#002E6E]">
-                              {p.paytmDetails.orderId || '—'}
+                            <div className="font-semibold text-[#14213D]">
+                              {details?.orderId || '—'}
                             </div>
                             <div className="text-[11px] text-slate-500">
-                              {p.paytmDetails.txnId || 'Awaiting Txn ID'}
+                              {details?.txnId || 'Awaiting Txn ID'}
                             </div>
                           </td>
                           <td className="py-3 pr-4 font-mono text-[#14213D]">
-                            {p.paytmDetails.bankTxnId || '—'}
+                            {details?.bankTxnId || '—'}
                           </td>
                           <td className="py-3 pr-4">
                             <div className="font-semibold text-[#14213D]">
-                              {p.paytmDetails.paymentMode || 'UPI'}
+                              {details?.paymentMode || 'UPI'}
                             </div>
                             <div className="text-[11px] text-slate-500">
-                              {p.paytmDetails.gatewayName}
+                              {details?.gatewayName || 'PAYU_PG'}
                               {p.verifiedServerSide ? ' · Verified' : ''}
                             </div>
                           </td>
@@ -293,14 +301,14 @@ export function TripwisePaymentsView({
                               }`}
                             >
                               {isPaid && <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />}
-                              <span>{formatPaytmStatusLabel(p.paymentStatus)}</span>
+                              <span>{formatPayuStatusLabel(p.paymentStatus)}</span>
                             </div>
                             <div className="text-[11px] text-slate-500 capitalize">
                               Booking: {p.bookingStatus}
                             </div>
                           </td>
                           <td className="py-3 pr-4 text-slate-500 tabular-nums whitespace-nowrap">
-                            {new Date(p.paytmDetails.txnDate || p.createdAt).toLocaleString('en-IN', {
+                            {new Date(details?.txnDate || p.createdAt).toLocaleString('en-IN', {
                               dateStyle: 'medium',
                               timeStyle: 'short',
                             })}
@@ -310,7 +318,7 @@ export function TripwisePaymentsView({
                               <button
                                 type="button"
                                 onClick={() => onPayPendingBooking(p.bookingId)}
-                                className="px-2.5 py-1 rounded-lg bg-[#002E6E] text-white font-semibold cursor-pointer"
+                                className="px-2.5 py-1 rounded-lg bg-[#20A66A] text-white font-semibold cursor-pointer"
                               >
                                 Pay Now
                               </button>
@@ -336,14 +344,14 @@ export function TripwisePaymentsView({
       )}
 
       {inspectReceipt && (
-        <PaytmReceiptModal
+        <PayUReceiptModal
           routeLabel={`${inspectReceipt.trip.originCity} → ${inspectReceipt.trip.destinationCity}`}
           passengerName={inspectReceipt.entry.passengerName}
           amountPaise={inspectReceipt.entry.amountPaise}
           driverNetPaise={inspectReceipt.entry.driverNetPaise}
           adminCommissionPaise={inspectReceipt.entry.adminCommissionPaise}
           paymentStatus={inspectReceipt.entry.paymentStatus}
-          paytmDetails={inspectReceipt.entry.paytmDetails}
+          payuDetails={inspectReceipt.entry.payuDetails || inspectReceipt.entry.paytmDetails}
           onClose={() => setInspectReceipt(null)}
         />
       )}
