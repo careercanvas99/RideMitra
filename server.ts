@@ -6,8 +6,6 @@ import { fileURLToPath } from 'url';
 import { and, desc, eq, gte, ilike, inArray, lte, or, sql } from 'drizzle-orm';
 import { db } from './src/db/index.ts';
 import {
-  aadhaarVerifications,
-  adminUsers,
   auditLogs,
   bookingPassengers,
   bookings,
@@ -18,7 +16,6 @@ import {
   messages,
   notifications,
   passengerProfiles,
-  passwordResetTokens,
   payments,
   platformPaymentSettings,
   profiles,
@@ -30,10 +27,7 @@ import {
   supportTickets,
   teamRoles,
   tripCommissions,
-  userCredentials,
   userRoles,
-  userSessions,
-  users,
   vehicleDocuments,
   vehicles,
 } from './src/db/schema.ts';
@@ -42,20 +36,26 @@ import {
   adminHasPermission,
   DEFAULT_OWNER_ADMIN_EMAIL,
   getConfiguredAdminEmail,
+  getPgErrorInfo,
   isConfiguredAdminEmail,
+  isPgConnectivityFailure,
+  isPgMissingColumnError,
+  isPgMissingTableError,
   loadAuthUserByProfileId,
   optionalAuth,
   rateLimit,
   requireAdminPermission,
   requireAdminSession,
   requireAuth,
-  requireCsrfProtection,
   requireRole,
-  requireUserSession,
-  requireVerifiedUser,
-  resolveAdminPermissionsAndRole,
+  runDbWithTransientRetry,
 } from './src/middleware/auth.ts';
-import type { AuthRequest, SessionUserRecord } from './src/middleware/auth.ts';
+import type { AdminUserRecord, AuthRequest, AuthUserContext } from './src/middleware/auth.ts';
+import {
+  isSupabaseAdminConfigured,
+  isSupabaseServerAuthConfigured,
+  supabaseAdmin,
+} from './src/lib/supabaseAdmin.ts';
 import {
   calculateTripCommission,
   DEFAULT_PLATFORM_COMMISSION_RULE,
@@ -66,43 +66,22 @@ import {
 import type { CommissionRuleInput, CommissionType } from './src/lib/commission.ts';
 import { findCityCoordinates, haversineDistanceKm } from './src/lib/indianCities.ts';
 import {
-  ADMIN_SESSION_COOKIE,
-  clearAuthCookie,
-  encryptCredentialField,
-  generateRandomToken,
-  hashPasswordArgon2id,
-  hashSecretToken,
-  setAuthCookie,
-  signSessionToken,
-  USER_SESSION_COOKIE,
-  validatePasswordStrength,
-  verifyPasswordArgon2id,
-} from './src/lib/security.ts';
-import {
   buildBroadcastAnnouncementEmailContent,
   buildDriverBookingAlertEmailContent,
   buildOfferRideDriverEmailContent,
-  buildPasswordChangedEmailContent,
-  buildPasswordResetEmailContent,
   buildRiderTripDetailsEmailContent,
-  buildWelcomeUserEmailContent,
   getMailConfigStatus,
   OFFICIAL_ADMIN_EMAIL,
   OFFICIAL_MAIL_DOMAIN,
   sendTransactionalEmail,
 } from './src/lib/mailer.ts';
 import {
-  getAadhaarProviderConfig,
-  initiateAuthorizedAadhaarSession,
-  sanitizeMaskedAadhaar,
-  verifyAadhaarCallbackSignature,
-} from './src/lib/aadhaarProvider.ts';
-import {
   createPayuDigitalReceiptSvg,
   getPayuConfig,
   initiatePayuOrder,
   verifyPayuOrder,
 } from './src/lib/payu.ts';
+
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -354,8 +333,6 @@ async function assertDriverEligibleForNewBookings(
 
 async function writeAuditLog(
   params: {
-    userId?: string | null;
-    adminUserId?: string | null;
     actorProfileId?: string | null;
     actorEmail?: string;
     actorRole?: string;
@@ -369,8 +346,6 @@ async function writeAuditLog(
   txOrDb: DbTransaction | typeof db = db
 ) {
   await txOrDb.insert(auditLogs).values({
-    userId: params.userId || null,
-    adminUserId: params.adminUserId || null,
     actorProfileId: params.actorProfileId || null,
     actorEmail: params.actorEmail || 'system',
     actorRole: params.actorRole || 'system',
@@ -483,7 +458,7 @@ export async function createExpressApp(options?: {
   });
 
   // =========================================================================
-  // SECURE EMAIL-AS-USERNAME AUTH, REGISTRATION & MANDATORY AADHAAR SYSTEM
+  // SUPABASE AUTHENTICATION, PROFILE SYNC & TEAM GOVERNANCE APIs
   // =========================================================================
 
   function normalizeEmailAddress(raw: string): string | null {
@@ -491,20 +466,6 @@ export async function createExpressApp(options?: {
     if (!cleaned || cleaned.length > 160) return null;
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleaned)) return null;
     return cleaned;
-  }
-
-  function normalizeIndianMobile(raw: string): string | null {
-    const digits = (raw || '').replace(/[^\d]/g, '');
-    if (/^[6-9]\d{9}$/.test(digits)) {
-      return `+91${digits}`;
-    }
-    if (/^91[6-9]\d{9}$/.test(digits)) {
-      return `+${digits}`;
-    }
-    if (/^\+[1-9]\d{8,14}$/.test((raw || '').trim())) {
-      return (raw || '').trim();
-    }
-    return null;
   }
 
   const ALLOWED_GENDERS = new Set(['', 'male', 'female', 'other', 'prefer_not_to_say']);
@@ -527,201 +488,26 @@ export async function createExpressApp(options?: {
     if (dobDate > now || age < 18 || age > 110) {
       return {
         ok: false,
-        error: 'Users must be between 18 and 110 years of age to register and verify identity.',
+        error: 'Users must be between 18 and 110 years of age.',
         cleanDob,
       };
     }
     return { ok: true, cleanDob };
   }
 
-  function getAppOrigin(req: express.Request): string {
-    const envOrigin = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
-    if (envOrigin && /^https?:\/\//i.test(envOrigin)) return envOrigin;
-    const host = String(req.headers['x-forwarded-host'] || req.get('host') || 'localhost:3000')
-      .split(',')[0]
-      .trim();
-    const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
-      .split(',')[0]
-      .trim();
-    return `${proto}://${host}`;
-  }
-
-  function serializeSafeUser(u: typeof users.$inferSelect | SessionUserRecord) {
-    return {
-      id: u.id,
-      email: u.email,
-      mobileNumber: u.mobileNumber,
-      fullName: u.fullName,
-      dateOfBirth: u.dateOfBirth,
-      gender: u.gender,
-      address: u.address,
-      state: u.state,
-      city: u.city,
-      pinCode: u.pinCode,
-      emailVerified: u.emailVerified,
-      emailVerifiedAt: u.emailVerifiedAt ? u.emailVerifiedAt.toISOString() : null,
-      aadhaarStatus: u.aadhaarStatus,
-      verificationMethod: u.verificationMethod,
-      accountStatus: u.accountStatus,
-      profileId: u.profileId,
-      createdAt: u.createdAt.toISOString(),
-      updatedAt: u.updatedAt.toISOString(),
-    };
-  }
-
-  async function createUserCookieSession(params: {
-    req: express.Request;
-    res: express.Response;
-    user: typeof users.$inferSelect;
-    rememberMe: boolean;
-  }) {
-    const rawSessionToken = generateRandomToken(32);
-    const rawCsrfToken = generateRandomToken(24);
-    const ttlMs = params.rememberMe ? 30 * 24 * 3600 * 1000 : 12 * 3600 * 1000;
-    const expiresAt = new Date(Date.now() + ttlMs);
-
-    await db.insert(userSessions).values({
-      userId: params.user.id,
-      sessionType: 'user',
-      sessionTokenHash: hashSecretToken(rawSessionToken),
-      csrfTokenHash: hashSecretToken(rawCsrfToken),
-      rememberMe: params.rememberMe,
-      ipAddress: params.req.ip || '',
-      userAgent: String(params.req.headers['user-agent'] || '').slice(0, 250),
-      expiresAt,
-    });
-
-    setAuthCookie(params.req, params.res, USER_SESSION_COOKIE, rawSessionToken, ttlMs);
-
-    const bearerToken = params.user.profileId
-      ? signSessionToken({
-          uid: `usr-${params.user.id}`,
-          profileId: params.user.profileId,
-          email: params.user.email,
-        })
-      : '';
-
-    return { csrfToken: rawCsrfToken, bearerToken, expiresAt };
-  }
-
-  async function ensureEnvAdminUserIfConfigured() {
-    const targetEmail = normalizeEmailAddress(getConfiguredAdminEmail());
-    if (!targetEmail) return;
-    const envPass = (process.env.ADMIN_INITIAL_PASSWORD || '').trim();
-
-    const [existingAdm] = await db
-      .select()
-      .from(adminUsers)
-      .where(eq(adminUsers.email, targetEmail))
-      .limit(1);
-
-    const [existingUsr] = await db
-      .select()
-      .from(users)
-      .where(eq(users.email, targetEmail))
-      .limit(1);
-
-    if (envPass) {
-      let matchesExistingAdm = false;
-      if (existingAdm) {
-        matchesExistingAdm = await verifyPasswordArgon2id(existingAdm.passwordHash, envPass);
-      }
-      const nextHash = matchesExistingAdm && existingAdm ? existingAdm.passwordHash : await hashPasswordArgon2id(envPass);
-
-      if (!existingAdm) {
-        await db
-          .insert(adminUsers)
-          .values({
-            email: targetEmail,
-            fullName: existingUsr?.fullName || 'Abhishek Basam',
-            passwordHash: nextHash,
-            role: 'super_admin',
-            department: 'Executive Administration',
-            isActive: true,
-          })
-          .onConflictDoNothing();
-      } else if (!matchesExistingAdm || !existingAdm.isActive || existingAdm.role !== 'super_admin') {
-        await db
-          .update(adminUsers)
-          .set({
-            passwordHash: nextHash,
-            role: 'super_admin',
-            isActive: true,
-            failedLoginAttempts: 0,
-            lockedUntil: null,
-            updatedAt: new Date(),
-          })
-          .where(eq(adminUsers.id, existingAdm.id));
-      }
-
-      if (existingUsr) {
-        const matchesUsr = await verifyPasswordArgon2id(existingUsr.passwordHash, envPass);
-        if (!matchesUsr || existingUsr.aadhaarStatus !== 'VERIFIED' || existingUsr.accountStatus !== 'active') {
-          await db
-            .update(users)
-            .set({
-              passwordHash: nextHash,
-              aadhaarStatus: 'VERIFIED',
-              accountStatus: 'active',
-              emailVerified: true,
-              emailVerifiedAt: existingUsr.emailVerifiedAt || new Date(),
-              failedLoginAttempts: 0,
-              lockedUntil: null,
-              updatedAt: new Date(),
-            })
-            .where(eq(users.id, existingUsr.id));
-        }
-        if (existingUsr.profileId) {
-          await db
-            .insert(userRoles)
-            .values({ profileId: existingUsr.profileId, role: 'super_admin' })
-            .onConflictDoNothing();
-        }
-      }
-      return;
-    }
-
-    // Even when ADMIN_INITIAL_PASSWORD is not injected in env, ensure owner user account syncs super_admin & adminUsers
-    if (existingUsr) {
-      if (existingUsr.profileId) {
-        await db
-          .insert(userRoles)
-          .values({ profileId: existingUsr.profileId, role: 'super_admin' })
-          .onConflictDoNothing();
-      }
-      if (!existingAdm) {
-        await db
-          .insert(adminUsers)
-          .values({
-            email: targetEmail,
-            fullName: existingUsr.fullName || 'Abhishek Basam',
-            passwordHash: existingUsr.passwordHash,
-            role: 'super_admin',
-            department: 'Executive Administration',
-            isActive: true,
-          })
-          .onConflictDoNothing();
-      }
-    }
-  }
-
   // Public system readiness status (booleans & non-secret labels only)
   app.get('/api/auth/system-status', async (_req, res) => {
     try {
-      await ensureEnvAdminUserIfConfigured();
       const mail = getMailConfigStatus();
-      const aadhaar = getAadhaarProviderConfig();
-      const [admCountRow] = await db
-        .select({ count: sql<number>`count(*)::int` })
-        .from(adminUsers);
+      const payuCfg = getPayuConfig();
       res.json({
+        supabaseConfigured: isSupabaseServerAuthConfigured,
+        supabaseAdminConfigured: isSupabaseAdminConfigured,
         mailConfigured: mail.configured,
         mailProvider: mail.provider,
         mailDomain: mail.domain,
         mailFrom: mail.adminEmail,
-        aadhaarProviderConfigured: aadhaar.configured,
-        aadhaarProviderName: aadhaar.providerName,
-        adminBootstrapped: (admCountRow?.count || 0) > 0,
+        payuConfigured: payuCfg.liveConfigured,
       });
     } catch (err) {
       console.error('Error checking auth system status:', err);
@@ -729,1830 +515,102 @@ export async function createExpressApp(options?: {
     }
   });
 
-  // Restore active cookie session on page reload + rotate/provide CSRF token
-  app.get('/api/auth/session', async (req: AuthRequest, res) => {
+  // Sync non-privileged user profile metadata after Supabase signIn / signUp and record lastLoginAt
+  app.post('/api/auth/sync-profile', requireAuth, rateLimit(40, 60000), async (req: AuthRequest, res) => {
     try {
-      await optionalAuth(req, res, async () => {
-        // Check cookie user session explicitly so unverified/pending-Aadhaar users also restore cleanly
-        const cookieHeader = req.headers.cookie;
-        if (!cookieHeader) {
-          return res.json({ authenticated: false, user: null, adminUser: null });
-        }
-        const rawUserCookie = cookieHeader
-          .split(';')
-          .map((p) => p.trim())
-          .find((p) => p.startsWith(`${USER_SESSION_COOKIE}=`))
-          ?.slice(`${USER_SESSION_COOKIE}=`.length);
-
-        let safeUser: ReturnType<typeof serializeSafeUser> | null = null;
-        let csrfToken: string | null = null;
-        let authUser: Awaited<ReturnType<typeof loadAuthUserByProfileId>> | null = null;
-
-        if (rawUserCookie) {
-          let decodedCookie = rawUserCookie;
-          try {
-            decodedCookie = decodeURIComponent(rawUserCookie);
-          } catch {
-            decodedCookie = rawUserCookie;
-          }
-          const [sess] = await db
-            .select()
-            .from(userSessions)
-            .where(
-              and(
-                eq(userSessions.sessionTokenHash, hashSecretToken(decodedCookie)),
-                eq(userSessions.sessionType, 'user'),
-                sql`${userSessions.revokedAt} IS NULL`,
-                sql`${userSessions.expiresAt} > now()`
-              )
-            )
-            .limit(1);
-
-          if (sess?.userId) {
-            const [usr] = await db.select().from(users).where(eq(users.id, sess.userId)).limit(1);
-            if (usr && usr.accountStatus !== 'suspended') {
-              safeUser = serializeSafeUser(usr);
-              const rotatedCsrf = generateRandomToken(24);
-              await db
-                .update(userSessions)
-                .set({ csrfTokenHash: hashSecretToken(rotatedCsrf), lastSeenAt: new Date() })
-                .where(eq(userSessions.id, sess.id));
-              csrfToken = rotatedCsrf;
-              if (usr.profileId) {
-                authUser = await loadAuthUserByProfileId(usr.profileId);
-              }
-            }
-          }
-        }
-
-        res.json({
-          authenticated: Boolean(safeUser),
-          user: safeUser,
-          csrfToken,
-          authUser,
-          bearerToken:
-            safeUser?.profileId && safeUser.aadhaarStatus === 'VERIFIED'
-              ? signSessionToken({
-                  uid: `usr-${safeUser.id}`,
-                  profileId: safeUser.profileId,
-                  email: safeUser.email,
-                })
-              : null,
-        });
-      });
-    } catch (err) {
-      console.error('Error reading session:', err);
-      res.status(500).json({ error: 'Unable to check session.' });
-    }
-  });
-
-  // Step 1: Register User (Argon2id + Create Account -> Redirect to Aadhaar Verification)
-  app.post('/api/auth/register', rateLimit(8, 60000), async (req, res) => {
-    try {
-      const body = (req.body || {}) as Record<string, unknown>;
-      const fullName = String(body.fullName || '').trim().slice(0, 120);
-      const cleanEmail = normalizeEmailAddress(String(body.email || ''));
-      const cleanMobile = normalizeIndianMobile(String(body.mobileNumber || ''));
-      const password = String(body.password || '');
-      const confirmPassword = String(body.confirmPassword || '');
-      const gender = String(body.gender || '').trim().toLowerCase();
-      const address = String(body.address || '').trim().slice(0, 300);
-      const state = String(body.state || '').trim().slice(0, 80);
-      const city = String(body.city || '').trim().slice(0, 80);
-      const pinCode = String(body.pinCode || '').trim();
-      const acceptTerms = Boolean(body.acceptTerms);
-      const acceptPrivacy = Boolean(body.acceptPrivacy);
-
-      if (fullName.length < 2) {
-        return res.status(400).json({ error: 'Full Name must contain at least 2 characters.' });
-      }
-      if (!cleanEmail) {
-        return res.status(400).json({ error: 'Please enter a valid Email Address.' });
-      }
-      if (!cleanMobile) {
-        return res.status(400).json({ error: 'Please enter a valid 10-digit Indian mobile number (or E.164 format).' });
-      }
-      const pwdCheck = validatePasswordStrength(password);
-      if (!pwdCheck.ok) {
-        return res.status(400).json({ error: pwdCheck.error });
-      }
-      if (password !== confirmPassword) {
-        return res.status(400).json({ error: 'Password and Confirm Password do not match.' });
-      }
-      const dobCheck = validateDobAndAge(String(body.dateOfBirth || ''));
-      if (!dobCheck.ok) {
-        return res.status(400).json({ error: dobCheck.error });
-      }
-      if (!ALLOWED_GENDERS.has(gender)) {
-        return res.status(400).json({ error: 'Invalid gender selection.' });
-      }
-      if (address.length < 5) {
-        return res.status(400).json({ error: 'Please enter your complete residential address.' });
-      }
-      if (state.length < 2 || city.length < 2) {
-        return res.status(400).json({ error: 'State and City are required.' });
-      }
-      if (!/^\d{6}$/.test(pinCode)) {
-        return res.status(400).json({ error: 'Please enter a valid 6-digit PIN Code.' });
-      }
-      if (!acceptTerms || !acceptPrivacy) {
-        return res.status(400).json({
-          error: 'You must accept both Terms and Conditions and Privacy Policy to register.',
-        });
-      }
-
-      // Check duplicate email or mobile
-      const [existingEmail] = await db
-        .select({ id: users.id })
-        .from(users)
-        .where(eq(users.email, cleanEmail))
-        .limit(1);
-      if (existingEmail) {
-        return res.status(409).json({
-          error: 'An account with this email address is already registered. Please sign in instead.',
-        });
-      }
-
-      const [existingMobile] = await db
-        .select({ id: users.id })
-        .from(users)
-        .where(eq(users.mobileNumber, cleanMobile))
-        .limit(1);
-      if (existingMobile) {
-        return res.status(409).json({
-          error: 'This mobile number is already registered with another account.',
-        });
-      }
-
-      const passwordHash = await hashPasswordArgon2id(password);
-      const encEmail = encryptCredentialField(cleanEmail);
-      const now = new Date();
-
-      const createdUser = await db.transaction(async (tx) => {
-        const tempUid = `usr-${crypto.randomUUID()}`;
-        const [profileRow] = await tx
-          .insert(profiles)
-          .values({
-            uid: tempUid,
-            fullName,
-            email: cleanEmail,
-            encryptedEmail: encEmail,
-            encryptedUsername: encEmail,
-            phone: cleanMobile,
-            dateOfBirth: dobCheck.cleanDob,
-            address,
-            gender,
-            city,
-            state,
-            mobileVerified: false,
-            emailVerified: true,
-            isDemo: false,
-          })
-          .returning();
-
-        const isOwnerAdmin = isConfiguredAdminEmail(cleanEmail);
-        const [usr] = await tx
-          .insert(users)
-          .values({
-            email: cleanEmail,
-            mobileNumber: cleanMobile,
-            passwordHash,
-            fullName,
-            dateOfBirth: dobCheck.cleanDob,
-            gender,
-            address,
-            state,
-            city,
-            pinCode,
-            termsAcceptedAt: now,
-            privacyAcceptedAt: now,
-            emailVerified: true,
-            emailVerifiedAt: now,
-            aadhaarStatus: isOwnerAdmin ? 'VERIFIED' : 'NOT_STARTED',
-            verificationMethod: 'aadhaar_provider',
-            accountStatus: isOwnerAdmin ? 'active' : 'pending_verification',
-            profileId: profileRow.id,
-          })
-          .returning();
-
-        await tx
-          .update(profiles)
-          .set({ uid: `usr-${usr.id}` })
-          .where(eq(profiles.id, profileRow.id));
-
-        await tx
-          .insert(passengerProfiles)
-          .values({ profileId: profileRow.id, preferredCity: city })
-          .onConflictDoNothing();
-
-        await tx
-          .insert(userRoles)
-          .values({ profileId: profileRow.id, role: 'passenger' })
-          .onConflictDoNothing();
-
-        if (isOwnerAdmin) {
-          await tx
-            .insert(userRoles)
-            .values({ profileId: profileRow.id, role: 'super_admin' })
-            .onConflictDoNothing();
-          await tx
-            .insert(adminUsers)
-            .values({
-              email: cleanEmail,
-              fullName,
-              passwordHash,
-              role: 'super_admin',
-              department: 'Executive Administration',
-              phone: cleanMobile,
-              isActive: true,
-            })
-            .onConflictDoNothing();
-        }
-
-        await tx.insert(aadhaarVerifications).values({
-          userId: usr.id,
-          providerName: getAadhaarProviderConfig().providerName,
-          providerTransactionId: `init_${crypto.randomUUID()}`,
-          status: 'NOT_STARTED',
-          consentAccepted: false,
-        });
-
-        await writeAuditLog(
-          {
-            userId: usr.id,
-            actorProfileId: profileRow.id,
-            actorEmail: cleanEmail,
-            actorRole: 'user',
-            action: 'USER_REGISTERED_PENDING_AADHAAR',
-            entityType: 'users',
-            entityId: usr.id,
-            details: { city, state },
-            ipAddress: req.ip || '',
-          },
-          tx
-        );
-
-        return usr;
-      });
-
-      const session = await createUserCookieSession({
-        req,
-        res,
-        user: createdUser,
-        rememberMe: false,
-      });
-
-      if (getMailConfigStatus().configured) {
-        const welcome = buildWelcomeUserEmailContent({
-          fullName: createdUser.fullName,
-          email: cleanEmail,
-          city: createdUser.city,
-          state: createdUser.state,
-        });
-        void sendTransactionalEmail({ to: cleanEmail, ...welcome }).catch(() => {});
-      }
-
-      res.status(201).json({
-        ok: true,
-        email: cleanEmail,
-        aadhaarStatus: createdUser.aadhaarStatus,
-        redirectTo: 'aadhaar-verify',
-        user: serializeSafeUser(createdUser),
-        csrfToken: session.csrfToken,
-        message: 'Account created! Complete mandatory Aadhaar verification to activate your account.',
-      });
-    } catch (err) {
-      console.error('Registration error:', err);
-      res.status(500).json({ error: 'Unable to complete registration right now.' });
-    }
-  });
-
-  async function safeWriteLoginAudit(params: Parameters<typeof writeAuditLog>[0]) {
-    try {
-      await writeAuditLog(params);
-    } catch (auditErr) {
-      console.warn('Login audit log warning:', auditErr instanceof Error ? auditErr.message : auditErr);
-    }
-  }
-
-  async function runDbWithTransientRetry<T>(fn: () => Promise<T>): Promise<T> {
-    try {
-      return await fn();
-    } catch (err: any) {
-      const msg = String(err?.message || '').toLowerCase();
-      const code = String(err?.code || '');
-      const isTransient =
-        code === 'ECONNRESET' ||
-        code === 'ETIMEDOUT' ||
-        code === '57P01' ||
-        msg.includes('connection terminated') ||
-        msg.includes('econnreset') ||
-        msg.includes('socket');
-      if (!isTransient) throw err;
-      return await fn();
-    }
-  }
-
-  // Login (Email ID as username + Argon2id password + Remember Me + Mandatory Aadhaar gate + Admin/Team Staff support)
-  app.post('/api/auth/login', rateLimit(20, 60000), async (req, res) => {
-    try {
-      const { email, password, rememberMe } = (req.body || {}) as {
-        email?: string;
-        password?: string;
-        rememberMe?: boolean;
-      };
-
-      const cleanEmail = normalizeEmailAddress(email || '');
-      if (!cleanEmail) {
-        return res.status(400).json({ error: 'Please enter a valid email address.' });
-      }
-      if (!password || typeof password !== 'string') {
-        return res.status(400).json({ error: 'Please enter your password.' });
-      }
-
-      try {
-        await ensureEnvAdminUserIfConfigured();
-      } catch (envAdmErr) {
-        console.warn('ensureEnvAdminUserIfConfigured warning:', envAdmErr instanceof Error ? envAdmErr.message : envAdmErr);
-      }
-
-      const [usr, adm] = await runDbWithTransientRetry(async () => {
-        const [u] = await db.select().from(users).where(eq(users.email, cleanEmail)).limit(1);
-        const [a] = await db.select().from(adminUsers).where(eq(adminUsers.email, cleanEmail)).limit(1);
-        return [u, a] as const;
-      });
-
-      if (!usr && !adm) {
-        return res.status(404).json({
-          code: 'ACCOUNT_NOT_FOUND',
-          error: 'Your account is not registered. Please create a new account.',
-        });
-      }
-
-      // Admin-only account (e.g., team role staff or admin without a regular user row)
-      if (!usr && adm) {
-        if (!adm.isActive) {
-          return res.status(403).json({ error: 'This administrator account has been deactivated.' });
-        }
-        const okAdmin = await verifyPasswordArgon2id(adm.passwordHash, password);
-        if (adm.lockedUntil && adm.lockedUntil > new Date() && !(isConfiguredAdminEmail(cleanEmail) && okAdmin)) {
-          return res.status(423).json({
-            error: 'Administrator account temporarily locked due to repeated failed sign-in attempts.',
-          });
-        }
-        if (!okAdmin) {
-          const nextAttempts = adm.failedLoginAttempts + 1;
-          await db
-            .update(adminUsers)
-            .set({
-              failedLoginAttempts: nextAttempts,
-              lockedUntil: nextAttempts >= 5 ? new Date(Date.now() + 15 * 60 * 1000) : null,
-            })
-            .where(eq(adminUsers.id, adm.id));
-          await safeWriteLoginAudit({
-            adminUserId: adm.id,
-            actorEmail: adm.email,
-            actorRole: adm.role,
-            action: 'ADMIN_LOGIN_FAILED',
-            entityType: 'admin_users',
-            entityId: adm.id,
-            ipAddress: req.ip || '',
-          });
-          return res.status(401).json({
-            error: 'Invalid email or password. Please check your credentials and try again.',
-          });
-        }
-
-        await db
-          .update(adminUsers)
-          .set({ failedLoginAttempts: 0, lockedUntil: null, lastLoginAt: new Date() })
-          .where(eq(adminUsers.id, adm.id));
-
-        const rawAdminSession = generateRandomToken(32);
-        const rawAdminCsrf = generateRandomToken(24);
-        const ttlMs = 8 * 3600 * 1000;
-        await db.insert(userSessions).values({
-          adminUserId: adm.id,
-          sessionType: 'admin',
-          sessionTokenHash: hashSecretToken(rawAdminSession),
-          csrfTokenHash: hashSecretToken(rawAdminCsrf),
-          rememberMe: false,
-          ipAddress: req.ip || '',
-          userAgent: String(req.headers['user-agent'] || '').slice(0, 250),
-          expiresAt: new Date(Date.now() + ttlMs),
-        });
-        setAuthCookie(req, res, ADMIN_SESSION_COOKIE, rawAdminSession, ttlMs);
-
-        await safeWriteLoginAudit({
-          adminUserId: adm.id,
-          actorEmail: adm.email,
-          actorRole: adm.role,
-          action: 'ADMIN_LOGIN_SUCCESS',
-          entityType: 'admin_users',
-          entityId: adm.id,
-          ipAddress: req.ip || '',
-        });
-
-        const { roleName, permissions } = await resolveAdminPermissionsAndRole(adm);
-        return res.json({
-          ok: true,
-          authenticated: true,
-          verified: true,
-          redirectTo: 'admin',
-          adminUser: {
-            id: adm.id,
-            email: adm.email,
-            fullName: adm.fullName,
-            role: adm.role,
-            roleName,
-            teamRoleId: adm.teamRoleId || null,
-            permissions,
-            department: adm.department || 'Platform Administration',
-            phone: adm.phone || '',
-          },
-          adminCsrfToken: rawAdminCsrf,
-        });
-      }
-
-      if (!usr) {
-        return res.status(404).json({
-          code: 'ACCOUNT_NOT_FOUND',
-          error: 'Your account is not registered. Please create a new account.',
-        });
-      }
-
-      const isOwnerLogin = isConfiguredAdminEmail(cleanEmail);
-      const validPassword = await verifyPasswordArgon2id(usr.passwordHash, password);
-
-      if (usr.lockedUntil && usr.lockedUntil > new Date() && !(isOwnerLogin && validPassword)) {
-        const minsLeft = Math.max(1, Math.ceil((usr.lockedUntil.getTime() - Date.now()) / 60000));
-        return res.status(423).json({
-          error: `Too many failed login attempts. Try again in ${minsLeft} minute(s) or reset your password.`,
-        });
-      }
-
-      if (usr.accountStatus === 'suspended' && !isOwnerLogin) {
-        return res.status(403).json({
-          code: 'ACCOUNT_SUSPENDED',
-          error: 'This account has been suspended. Please contact support.',
-        });
-      }
-
-      if (!validPassword) {
-        // Fallback: if an active admin account shares this email and the password matches adminUsers.passwordHash, allow admin session sign-in
-        if (
-          adm &&
-          adm.isActive &&
-          ((!adm.lockedUntil || adm.lockedUntil <= new Date()) || isOwnerLogin)
-        ) {
-          const validAdmPwd = await verifyPasswordArgon2id(adm.passwordHash, password);
-          if (validAdmPwd) {
-            await db
-              .update(adminUsers)
-              .set({ failedLoginAttempts: 0, lockedUntil: null, lastLoginAt: new Date() })
-              .where(eq(adminUsers.id, adm.id));
-            if (isOwnerLogin) {
-              await db
-                .update(users)
-                .set({
-                  passwordHash: adm.passwordHash,
-                  aadhaarStatus: 'VERIFIED',
-                  accountStatus: 'active',
-                  emailVerified: true,
-                  failedLoginAttempts: 0,
-                  lockedUntil: null,
-                  updatedAt: new Date(),
-                })
-                .where(eq(users.id, usr.id));
-            }
-            const rawAdminSession = generateRandomToken(32);
-            const rawAdminCsrf = generateRandomToken(24);
-            const ttlMs = 8 * 3600 * 1000;
-            await db.insert(userSessions).values({
-              adminUserId: adm.id,
-              sessionType: 'admin',
-              sessionTokenHash: hashSecretToken(rawAdminSession),
-              csrfTokenHash: hashSecretToken(rawAdminCsrf),
-              rememberMe: false,
-              ipAddress: req.ip || '',
-              userAgent: String(req.headers['user-agent'] || '').slice(0, 250),
-              expiresAt: new Date(Date.now() + ttlMs),
-            });
-            setAuthCookie(req, res, ADMIN_SESSION_COOKIE, rawAdminSession, ttlMs);
-            const { roleName, permissions } = await resolveAdminPermissionsAndRole(adm);
-            await safeWriteLoginAudit({
-              adminUserId: adm.id,
-              actorEmail: adm.email,
-              actorRole: adm.role,
-              action: 'ADMIN_LOGIN_SUCCESS',
-              entityType: 'admin_users',
-              entityId: adm.id,
-              ipAddress: req.ip || '',
-            });
-            return res.json({
-              ok: true,
-              authenticated: true,
-              verified: true,
-              redirectTo: 'admin',
-              adminUser: {
-                id: adm.id,
-                email: adm.email,
-                fullName: adm.fullName,
-                role: adm.role,
-                roleName,
-                teamRoleId: adm.teamRoleId || null,
-                permissions,
-                department: adm.department || 'Platform Administration',
-                phone: adm.phone || '',
-              },
-              adminCsrfToken: rawAdminCsrf,
-            });
-          }
-        }
-
-        const nextAttempts = usr.failedLoginAttempts + 1;
-        const shouldLock = nextAttempts >= 5;
-        await db
-          .update(users)
-          .set({
-            failedLoginAttempts: nextAttempts,
-            lockedUntil: shouldLock ? new Date(Date.now() + 15 * 60 * 1000) : null,
-          })
-          .where(eq(users.id, usr.id));
-
-        await safeWriteLoginAudit({
-          userId: usr.id,
-          actorEmail: cleanEmail,
-          actorRole: 'user',
-          action: shouldLock ? 'USER_LOGIN_LOCKED' : 'USER_LOGIN_FAILED',
-          entityType: 'users',
-          entityId: usr.id,
-          ipAddress: req.ip || '',
-        });
-
-        return res.status(401).json({
-          error: shouldLock
-            ? 'Too many incorrect password attempts. Your account is temporarily locked for 15 minutes.'
-            : 'Invalid email or password. Please check your credentials and try again.',
-        });
-      }
-
-      // Reset failed attempt counter (and ensure configured owner email stays verified/active + super_admin)
-      const [updatedUser] = await runDbWithTransientRetry(() =>
-        db
-          .update(users)
-          .set({
-            failedLoginAttempts: 0,
-            lockedUntil: null,
-            lastLoginAt: new Date(),
-            ...(isOwnerLogin
-              ? {
-                  aadhaarStatus: 'VERIFIED',
-                  accountStatus: 'active',
-                  emailVerified: true,
-                  emailVerifiedAt: usr.emailVerifiedAt || new Date(),
-                }
-              : {}),
-          })
-          .where(eq(users.id, usr.id))
-          .returning()
-      );
-
-      if (isOwnerLogin && updatedUser.profileId) {
-        try {
-          await db
-            .insert(userRoles)
-            .values({ profileId: updatedUser.profileId, role: 'super_admin' })
-            .onConflictDoNothing();
-        } catch (roleSyncErr) {
-          console.warn('Owner role sync warning:', roleSyncErr instanceof Error ? roleSyncErr.message : roleSyncErr);
-        }
-      }
-
-      const session = await createUserCookieSession({
-        req,
-        res,
-        user: updatedUser,
-        rememberMe: Boolean(rememberMe),
-      });
-
-      const verified = updatedUser.aadhaarStatus === 'VERIFIED';
-      let authUser: Awaited<ReturnType<typeof loadAuthUserByProfileId>> = null;
-      if (verified && updatedUser.profileId) {
-        try {
-          authUser = await loadAuthUserByProfileId(updatedUser.profileId);
-        } catch (profileErr) {
-          console.warn('Login profile load warning:', profileErr instanceof Error ? profileErr.message : profileErr);
-        }
-      }
-
-      // If this user has an active adminUsers account (or is the configured owner email), issue admin session cookie
-      let signedInAdmin: {
-        id: string;
-        email: string;
-        fullName: string;
-        role: string;
-        roleName: string;
-        teamRoleId: string | null;
-        permissions: string[];
-        department: string;
-        phone: string;
-      } | null = null;
-      let adminCsrfToken: string | null = null;
-
-      let effectiveAdm = adm;
-      if (!effectiveAdm && isOwnerLogin) {
-        try {
-          const [createdAdm] = await db
-            .insert(adminUsers)
-            .values({
-              email: cleanEmail,
-              fullName: updatedUser.fullName || 'Abhishek Basam',
-              passwordHash: updatedUser.passwordHash,
-              role: 'super_admin',
-              department: 'Executive Administration',
-              phone: updatedUser.mobileNumber || '',
-              isActive: true,
-            })
-            .onConflictDoNothing()
-            .returning();
-          effectiveAdm = createdAdm || (await db.select().from(adminUsers).where(eq(adminUsers.email, cleanEmail)).limit(1))[0];
-        } catch (admCreateErr) {
-          console.warn('Owner adminUsers auto-provision warning:', admCreateErr instanceof Error ? admCreateErr.message : admCreateErr);
-        }
-      }
-
-      if (
-        effectiveAdm &&
-        (isOwnerLogin || (effectiveAdm.isActive && (!effectiveAdm.lockedUntil || effectiveAdm.lockedUntil <= new Date())))
-      ) {
-        const matchesAdminPwd = isOwnerLogin
-          ? true
-          : await verifyPasswordArgon2id(effectiveAdm.passwordHash, password);
-        if (matchesAdminPwd) {
-          try {
-            await db
-              .update(adminUsers)
-              .set({
-                failedLoginAttempts: 0,
-                lockedUntil: null,
-                lastLoginAt: new Date(),
-                ...(isOwnerLogin
-                  ? {
-                      role: 'super_admin',
-                      isActive: true,
-                      passwordHash: updatedUser.passwordHash,
-                    }
-                  : {}),
-              })
-              .where(eq(adminUsers.id, effectiveAdm.id));
-            const rawAdminSession = generateRandomToken(32);
-            const rawAdminCsrf = generateRandomToken(24);
-            const admTtlMs = 8 * 3600 * 1000;
-            await db.insert(userSessions).values({
-              adminUserId: effectiveAdm.id,
-              sessionType: 'admin',
-              sessionTokenHash: hashSecretToken(rawAdminSession),
-              csrfTokenHash: hashSecretToken(rawAdminCsrf),
-              rememberMe: false,
-              ipAddress: req.ip || '',
-              userAgent: String(req.headers['user-agent'] || '').slice(0, 250),
-              expiresAt: new Date(Date.now() + admTtlMs),
-            });
-            setAuthCookie(req, res, ADMIN_SESSION_COOKIE, rawAdminSession, admTtlMs);
-            const { roleName, permissions } = await resolveAdminPermissionsAndRole(
-              isOwnerLogin ? { ...effectiveAdm, role: 'super_admin', isActive: true } : effectiveAdm
-            );
-            signedInAdmin = {
-              id: effectiveAdm.id,
-              email: effectiveAdm.email,
-              fullName: effectiveAdm.fullName,
-              role: isOwnerLogin ? 'super_admin' : effectiveAdm.role,
-              roleName,
-              teamRoleId: effectiveAdm.teamRoleId || null,
-              permissions,
-              department: effectiveAdm.department || 'Platform Administration',
-              phone: effectiveAdm.phone || '',
-            };
-            adminCsrfToken = rawAdminCsrf;
-          } catch (admSessErr) {
-            console.warn('Dual admin session warning:', admSessErr instanceof Error ? admSessErr.message : admSessErr);
-          }
-        }
-      }
-
-      await safeWriteLoginAudit({
-        userId: updatedUser.id,
-        actorProfileId: updatedUser.profileId,
-        actorEmail: updatedUser.email,
-        actorRole: signedInAdmin ? signedInAdmin.role : 'user',
-        action: verified ? 'USER_LOGIN_SUCCESS' : 'USER_LOGIN_AADHAAR_PENDING',
-        entityType: 'users',
-        entityId: updatedUser.id,
-        details: { aadhaarStatus: updatedUser.aadhaarStatus, adminSessionIssued: Boolean(signedInAdmin) },
-        ipAddress: req.ip || '',
-      });
-
-      res.json({
-        ok: true,
-        authenticated: true,
-        verified,
-        aadhaarStatus: updatedUser.aadhaarStatus,
-        redirectTo: signedInAdmin ? 'admin' : verified ? 'dashboard' : 'aadhaar-verify',
-        user: serializeSafeUser(updatedUser),
-        csrfToken: session.csrfToken,
-        token: verified ? session.bearerToken : null,
-        authUser,
-        adminUser: signedInAdmin,
-        adminCsrfToken,
-      });
-    } catch (err) {
-      console.error('Login error:', err);
-      res.status(500).json({ error: 'Sign-in failed. Please try again.' });
-    }
-  });
-
-  app.post('/api/auth/logout', optionalAuth, async (req: AuthRequest, res) => {
-    try {
-      const cookies = (req.headers.cookie || '')
-        .split(';')
-        .map((c) => c.trim())
-        .find((c) => c.startsWith(`${USER_SESSION_COOKIE}=`));
-      if (cookies) {
-        const raw = decodeURIComponent(cookies.slice(`${USER_SESSION_COOKIE}=`.length));
-        await db
-          .update(userSessions)
-          .set({ revokedAt: new Date() })
-          .where(eq(userSessions.sessionTokenHash, hashSecretToken(raw)));
-      }
-      clearAuthCookie(req, res, USER_SESSION_COOKIE);
-      res.json({ ok: true });
-    } catch {
-      clearAuthCookie(req, res, USER_SESSION_COOKIE);
-      res.json({ ok: true });
-    }
-  });
-
-  // Forgot Password & Single-Use Reset Token
-  app.post('/api/auth/forgot-password', rateLimit(5, 60000), async (req, res) => {
-    try {
-      const cleanEmail = normalizeEmailAddress(String((req.body || {}).email || ''));
-      if (!cleanEmail) {
-        return res.status(400).json({ error: 'Please enter a valid email address.' });
-      }
-      const mailStatus = getMailConfigStatus();
-      if (!mailStatus.configured) {
-        return res.status(503).json({
-          mailConfigured: false,
-          error:
-            'Transactional email delivery is not configured yet. Set SMTP_HOST, SMTP_USER, SMTP_PASS (or RESEND_API_KEY) in Secrets.',
-        });
-      }
-
-      const [usr] = await db.select().from(users).where(eq(users.email, cleanEmail)).limit(1);
-      if (usr && usr.accountStatus !== 'suspended') {
-        const rawToken = generateRandomToken(32);
-        const expiryMinutes = 30;
-        const expiresAt = new Date(Date.now() + expiryMinutes * 60 * 1000);
-
-        await db.insert(passwordResetTokens).values({
-          userId: usr.id,
-          tokenHash: hashSecretToken(rawToken),
-          expiresAt,
-          requestedIp: req.ip || '',
-        });
-
-        const resetUrl = `${getAppOrigin(req)}/?reset_token=${encodeURIComponent(rawToken)}`;
-        const content = buildPasswordResetEmailContent({
-          fullName: usr.fullName,
-          resetUrl,
-          expiryMinutes,
-        });
-        await sendTransactionalEmail({ to: usr.email, ...content });
-
-        await writeAuditLog({
-          userId: usr.id,
-          actorEmail: usr.email,
-          actorRole: 'user',
-          action: 'PASSWORD_RESET_REQUESTED',
-          entityType: 'users',
-          entityId: usr.id,
-          ipAddress: req.ip || '',
-        });
-      }
-
-      // Always return non-enumerating success response for security
-      res.json({
-        ok: true,
-        message:
-          'If an account exists for that email address, a secure time-limited password reset link has been sent.',
-      });
-    } catch (err) {
-      console.error('Forgot password error:', err);
-      res.status(500).json({ error: 'Unable to process password reset request.' });
-    }
-  });
-
-  app.post('/api/auth/reset-password', rateLimit(10, 60000), async (req, res) => {
-    try {
-      const { token, newPassword, confirmPassword } = (req.body || {}) as {
-        token?: string;
-        newPassword?: string;
-        confirmPassword?: string;
-      };
-      const rawToken = (token || '').trim();
-      if (!rawToken) {
-        return res.status(400).json({ error: 'Password reset token is required.' });
-      }
-      const pwdCheck = validatePasswordStrength(newPassword || '');
-      if (!pwdCheck.ok) {
-        return res.status(400).json({ error: pwdCheck.error });
-      }
-      if (newPassword !== confirmPassword) {
-        return res.status(400).json({ error: 'New password and confirmation do not match.' });
-      }
-
-      const tokenHash = hashSecretToken(rawToken);
-      const [resetRow] = await db
-        .select()
-        .from(passwordResetTokens)
-        .where(eq(passwordResetTokens.tokenHash, tokenHash))
-        .limit(1);
-
-      if (!resetRow || resetRow.usedAt || resetRow.expiresAt < new Date()) {
-        return res.status(400).json({ error: 'This password reset link is invalid or has expired.' });
-      }
-
-      const newHash = await hashPasswordArgon2id(newPassword!);
-      const updatedUser = await db.transaction(async (tx) => {
-        const now = new Date();
-        await tx
-          .update(passwordResetTokens)
-          .set({ usedAt: now })
-          .where(eq(passwordResetTokens.id, resetRow.id));
-
-        const [usr] = await tx
-          .update(users)
-          .set({
-            passwordHash: newHash,
-            failedLoginAttempts: 0,
-            lockedUntil: null,
-            updatedAt: now,
-          })
-          .where(eq(users.id, resetRow.userId))
-          .returning();
-
-        // Revoke all existing sessions for security
-        await tx
-          .update(userSessions)
-          .set({ revokedAt: now })
-          .where(eq(userSessions.userId, usr.id));
-
-        await writeAuditLog(
-          {
-            userId: usr.id,
-            actorEmail: usr.email,
-            actorRole: 'user',
-            action: 'PASSWORD_RESET_COMPLETED',
-            entityType: 'users',
-            entityId: usr.id,
-            ipAddress: req.ip || '',
-          },
-          tx
-        );
-
-        return usr;
-      });
-
-      // Notify user by email
-      if (getMailConfigStatus().configured) {
-        const notice = buildPasswordChangedEmailContent({
-          fullName: updatedUser.fullName,
-          timestampIso: new Date().toISOString(),
-        });
-        await sendTransactionalEmail({ to: updatedUser.email, ...notice }).catch(() => {});
-      }
-
-      res.json({ ok: true, message: 'Password updated successfully. You may now sign in with your new password.' });
-    } catch (err) {
-      console.error('Reset password error:', err);
-      res.status(500).json({ error: 'Failed to reset password.' });
-    }
-  });
-
-  // =========================================================================
-  // STEP 3: MANDATORY AADHAAR VERIFICATION (UIDAI PROVIDER + ALTERNATIVE KYC)
-  // =========================================================================
-
-  app.get('/api/aadhaar/status', requireUserSession, async (req: AuthRequest, res) => {
-    try {
-      const usr = req.sessionUser!;
-      const providerCfg = getAadhaarProviderConfig();
-      const [latest] = await db
-        .select()
-        .from(aadhaarVerifications)
-        .where(eq(aadhaarVerifications.userId, usr.id))
-        .orderBy(desc(aadhaarVerifications.createdAt))
-        .limit(1);
-
-      res.json({
-        fullName: usr.fullName,
-        email: usr.email,
-        aadhaarStatus: usr.aadhaarStatus,
-        verificationMethod: usr.verificationMethod,
-        providerConfigured: providerCfg.configured,
-        providerName: providerCfg.providerName,
-        verificationRecord: latest
-          ? {
-              id: latest.id,
-              providerName: latest.providerName,
-              providerTransactionId: latest.providerTransactionId,
-              verificationMethod: latest.verificationMethod,
-              status: latest.status,
-              consentAccepted: latest.consentAccepted,
-              consentTimestamp: latest.consentTimestamp,
-              maskedAadhaar: latest.maskedAadhaar,
-              alternativeIdType: latest.alternativeIdType,
-              alternativeIdLast4: latest.alternativeIdLast4,
-              failureReason: latest.failureReason,
-              verifiedAt: latest.verifiedAt,
-              updatedAt: latest.updatedAt,
-            }
-          : null,
-      });
-    } catch (err) {
-      console.error('Error loading Aadhaar verification status:', err);
-      res.status(500).json({ error: 'Unable to load Aadhaar verification status.' });
-    }
-  });
-
-  app.post(
-    '/api/aadhaar/initiate',
-    requireUserSession,
-    requireCsrfProtection,
-    rateLimit(6, 60000),
-    async (req: AuthRequest, res) => {
-      try {
-        const usr = req.sessionUser!;
-
-        const { consentAccepted } = (req.body || {}) as { consentAccepted?: boolean };
-        if (!consentAccepted) {
-          return res.status(400).json({
-            error: 'Explicit user consent is legally required before starting Aadhaar verification.',
-          });
-        }
-
-        const transactionId = `rm_aad_${crypto.randomUUID()}`;
-        const origin = getAppOrigin(req);
-        const sessionRes = await initiateAuthorizedAadhaarSession({
-          transactionId,
-          userId: usr.id,
-          fullName: usr.fullName,
-          callbackUrl: `${origin}/api/aadhaar/callback`,
-          redirectUrl: `${origin}/api/aadhaar/redirect-callback?tx=${encodeURIComponent(transactionId)}`,
-        });
-
-        if (!sessionRes.ok) {
-          return res.status(sessionRes.notConfigured ? 503 : 502).json({
-            code: sessionRes.notConfigured ? 'AADHAAR_PROVIDER_NOT_CONFIGURED' : 'AADHAAR_PROVIDER_ERROR',
-            providerConfigured: !sessionRes.notConfigured,
-            error: sessionRes.error,
-          });
-        }
-
-        const now = new Date();
-        await db.transaction(async (tx) => {
-          await tx.insert(aadhaarVerifications).values({
-            userId: usr.id,
-            providerName: sessionRes.providerName,
-            providerTransactionId: transactionId,
-            providerReferenceId: sessionRes.providerReferenceId || transactionId,
-            verificationMethod: 'aadhaar_provider',
-            status: 'PENDING',
-            consentAccepted: true,
-            consentTimestamp: now,
-            expiresAt: new Date(now.getTime() + 30 * 60 * 1000),
-          });
-
-          await tx
-            .update(users)
-            .set({
-              aadhaarStatus: 'PENDING',
-              verificationMethod: 'aadhaar_provider',
-              updatedAt: now,
-            })
-            .where(eq(users.id, usr.id));
-
-          await writeAuditLog(
-            {
-              userId: usr.id,
-              actorEmail: usr.email,
-              actorRole: 'user',
-              action: 'AADHAAR_VERIFICATION_INITIATED',
-              entityType: 'aadhaar_verifications',
-              entityId: transactionId,
-              details: { providerName: sessionRes.providerName },
-              ipAddress: req.ip || '',
-            },
-            tx
-          );
-        });
-
-        res.json({
-          ok: true,
-          transactionId,
-          status: 'PENDING',
-          redirectUrl: sessionRes.redirectUrl,
-        });
-      } catch (err) {
-        console.error('Aadhaar initiate error:', err);
-        res.status(500).json({ error: 'Unable to initiate Aadhaar verification.' });
-      }
-    }
-  );
-
-  // Server-to-server callback from authorized UIDAI-compliant provider
-  app.post('/api/aadhaar/callback', async (req, res) => {
-    try {
-      const rawBody =
-        (req as express.Request & { rawBody?: string }).rawBody ||
-        JSON.stringify(req.body || {});
-      const signatureHeader = String(
-        req.headers['x-aadhaar-signature'] ||
-          req.headers['x-webhook-signature'] ||
-          req.headers['x-signature'] ||
-          ''
-      );
-      const timestampHeader = String(req.headers['x-webhook-timestamp'] || '');
-
-      const sigCheck = verifyAadhaarCallbackSignature({
-        rawBody,
-        signatureHeader,
-        timestampHeader: timestampHeader || undefined,
-      });
-
-      if (!sigCheck.ok) {
-        return res.status(401).json({ error: sigCheck.reason || 'Invalid callback signature.' });
-      }
-
-      const payload = (req.body || {}) as {
-        transactionId?: string;
-        providerReferenceId?: string;
-        status?: string;
-        maskedAadhaar?: string;
-        last4?: string;
-        failureReason?: string;
-      };
-
-      const txId = (payload.transactionId || '').trim();
-      const rawStatus = (payload.status || '').trim().toUpperCase();
-      const allowedStatuses = new Set(['PENDING', 'VERIFIED', 'FAILED', 'REJECTED', 'EXPIRED']);
-      if (!txId || !allowedStatuses.has(rawStatus)) {
-        return res.status(400).json({ error: 'Invalid Aadhaar callback payload.' });
-      }
-
-      const [record] = await db
-        .select()
-        .from(aadhaarVerifications)
-        .where(eq(aadhaarVerifications.providerTransactionId, txId))
-        .limit(1);
-
-      if (!record) {
-        return res.status(404).json({ error: 'Verification transaction not found.' });
-      }
-
-      const safeMasked = sanitizeMaskedAadhaar(payload.maskedAadhaar || payload.last4 || '');
-      const now = new Date();
-
-      await db.transaction(async (tx) => {
-        await tx
-          .update(aadhaarVerifications)
-          .set({
-            status: rawStatus,
-            providerReferenceId: (payload.providerReferenceId || record.providerReferenceId).slice(0, 120),
-            maskedAadhaar: safeMasked || record.maskedAadhaar,
-            failureReason:
-              rawStatus === 'VERIFIED' ? '' : String(payload.failureReason || '').slice(0, 240),
-            verifiedAt: rawStatus === 'VERIFIED' ? now : record.verifiedAt,
-            updatedAt: now,
-          })
-          .where(eq(aadhaarVerifications.id, record.id));
-
-        await tx
-          .update(users)
-          .set({
-            aadhaarStatus: rawStatus,
-            accountStatus: rawStatus === 'VERIFIED' ? 'active' : 'pending_verification',
-            updatedAt: now,
-          })
-          .where(eq(users.id, record.userId));
-
-        await writeAuditLog(
-          {
-            userId: record.userId,
-            actorEmail: 'aadhaar-provider-webhook',
-            actorRole: 'system',
-            action: `AADHAAR_CALLBACK_${rawStatus}`,
-            entityType: 'aadhaar_verifications',
-            entityId: record.id,
-            details: { transactionId: txId, status: rawStatus },
-            ipAddress: req.ip || '',
-          },
-          tx
-        );
-      });
-
-      res.json({ ok: true, status: rawStatus });
-    } catch (err) {
-      console.error('Aadhaar webhook callback error:', err);
-      res.status(500).json({ error: 'Callback processing failed.' });
-    }
-  });
-
-  app.get('/api/aadhaar/redirect-callback', (req, res) => {
-    const tx = encodeURIComponent(String(req.query.tx || ''));
-    res.redirect(`/?page=aadhaar-verify&tx=${tx}`);
-  });
-
-  // Alternative KYC submission when Aadhaar verification is unavailable or legally inappropriate
-  app.post(
-    '/api/aadhaar/alternative',
-    requireUserSession,
-    requireCsrfProtection,
-    rateLimit(5, 60000),
-    async (req: AuthRequest, res) => {
-      try {
-        const usr = req.sessionUser!;
-
-        const { consentAccepted, idType, idLast4, reason } = (req.body || {}) as {
-          consentAccepted?: boolean;
-          idType?: string;
-          idLast4?: string;
-          reason?: string;
-        };
-
-        if (!consentAccepted) {
-          return res.status(400).json({ error: 'Explicit verification consent is required.' });
-        }
-        const allowedAltTypes = new Set(['driving_licence', 'passport', 'voter_id', 'pan_card']);
-        const cleanType = (idType || '').trim().toLowerCase();
-        if (!allowedAltTypes.has(cleanType)) {
-          return res.status(400).json({ error: 'Please select a valid alternative government ID type.' });
-        }
-        const cleanLast4 = (idLast4 || '').trim().toUpperCase();
-        if (!/^[A-Z0-9]{4}$/.test(cleanLast4)) {
-          return res.status(400).json({
-            error: 'Enter only the last 4 alphanumeric characters of your alternative ID (never the full ID number).',
-          });
-        }
-        const cleanReason = (reason || '').trim().slice(0, 240);
-        if (cleanReason.length < 5) {
-          return res.status(400).json({ error: 'Please briefly state why you are requesting alternative verification.' });
-        }
-
-        const now = new Date();
-        const txId = `alt_kyc_${crypto.randomUUID()}`;
-        await db.transaction(async (tx) => {
-          await tx.insert(aadhaarVerifications).values({
-            userId: usr.id,
-            providerName: 'Compliance Alternative KYC',
-            providerTransactionId: txId,
-            verificationMethod: 'alternative_kyc',
-            status: 'PENDING',
-            consentAccepted: true,
-            consentTimestamp: now,
-            alternativeIdType: cleanType,
-            alternativeIdLast4: cleanLast4,
-            alternativeReason: cleanReason,
-          });
-
-          await tx
-            .update(users)
-            .set({
-              aadhaarStatus: 'PENDING',
-              verificationMethod: 'alternative_kyc',
-              updatedAt: now,
-            })
-            .where(eq(users.id, usr.id));
-
-          await writeAuditLog(
-            {
-              userId: usr.id,
-              actorEmail: usr.email,
-              actorRole: 'user',
-              action: 'ALTERNATIVE_KYC_SUBMITTED',
-              entityType: 'aadhaar_verifications',
-              entityId: txId,
-              details: { idType: cleanType },
-              ipAddress: req.ip || '',
-            },
-            tx
-          );
-        });
-
-        res.status(201).json({
-          ok: true,
-          status: 'PENDING',
-          message:
-            'Alternative verification request submitted. An administrator will review and approve your verification status.',
-        });
-      } catch (err) {
-        console.error('Alternative KYC error:', err);
-        res.status(500).json({ error: 'Unable to submit alternative verification request.' });
-      }
-    }
-  );
-
-  // =========================================================================
-  // PROTECTED USER DASHBOARD (REQUIRES AUTH + EMAIL VERIFIED + AADHAAR VERIFIED)
-  // =========================================================================
-
-  app.get('/api/user/dashboard', ...requireVerifiedUser, async (req: AuthRequest, res) => {
-    try {
-      const usr = req.sessionUser!;
-      const [latestAadhaar] = await db
-        .select()
-        .from(aadhaarVerifications)
-        .where(eq(aadhaarVerifications.userId, usr.id))
-        .orderBy(desc(aadhaarVerifications.createdAt))
-        .limit(1);
-
-      const activeSessions = await db
-        .select({ id: userSessions.id })
-        .from(userSessions)
-        .where(
-          and(
-            eq(userSessions.userId, usr.id),
-            sql`${userSessions.revokedAt} IS NULL`,
-            sql`${userSessions.expiresAt} > now()`
-          )
-        );
-
-      res.json({
-        user: serializeSafeUser(usr),
-        verificationSummary: latestAadhaar
-          ? {
-              status: latestAadhaar.status,
-              method: latestAadhaar.verificationMethod,
-              providerName: latestAadhaar.providerName,
-              maskedAadhaar: latestAadhaar.maskedAadhaar,
-              alternativeIdType: latestAadhaar.alternativeIdType,
-              verifiedAt: latestAadhaar.verifiedAt,
-            }
-          : null,
-        activeSessionsCount: activeSessions.length,
-      });
-    } catch (err) {
-      console.error('User dashboard load error:', err);
-      res.status(500).json({ error: 'Unable to load dashboard.' });
-    }
-  });
-
-  app.patch(
-    '/api/user/profile',
-    ...requireVerifiedUser,
-    requireCsrfProtection,
-    rateLimit(20, 60000),
-    async (req: AuthRequest, res) => {
-      try {
-        const usr = req.sessionUser!;
-        const body = (req.body || {}) as Record<string, unknown>;
-        const updates: Partial<typeof users.$inferInsert> = { updatedAt: new Date() };
-
-        if (typeof body.fullName === 'string') {
-          const cleanName = body.fullName.trim().slice(0, 120);
-          if (cleanName.length < 2) {
-            return res.status(400).json({ error: 'Full Name must be at least 2 characters.' });
-          }
-          updates.fullName = cleanName;
-        }
-        if (typeof body.mobileNumber === 'string') {
-          const cleanMobile = normalizeIndianMobile(body.mobileNumber);
-          if (!cleanMobile) {
-            return res.status(400).json({ error: 'Please enter a valid mobile number.' });
-          }
-          if (cleanMobile !== usr.mobileNumber) {
-            const [dup] = await db
-              .select({ id: users.id })
-              .from(users)
-              .where(eq(users.mobileNumber, cleanMobile))
-              .limit(1);
-            if (dup) {
-              return res.status(409).json({ error: 'That mobile number is already registered.' });
-            }
-          }
-          updates.mobileNumber = cleanMobile;
-        }
-        if (typeof body.dateOfBirth === 'string') {
-          const dob = validateDobAndAge(body.dateOfBirth);
-          if (!dob.ok) return res.status(400).json({ error: dob.error });
-          updates.dateOfBirth = dob.cleanDob;
-        }
-        if (typeof body.gender === 'string') {
-          const g = body.gender.trim().toLowerCase();
-          if (!ALLOWED_GENDERS.has(g)) return res.status(400).json({ error: 'Invalid gender value.' });
-          updates.gender = g;
-        }
-        if (typeof body.address === 'string') {
-          const addr = body.address.trim().slice(0, 300);
-          if (addr.length < 5) return res.status(400).json({ error: 'Address must be at least 5 characters.' });
-          updates.address = addr;
-        }
-        if (typeof body.state === 'string') {
-          const st = body.state.trim().slice(0, 80);
-          if (st.length < 2) return res.status(400).json({ error: 'State is required.' });
-          updates.state = st;
-        }
-        if (typeof body.city === 'string') {
-          const ct = body.city.trim().slice(0, 80);
-          if (ct.length < 2) return res.status(400).json({ error: 'City is required.' });
-          updates.city = ct;
-        }
-        if (typeof body.pinCode === 'string') {
-          const pin = body.pinCode.trim();
-          if (!/^\d{6}$/.test(pin)) return res.status(400).json({ error: 'PIN Code must be 6 digits.' });
-          updates.pinCode = pin;
-        }
-
-        const updatedUser = await db.transaction(async (tx) => {
-          const [u] = await tx
-            .update(users)
-            .set(updates)
-            .where(eq(users.id, usr.id))
-            .returning();
-
-          if (u.profileId) {
-            await tx
-              .update(profiles)
-              .set({
-                fullName: u.fullName,
-                phone: u.mobileNumber,
-                dateOfBirth: u.dateOfBirth,
-                gender: u.gender,
-                address: u.address,
-                state: u.state,
-                city: u.city,
-                updatedAt: new Date(),
-              })
-              .where(eq(profiles.id, u.profileId));
-          }
-
-          await writeAuditLog(
-            {
-              userId: u.id,
-              actorProfileId: u.profileId,
-              actorEmail: u.email,
-              actorRole: 'user',
-              action: 'USER_PROFILE_UPDATED',
-              entityType: 'users',
-              entityId: u.id,
-              ipAddress: req.ip || '',
-            },
-            tx
-          );
-
-          return u;
-        });
-
-        res.json({ ok: true, user: serializeSafeUser(updatedUser) });
-      } catch (err) {
-        console.error('User profile update error:', err);
-        res.status(500).json({ error: 'Failed to update profile.' });
-      }
-    }
-  );
-
-  app.post(
-    '/api/user/change-password',
-    ...requireVerifiedUser,
-    requireCsrfProtection,
-    rateLimit(6, 60000),
-    async (req: AuthRequest, res) => {
-      try {
-        const usr = req.sessionUser!;
-        const { currentPassword, newPassword, confirmPassword } = (req.body || {}) as {
-          currentPassword?: string;
-          newPassword?: string;
-          confirmPassword?: string;
-        };
-
-        if (!currentPassword) {
-          return res.status(400).json({ error: 'Current password is required.' });
-        }
-        const pwdCheck = validatePasswordStrength(newPassword || '');
-        if (!pwdCheck.ok) {
-          return res.status(400).json({ error: pwdCheck.error });
-        }
-        if (newPassword !== confirmPassword) {
-          return res.status(400).json({ error: 'New password and confirmation do not match.' });
-        }
-        if (currentPassword === newPassword) {
-          return res.status(400).json({ error: 'New password must be different from your current password.' });
-        }
-
-        const [fullUser] = await db.select().from(users).where(eq(users.id, usr.id)).limit(1);
-        if (!fullUser || !(await verifyPasswordArgon2id(fullUser.passwordHash, currentPassword))) {
-          return res.status(401).json({ error: 'Current password is incorrect.' });
-        }
-
-        const newHash = await hashPasswordArgon2id(newPassword!);
-        await db.transaction(async (tx) => {
-          const now = new Date();
-          await tx
-            .update(users)
-            .set({ passwordHash: newHash, updatedAt: now })
-            .where(eq(users.id, fullUser.id));
-
-          // Revoke other active sessions while keeping the current session alive
-          if (req.sessionRecord?.id) {
-            await tx
-              .update(userSessions)
-              .set({ revokedAt: now })
-              .where(
-                and(
-                  eq(userSessions.userId, fullUser.id),
-                  sql`${userSessions.id} <> ${req.sessionRecord.id}`
-                )
-              );
-          }
-
-          await writeAuditLog(
-            {
-              userId: fullUser.id,
-              actorEmail: fullUser.email,
-              actorRole: 'user',
-              action: 'USER_PASSWORD_CHANGED',
-              entityType: 'users',
-              entityId: fullUser.id,
-              ipAddress: req.ip || '',
-            },
-            tx
-          );
-        });
-
-        if (getMailConfigStatus().configured) {
-          const notice = buildPasswordChangedEmailContent({
-            fullName: fullUser.fullName,
-            timestampIso: new Date().toISOString(),
-          });
-          await sendTransactionalEmail({ to: fullUser.email, ...notice }).catch(() => {});
-        }
-
-        res.json({ ok: true, message: 'Password updated successfully.' });
-      } catch (err) {
-        console.error('Change password error:', err);
-        res.status(500).json({ error: 'Failed to change password.' });
-      }
-    }
-  );
-
-  // =========================================================================
-  // SEPARATE ADMINISTRATOR AUTHENTICATION & COMPLIANCE DASHBOARD APIs
-  // =========================================================================
-
-  app.get('/api/admin/auth/status', async (req: AuthRequest, res) => {
-    try {
-      await ensureEnvAdminUserIfConfigured();
-      const [admCountRow] = await db
-        .select({ count: sql<number>`count(*)::int` })
-        .from(adminUsers);
-      const bootstrapped = (admCountRow?.count || 0) > 0;
-
-      // Check existing admin cookie session
-      const cookies = (req.headers.cookie || '')
-        .split(';')
-        .map((c) => c.trim())
-        .find((c) => c.startsWith(`${ADMIN_SESSION_COOKIE}=`));
-
-      let activeAdmin: {
-        id: string;
-        email: string;
-        fullName: string;
-        role: string;
-        roleName: string;
-        teamRoleId: string | null;
-        permissions: string[];
-        department: string;
-        phone: string;
-      } | null = null;
-      let csrfToken: string | null = null;
-
-      if (cookies) {
-        const raw = decodeURIComponent(cookies.slice(`${ADMIN_SESSION_COOKIE}=`.length));
-        const [sess] = await db
-          .select()
-          .from(userSessions)
-          .where(
-            and(
-              eq(userSessions.sessionTokenHash, hashSecretToken(raw)),
-              eq(userSessions.sessionType, 'admin'),
-              sql`${userSessions.revokedAt} IS NULL`,
-              sql`${userSessions.expiresAt} > now()`
-            )
-          )
-          .limit(1);
-        if (sess?.adminUserId) {
-          const [adm] = await db
-            .select()
-            .from(adminUsers)
-            .where(eq(adminUsers.id, sess.adminUserId))
-            .limit(1);
-          if (adm && adm.isActive) {
-            const { roleName, permissions } = await resolveAdminPermissionsAndRole(adm);
-            activeAdmin = {
-              id: adm.id,
-              email: adm.email,
-              fullName: adm.fullName,
-              role: adm.role,
-              roleName,
-              teamRoleId: adm.teamRoleId || null,
-              permissions,
-              department: adm.department || 'Platform Administration',
-              phone: adm.phone || '',
-            };
-            const rotatedCsrf = generateRandomToken(24);
-            await db
-              .update(userSessions)
-              .set({ csrfTokenHash: hashSecretToken(rotatedCsrf), lastSeenAt: new Date() })
-              .where(eq(userSessions.id, sess.id));
-            csrfToken = rotatedCsrf;
-          }
-        }
-      }
-
-      res.json({
-        bootstrapped,
-        authenticated: Boolean(activeAdmin),
-        adminUser: activeAdmin,
-        csrfToken,
-      });
-    } catch (err) {
-      console.error('Admin auth status error:', err);
-      res.status(500).json({ error: 'Unable to check administrator auth status.' });
-    }
-  });
-
-  // One-time first-run Admin account claim when no admin exists and ADMIN_INITIAL_PASSWORD is unset
-  app.post('/api/admin/auth/bootstrap', rateLimit(5, 60000), async (req, res) => {
-    try {
-      await ensureEnvAdminUserIfConfigured();
-      if ((process.env.ADMIN_INITIAL_PASSWORD || '').trim()) {
-        return res.status(403).json({
-          error: 'Administrator credentials are already configured via environment secrets.',
-        });
-      }
-
-      const { email, fullName, password, confirmPassword } = (req.body || {}) as {
-        email?: string;
+      const ctx = req.authUser!;
+      const body = (req.body || {}) as {
         fullName?: string;
-        password?: string;
-        confirmPassword?: string;
+        phone?: string;
+        city?: string;
+        state?: string;
+        recordLogin?: boolean;
       };
-      const cleanEmail = normalizeEmailAddress(email || '');
-      const cleanName = (fullName || '').trim().slice(0, 120);
-      if (!cleanEmail || cleanName.length < 2) {
-        return res.status(400).json({ error: 'Valid administrator email and full name are required.' });
+
+      const updates: Partial<typeof profiles.$inferInsert> = {
+        updatedAt: new Date(),
+      };
+      if (body.recordLogin) {
+        updates.lastLoginAt = new Date();
       }
-      const pwdCheck = validatePasswordStrength(password || '');
-      if (!pwdCheck.ok) {
-        return res.status(400).json({ error: pwdCheck.error });
+      if (typeof body.fullName === 'string' && body.fullName.trim().length >= 2) {
+        updates.fullName = body.fullName.trim().slice(0, 120);
       }
-      if (password !== confirmPassword) {
-        return res.status(400).json({ error: 'Password and confirmation do not match.' });
-      }
-
-      const passwordHash = await hashPasswordArgon2id(password!);
-      const created = await db.transaction(async (tx) => {
-        await tx.execute(sql`LOCK TABLE admin_users IN EXCLUSIVE MODE`);
-        const [cnt] = await tx.select({ count: sql<number>`count(*)::int` }).from(adminUsers);
-        if ((cnt?.count || 0) > 0) {
-          throw new Error('ADMIN_ALREADY_BOOTSTRAPPED');
-        }
-        const [adm] = await tx
-          .insert(adminUsers)
-          .values({
-            email: cleanEmail,
-            fullName: cleanName,
-            passwordHash,
-            role: 'super_admin',
-            isActive: true,
-          })
-          .returning();
-
-        await writeAuditLog(
-          {
-            adminUserId: adm.id,
-            actorEmail: adm.email,
-            actorRole: adm.role,
-            action: 'ADMIN_ACCOUNT_BOOTSTRAPPED',
-            entityType: 'admin_users',
-            entityId: adm.id,
-            ipAddress: req.ip || '',
-          },
-          tx
-        );
-
-        return adm;
-      });
-
-      const rawSession = generateRandomToken(32);
-      const rawCsrf = generateRandomToken(24);
-      const ttlMs = 8 * 3600 * 1000;
-      await db.insert(userSessions).values({
-        adminUserId: created.id,
-        sessionType: 'admin',
-        sessionTokenHash: hashSecretToken(rawSession),
-        csrfTokenHash: hashSecretToken(rawCsrf),
-        rememberMe: false,
-        ipAddress: req.ip || '',
-        userAgent: String(req.headers['user-agent'] || '').slice(0, 250),
-        expiresAt: new Date(Date.now() + ttlMs),
-      });
-      setAuthCookie(req, res, ADMIN_SESSION_COOKIE, rawSession, ttlMs);
-
-      res.status(201).json({
-        ok: true,
-        adminUser: {
-          id: created.id,
-          email: created.email,
-          fullName: created.fullName,
-          role: created.role,
-          roleName: 'Super Administrator',
-          teamRoleId: created.teamRoleId || null,
-          permissions: ['all'],
-          department: created.department || 'Executive Administration',
-          phone: created.phone || '',
-        },
-        csrfToken: rawCsrf,
-      });
-    } catch (err: any) {
-      if (err?.message === 'ADMIN_ALREADY_BOOTSTRAPPED') {
-        return res.status(409).json({ error: 'Administrator account already exists. Please sign in.' });
-      }
-      console.error('Admin bootstrap error:', err);
-      res.status(500).json({ error: 'Failed to create initial administrator account.' });
-    }
-  });
-
-  app.post('/api/admin/auth/login', rateLimit(20, 60000), async (req, res) => {
-    try {
-      try {
-        await ensureEnvAdminUserIfConfigured();
-      } catch (envAdmErr) {
-        console.warn('ensureEnvAdminUserIfConfigured warning:', envAdmErr instanceof Error ? envAdmErr.message : envAdmErr);
-      }
-
-      const { email, password } = (req.body || {}) as { email?: string; password?: string };
-      const cleanEmail = normalizeEmailAddress(email || '');
-      if (!cleanEmail || !password) {
-        return res.status(400).json({ error: 'Administrator email and password are required.' });
-      }
-
-      let [adm] = await runDbWithTransientRetry(() =>
-        db.select().from(adminUsers).where(eq(adminUsers.email, cleanEmail)).limit(1)
-      );
-
-      const isOwnerLogin = isConfiguredAdminEmail(cleanEmail);
-      if (!adm && isOwnerLogin) {
-        const [usr] = await runDbWithTransientRetry(() =>
-          db.select().from(users).where(eq(users.email, cleanEmail)).limit(1)
-        );
-        if (usr && (await verifyPasswordArgon2id(usr.passwordHash, password))) {
-          const [provisioned] = await db
-            .insert(adminUsers)
-            .values({
-              email: cleanEmail,
-              fullName: usr.fullName || 'Abhishek Basam',
-              passwordHash: usr.passwordHash,
-              role: 'super_admin',
-              department: 'Executive Administration',
-              phone: usr.mobileNumber || '',
-              isActive: true,
-            })
-            .onConflictDoNothing()
-            .returning();
-          adm = provisioned || (await db.select().from(adminUsers).where(eq(adminUsers.email, cleanEmail)).limit(1))[0];
+      if (typeof body.phone === 'string') {
+        const cleaned = body.phone.trim();
+        if (!cleaned || /^[+\d\s-]{8,20}$/.test(cleaned)) {
+          updates.phone = cleaned;
         }
       }
-
-      if (!adm || (!adm.isActive && !isOwnerLogin)) {
-        return res.status(401).json({ error: 'Invalid administrator credentials.' });
+      if (typeof body.city === 'string' && body.city.trim()) {
+        updates.city = body.city.trim().slice(0, 80);
+      }
+      if (typeof body.state === 'string' && body.state.trim()) {
+        updates.state = body.state.trim().slice(0, 80);
       }
 
-      const ok = await verifyPasswordArgon2id(adm.passwordHash, password);
-      if (adm.lockedUntil && adm.lockedUntil > new Date() && !(isOwnerLogin && ok)) {
-        return res.status(423).json({
-          error: 'Administrator account temporarily locked due to repeated failed sign-in attempts.',
-        });
-      }
+      const [updated] = await db
+        .update(profiles)
+        .set(updates)
+        .where(eq(profiles.id, ctx.profileId))
+        .returning();
 
-      if (!ok) {
-        const nextAttempts = adm.failedLoginAttempts + 1;
-        await db
-          .update(adminUsers)
-          .set({
-            failedLoginAttempts: nextAttempts,
-            lockedUntil: nextAttempts >= 5 ? new Date(Date.now() + 15 * 60 * 1000) : null,
-          })
-          .where(eq(adminUsers.id, adm.id));
-        await safeWriteLoginAudit({
-          adminUserId: adm.id,
-          actorEmail: adm.email,
-          actorRole: adm.role,
-          action: 'ADMIN_LOGIN_FAILED',
-          entityType: 'admin_users',
-          entityId: adm.id,
+      if (body.recordLogin) {
+        await writeAuditLog({
+          actorProfileId: ctx.profileId,
+          actorEmail: ctx.email,
+          actorRole: ctx.role || 'user',
+          action: req.adminUser ? 'ADMIN_SIGNED_IN' : 'USER_SIGNED_IN',
+          entityType: 'profiles',
+          entityId: ctx.profileId,
+          details: { email: ctx.email, role: ctx.role },
           ipAddress: req.ip || '',
-        });
-        return res.status(401).json({ error: 'Invalid administrator credentials.' });
+        }).catch(() => {});
       }
-
-      await runDbWithTransientRetry(() =>
-        db
-          .update(adminUsers)
-          .set({ failedLoginAttempts: 0, lockedUntil: null, lastLoginAt: new Date() })
-          .where(eq(adminUsers.id, adm.id))
-      );
-
-      const rawSession = generateRandomToken(32);
-      const rawCsrf = generateRandomToken(24);
-      const ttlMs = 8 * 3600 * 1000;
-      await runDbWithTransientRetry(() =>
-        db.insert(userSessions).values({
-          adminUserId: adm.id,
-          sessionType: 'admin',
-          sessionTokenHash: hashSecretToken(rawSession),
-          csrfTokenHash: hashSecretToken(rawCsrf),
-          rememberMe: false,
-          ipAddress: req.ip || '',
-          userAgent: String(req.headers['user-agent'] || '').slice(0, 250),
-          expiresAt: new Date(Date.now() + ttlMs),
-        })
-      );
-      setAuthCookie(req, res, ADMIN_SESSION_COOKIE, rawSession, ttlMs);
-
-      await safeWriteLoginAudit({
-        adminUserId: adm.id,
-        actorEmail: adm.email,
-        actorRole: adm.role,
-        action: 'ADMIN_LOGIN_SUCCESS',
-        entityType: 'admin_users',
-        entityId: adm.id,
-        ipAddress: req.ip || '',
-      });
-
-      const { roleName, permissions } = await resolveAdminPermissionsAndRole(adm);
 
       res.json({
         ok: true,
-        adminUser: {
-          id: adm.id,
-          email: adm.email,
-          fullName: adm.fullName,
-          role: adm.role,
-          roleName,
-          teamRoleId: adm.teamRoleId || null,
-          permissions,
-          department: adm.department || 'Platform Administration',
-          phone: adm.phone || '',
-        },
-        csrfToken: rawCsrf,
+        profile: updated,
+        roles: ctx.roles,
+        adminUser: req.adminUser || null,
       });
     } catch (err) {
-      console.error('Admin login error:', err);
-      res.status(500).json({ error: 'Administrator sign-in failed.' });
+      console.error('Sync profile error:', err);
+      res.status(500).json({ error: 'Unable to sync user profile.' });
     }
   });
 
-  app.post('/api/admin/auth/logout', async (req, res) => {
+  // User dashboard summary for authenticated account view
+  app.get('/api/user/dashboard', requireAuth, async (req: AuthRequest, res) => {
     try {
-      const cookies = (req.headers.cookie || '')
-        .split(';')
-        .map((c) => c.trim())
-        .find((c) => c.startsWith(`${ADMIN_SESSION_COOKIE}=`));
-      if (cookies) {
-        const raw = decodeURIComponent(cookies.slice(`${ADMIN_SESSION_COOKIE}=`.length));
-        await db
-          .update(userSessions)
-          .set({ revokedAt: new Date() })
-          .where(eq(userSessions.sessionTokenHash, hashSecretToken(raw)));
+      const ctx = req.authUser!;
+      const [profile] = await db.select().from(profiles).where(eq(profiles.id, ctx.profileId)).limit(1);
+      if (!profile) {
+        return res.status(404).json({ error: 'User profile not found.' });
       }
-      clearAuthCookie(req, res, ADMIN_SESSION_COOKIE);
-      res.json({ ok: true });
-    } catch {
-      clearAuthCookie(req, res, ADMIN_SESSION_COOKIE);
-      res.json({ ok: true });
+      res.json({
+        accountStatus: profile.accountStatus,
+        emailVerified: profile.emailVerified,
+        role: profile.role,
+        roles: ctx.roles,
+        lastLoginAt: profile.lastLoginAt ? profile.lastLoginAt.toISOString() : null,
+        createdAt: profile.createdAt.toISOString(),
+        adminUser: req.adminUser || null,
+      });
+    } catch (err) {
+      console.error('User dashboard summary error:', err);
+      res.status(500).json({ error: 'Unable to load dashboard summary.' });
     }
   });
 
   // =========================================================================
-  // TEAM ROLES & STAFF ACCESS MANAGEMENT APIs (RBAC)
+  // TEAM ROLES, STAFF ACCESS & USER GOVERNANCE APIs (Server-Side RBAC)
   // =========================================================================
 
   const ADMIN_PERMISSION_CATALOG = [
     { key: 'dashboard', label: 'Overview & Analytics', group: 'Overview' },
-    { key: 'compliance_kyc', label: 'User & Aadhaar KYC Compliance', group: 'Compliance & Access' },
-    { key: 'team_roles', label: 'Team Roles & Admin Members', group: 'Compliance & Access' },
+    { key: 'users', label: 'Users, Roles & Account Governance', group: 'Access & Governance' },
+    { key: 'team_roles', label: 'Team Roles & Staff Access', group: 'Access & Governance' },
     { key: 'drivers', label: 'Drivers & Document Verification', group: 'Operations' },
     { key: 'rides', label: 'Ride Management', group: 'Operations' },
     { key: 'bookings', label: 'Bookings & PayU Payments', group: 'Operations' },
@@ -2562,7 +620,6 @@ export async function createExpressApp(options?: {
     { key: 'commissions', label: 'Commission Rules & Wallets', group: 'Finance' },
     { key: 'upi_settings', label: 'Platform UPI & QR Settings', group: 'Finance' },
     { key: 'reports', label: 'Revenue Reports & Exports', group: 'Finance' },
-    { key: 'users', label: 'Users & Profiles CRUD', group: 'Community & Security' },
     { key: 'reviews', label: 'Reviews Moderation', group: 'Community & Security' },
     { key: 'tickets', label: 'Support Tickets', group: 'Community & Security' },
     { key: 'notifications', label: 'Broadcast Notifications', group: 'Community & Security' },
@@ -2586,7 +643,21 @@ export async function createExpressApp(options?: {
   app.get('/api/admin/team-roles', ...requireAdminPermission('team_roles'), async (_req: AuthRequest, res) => {
     try {
       const rolesList = await db.select().from(teamRoles).orderBy(desc(teamRoles.isSystem), teamRoles.name);
-      const membersList = await db.select().from(adminUsers).orderBy(adminUsers.createdAt);
+      const allProfiles = await db
+        .select()
+        .from(profiles)
+        .where(eq(profiles.isDemo, false))
+        .orderBy(profiles.createdAt);
+
+      const membersList = allProfiles.filter((p) => {
+        const r = (p.role || 'user').toLowerCase();
+        return (
+          Boolean(p.teamRoleId) ||
+          r === 'super_admin' ||
+          r === 'admin' ||
+          !['user', 'passenger', 'driver'].includes(r)
+        );
+      });
 
       const memberCountByRole = new Map<string, number>();
       for (const m of membersList) {
@@ -2596,6 +667,7 @@ export async function createExpressApp(options?: {
 
       res.json({
         permissionCatalog: ADMIN_PERMISSION_CATALOG,
+        supabaseAdminConfigured: isSupabaseAdminConfigured,
         roles: rolesList.map((r) => ({
           id: r.id,
           name: r.name,
@@ -2614,9 +686,10 @@ export async function createExpressApp(options?: {
           fullName: m.fullName,
           role: m.role,
           teamRoleId: m.teamRoleId,
-          department: m.department,
-          phone: m.phone,
-          isActive: m.isActive,
+          department: m.department || 'Operations',
+          phone: m.phone || '',
+          isActive: m.accountStatus === 'active',
+          accountStatus: m.accountStatus,
           lastLoginAt: m.lastLoginAt ? m.lastLoginAt.toISOString() : null,
           createdAt: m.createdAt.toISOString(),
         })),
@@ -2654,7 +727,7 @@ export async function createExpressApp(options?: {
       }
 
       const slug = slugifyTeamRole(cleanName);
-      if (!slug || slug === 'super_admin') {
+      if (!slug || ['super_admin', 'admin', 'user', 'passenger', 'driver'].includes(slug)) {
         return res.status(400).json({ error: 'Please choose a different custom team role name.' });
       }
 
@@ -2676,12 +749,12 @@ export async function createExpressApp(options?: {
           permissions: cleanPerms,
           isSystem: false,
           isActive: body.isActive !== false,
-          createdByAdminId: req.adminUser?.id || null,
+          createdByProfileId: req.authUser?.profileId || null,
         })
         .returning();
 
       await writeAuditLog({
-        adminUserId: req.adminUser?.id,
+        actorProfileId: req.authUser?.profileId,
         actorEmail: req.adminUser?.email || 'admin',
         actorRole: req.adminUser?.role || 'super_admin',
         action: 'ADMIN_CREATED_TEAM_ROLE',
@@ -2750,7 +823,7 @@ export async function createExpressApp(options?: {
         .returning();
 
       await writeAuditLog({
-        adminUserId: req.adminUser?.id,
+        actorProfileId: req.authUser?.profileId,
         actorEmail: req.adminUser?.email || 'admin',
         actorRole: req.adminUser?.role || 'super_admin',
         action: 'ADMIN_UPDATED_TEAM_ROLE',
@@ -2779,9 +852,9 @@ export async function createExpressApp(options?: {
       }
 
       const [assignedMember] = await db
-        .select({ id: adminUsers.id })
-        .from(adminUsers)
-        .where(or(eq(adminUsers.teamRoleId, roleId), eq(adminUsers.role, existing.slug)))
+        .select({ id: profiles.id })
+        .from(profiles)
+        .where(or(eq(profiles.teamRoleId, roleId), eq(profiles.role, existing.slug)))
         .limit(1);
       if (assignedMember) {
         return res.status(409).json({
@@ -2791,7 +864,7 @@ export async function createExpressApp(options?: {
 
       await db.delete(teamRoles).where(eq(teamRoles.id, roleId));
       await writeAuditLog({
-        adminUserId: req.adminUser?.id,
+        actorProfileId: req.authUser?.profileId,
         actorEmail: req.adminUser?.email || 'admin',
         actorRole: req.adminUser?.role || 'super_admin',
         action: 'ADMIN_DELETED_TEAM_ROLE',
@@ -2808,6 +881,7 @@ export async function createExpressApp(options?: {
     }
   });
 
+  // Assign a registered Supabase user to an authorized team role (or create via Supabase Admin API if configured)
   app.post('/api/admin/team-members', ...requireAdminPermission('team_roles'), async (req: AuthRequest, res) => {
     try {
       const body = (req.body || {}) as {
@@ -2823,17 +897,10 @@ export async function createExpressApp(options?: {
       const cleanPhone = String(body.phone || '').trim().slice(0, 30);
       const cleanDept = String(body.department || 'Operations').trim().slice(0, 80);
       const teamRoleId = String(body.teamRoleId || '').trim();
-      const password = String(body.password || '');
+      const initialPassword = String(body.password || '');
 
-      if (cleanName.length < 2) {
-        return res.status(400).json({ error: 'Team member Full Name is required.' });
-      }
       if (!cleanEmail) {
         return res.status(400).json({ error: 'Valid work Email Address is required.' });
-      }
-      const pwdCheck = validatePasswordStrength(password);
-      if (!pwdCheck.ok) {
-        return res.status(400).json({ error: pwdCheck.error });
       }
       const [roleRow] = await db.select().from(teamRoles).where(eq(teamRoles.id, teamRoleId)).limit(1);
       if (!roleRow || !roleRow.isActive) {
@@ -2843,65 +910,129 @@ export async function createExpressApp(options?: {
         return res.status(403).json({ error: 'Only a Super Administrator can assign the Super Administrator role.' });
       }
 
-      const [existing] = await db
-        .select({ id: adminUsers.id })
-        .from(adminUsers)
-        .where(eq(adminUsers.email, cleanEmail))
+      const [existingProfile] = await db
+        .select()
+        .from(profiles)
+        .where(sql`lower(${profiles.email}) = ${cleanEmail}`)
         .limit(1);
-      if (existing) {
-        return res.status(409).json({ error: 'A team member with this email already exists.' });
+
+      let targetProfile: typeof profiles.$inferSelect;
+
+      if (existingProfile) {
+        const [updated] = await db
+          .update(profiles)
+          .set({
+            fullName: cleanName.length >= 2 ? cleanName : existingProfile.fullName,
+            phone: cleanPhone || existingProfile.phone,
+            department: cleanDept || existingProfile.department || 'Operations',
+            role: roleRow.slug,
+            teamRoleId: roleRow.id,
+            accountStatus: 'active',
+            updatedAt: new Date(),
+          })
+          .where(eq(profiles.id, existingProfile.id))
+          .returning();
+        targetProfile = updated;
+      } else {
+        if (cleanName.length < 2) {
+          return res.status(400).json({ error: 'Full Name is required when provisioning a new team member.' });
+        }
+        if (!supabaseAdmin) {
+          return res.status(400).json({
+            error:
+              'User has not registered yet. Ask them to sign up via the Registration page first, or configure SUPABASE_SERVICE_ROLE_KEY on the server.',
+          });
+        }
+        if (initialPassword.length < 8) {
+          return res.status(400).json({ error: 'Initial password must be at least 8 characters.' });
+        }
+
+        const { data: createdAuth, error: supaErr } = await supabaseAdmin.auth.admin.createUser({
+          email: cleanEmail,
+          password: initialPassword,
+          email_confirm: true,
+          user_metadata: { full_name: cleanName },
+        });
+        if (supaErr || !createdAuth?.user) {
+          return res.status(400).json({ error: supaErr?.message || 'Unable to provision Supabase user.' });
+        }
+
+        const [inserted] = await db
+          .insert(profiles)
+          .values({
+            id: createdAuth.user.id,
+            uid: createdAuth.user.id,
+            email: cleanEmail,
+            fullName: cleanName,
+            phone: cleanPhone,
+            department: cleanDept || 'Operations',
+            role: roleRow.slug,
+            teamRoleId: roleRow.id,
+            accountStatus: 'active',
+            emailVerified: true,
+          })
+          .onConflictDoUpdate({
+            target: profiles.id,
+            set: {
+              fullName: cleanName,
+              phone: cleanPhone,
+              department: cleanDept || 'Operations',
+              role: roleRow.slug,
+              teamRoleId: roleRow.id,
+              accountStatus: 'active',
+              updatedAt: new Date(),
+            },
+          })
+          .returning();
+        targetProfile = inserted;
       }
 
-      const passwordHash = await hashPasswordArgon2id(password);
-      const [created] = await db
-        .insert(adminUsers)
-        .values({
-          email: cleanEmail,
-          fullName: cleanName,
-          phone: cleanPhone,
-          department: cleanDept || 'Operations',
-          role: roleRow.slug,
-          teamRoleId: roleRow.id,
-          passwordHash,
-          isActive: true,
-        })
-        .returning();
+      if (roleRow.slug === 'super_admin') {
+        await db
+          .insert(userRoles)
+          .values({ profileId: targetProfile.id, role: 'super_admin' })
+          .onConflictDoNothing();
+      } else {
+        await db
+          .delete(userRoles)
+          .where(and(eq(userRoles.profileId, targetProfile.id), eq(userRoles.role, 'super_admin')));
+      }
 
       await writeAuditLog({
-        adminUserId: req.adminUser?.id,
+        actorProfileId: req.authUser?.profileId,
         actorEmail: req.adminUser?.email || 'admin',
         actorRole: req.adminUser?.role || 'super_admin',
-        action: 'ADMIN_CREATED_TEAM_MEMBER',
-        entityType: 'admin_users',
-        entityId: created.id,
-        details: { email: created.email, role: roleRow.slug },
+        action: 'ADMIN_ASSIGNED_TEAM_MEMBER',
+        entityType: 'profiles',
+        entityId: targetProfile.id,
+        details: { email: targetProfile.email, role: roleRow.slug, teamRoleId: roleRow.id },
         ipAddress: req.ip || '',
       });
 
       res.status(201).json({
         ok: true,
         member: {
-          id: created.id,
-          email: created.email,
-          fullName: created.fullName,
-          role: created.role,
-          teamRoleId: created.teamRoleId,
-          department: created.department,
-          phone: created.phone,
-          isActive: created.isActive,
-          createdAt: created.createdAt.toISOString(),
+          id: targetProfile.id,
+          email: targetProfile.email,
+          fullName: targetProfile.fullName,
+          role: targetProfile.role,
+          teamRoleId: targetProfile.teamRoleId,
+          department: targetProfile.department,
+          phone: targetProfile.phone || '',
+          isActive: targetProfile.accountStatus === 'active',
+          createdAt: targetProfile.createdAt.toISOString(),
         },
       });
     } catch (err) {
-      console.error('Create team member error:', err);
-      res.status(500).json({ error: 'Unable to create team member.' });
+      console.error('Create/assign team member error:', err);
+      res.status(500).json({ error: 'Unable to assign team member.' });
     }
   });
 
   app.patch('/api/admin/team-members/:id', ...requireAdminPermission('team_roles'), async (req: AuthRequest, res) => {
     try {
       const memberId = req.params.id;
-      const [existing] = await db.select().from(adminUsers).where(eq(adminUsers.id, memberId)).limit(1);
+      const [existing] = await db.select().from(profiles).where(eq(profiles.id, memberId)).limit(1);
       if (!existing) {
         return res.status(404).json({ error: 'Team member not found.' });
       }
@@ -2918,9 +1049,8 @@ export async function createExpressApp(options?: {
         department?: string;
         teamRoleId?: string;
         isActive?: boolean;
-        newPassword?: string;
       };
-      const updates: Partial<typeof adminUsers.$inferInsert> = { updatedAt: new Date() };
+      const updates: Partial<typeof profiles.$inferInsert> = { updatedAt: new Date() };
       if (typeof body.fullName === 'string' && body.fullName.trim().length >= 2) {
         updates.fullName = body.fullName.trim().slice(0, 120);
       }
@@ -2942,41 +1072,47 @@ export async function createExpressApp(options?: {
         if (isConfiguredAdminEmail(existing.email) && roleRow.slug !== 'super_admin') {
           return res.status(403).json({ error: 'Primary platform owner must retain Super Administrator role.' });
         }
+        if (roleRow.slug === 'super_admin' && req.adminUser?.role !== 'super_admin') {
+          return res.status(403).json({ error: 'Only a Super Administrator can assign the Super Administrator role.' });
+        }
         updates.teamRoleId = roleRow.id;
         updates.role = roleRow.slug;
       }
       if (typeof body.isActive === 'boolean') {
-        updates.isActive = body.isActive;
-      }
-      if (typeof body.newPassword === 'string' && body.newPassword.trim()) {
-        const pwdCheck = validatePasswordStrength(body.newPassword);
-        if (!pwdCheck.ok) {
-          return res.status(400).json({ error: pwdCheck.error });
-        }
-        updates.passwordHash = await hashPasswordArgon2id(body.newPassword);
+        updates.accountStatus = body.isActive ? 'active' : 'suspended';
       }
 
       const [updated] = await db
-        .update(adminUsers)
+        .update(profiles)
         .set(updates)
-        .where(eq(adminUsers.id, memberId))
+        .where(eq(profiles.id, memberId))
         .returning();
 
-      if (updates.isActive === false || updates.passwordHash) {
+      if (updates.role === 'super_admin') {
         await db
-          .update(userSessions)
-          .set({ revokedAt: new Date() })
-          .where(eq(userSessions.adminUserId, memberId));
+          .insert(userRoles)
+          .values({ profileId: memberId, role: 'super_admin' })
+          .onConflictDoNothing();
+      } else if (updates.role) {
+        await db
+          .delete(userRoles)
+          .where(and(eq(userRoles.profileId, memberId), eq(userRoles.role, 'super_admin')));
+      }
+
+      if (typeof body.isActive === 'boolean' && supabaseAdmin) {
+        await supabaseAdmin.auth.admin
+          .updateUserById(memberId, { ban_duration: body.isActive ? 'none' : '876000h' })
+          .catch(() => {});
       }
 
       await writeAuditLog({
-        adminUserId: req.adminUser?.id,
+        actorProfileId: req.authUser?.profileId,
         actorEmail: req.adminUser?.email || 'admin',
         actorRole: req.adminUser?.role || 'super_admin',
         action: 'ADMIN_UPDATED_TEAM_MEMBER',
-        entityType: 'admin_users',
+        entityType: 'profiles',
         entityId: memberId,
-        details: { email: updated.email, role: updated.role, isActive: updated.isActive },
+        details: { email: updated.email, role: updated.role, accountStatus: updated.accountStatus },
         ipAddress: req.ip || '',
       });
 
@@ -2990,21 +1126,29 @@ export async function createExpressApp(options?: {
   app.delete('/api/admin/team-members/:id', ...requireAdminPermission('team_roles'), async (req: AuthRequest, res) => {
     try {
       const memberId = req.params.id;
-      const [existing] = await db.select().from(adminUsers).where(eq(adminUsers.id, memberId)).limit(1);
+      const [existing] = await db.select().from(profiles).where(eq(profiles.id, memberId)).limit(1);
       if (!existing) {
         return res.status(404).json({ error: 'Team member not found.' });
       }
       if (isConfiguredAdminEmail(existing.email) || existing.id === req.adminUser?.id) {
-        return res.status(403).json({ error: 'Cannot delete the primary platform owner or your active account.' });
+        return res.status(403).json({ error: 'Cannot remove team privileges from the primary owner or your active account.' });
       }
 
-      await db.delete(adminUsers).where(eq(adminUsers.id, memberId));
+      await db
+        .update(profiles)
+        .set({ role: 'user', teamRoleId: null, department: '', updatedAt: new Date() })
+        .where(eq(profiles.id, memberId));
+
+      await db
+        .delete(userRoles)
+        .where(and(eq(userRoles.profileId, memberId), eq(userRoles.role, 'super_admin')));
+
       await writeAuditLog({
-        adminUserId: req.adminUser?.id,
+        actorProfileId: req.authUser?.profileId,
         actorEmail: req.adminUser?.email || 'admin',
         actorRole: req.adminUser?.role || 'super_admin',
-        action: 'ADMIN_DELETED_TEAM_MEMBER',
-        entityType: 'admin_users',
+        action: 'ADMIN_REVOKED_TEAM_ROLE',
+        entityType: 'profiles',
         entityId: memberId,
         details: { email: existing.email },
         ipAddress: req.ip || '',
@@ -3012,313 +1156,159 @@ export async function createExpressApp(options?: {
 
       res.json({ ok: true });
     } catch (err) {
-      console.error('Delete team member error:', err);
-      res.status(500).json({ error: 'Unable to delete team member.' });
+      console.error('Remove team member error:', err);
+      res.status(500).json({ error: 'Unable to remove team role.' });
     }
   });
 
-  app.get('/api/admin/compliance/overview', ...requireAdminPermission('compliance_kyc'), async (_req: AuthRequest, res) => {
+  // Trusted Server-Side User Role & Account Status Governance
+  app.patch('/api/admin/users/:id/role', ...requireAdminPermission('users'), async (req: AuthRequest, res) => {
     try {
-      const [stats] = await db
-        .select({
-          totalRegisteredUsers: sql<number>`count(*)::int`,
-          emailVerifiedUsers: sql<number>`count(*) FILTER (WHERE ${users.emailVerified} = true)::int`,
-          aadhaarVerifiedUsers: sql<number>`count(*) FILTER (WHERE ${users.aadhaarStatus} = 'VERIFIED')::int`,
-          pendingAadhaarVerification: sql<number>`count(*) FILTER (WHERE ${users.aadhaarStatus} IN ('NOT_STARTED', 'PENDING'))::int`,
-          failedVerification: sql<number>`count(*) FILTER (WHERE ${users.aadhaarStatus} IN ('FAILED', 'REJECTED', 'EXPIRED'))::int`,
-          suspendedUsers: sql<number>`count(*) FILTER (WHERE ${users.accountStatus} = 'suspended')::int`,
-        })
-        .from(users);
+      const profileId = req.params.id;
+      const body = (req.body || {}) as {
+        role?: string;
+        teamRoleId?: string | null;
+        department?: string;
+      };
 
-      res.json({
-        stats: stats || {
-          totalRegisteredUsers: 0,
-          emailVerifiedUsers: 0,
-          aadhaarVerifiedUsers: 0,
-          pendingAadhaarVerification: 0,
-          failedVerification: 0,
-          suspendedUsers: 0,
-        },
-      });
-    } catch (err) {
-      console.error('Admin compliance overview error:', err);
-      res.status(500).json({ error: 'Unable to load compliance metrics.' });
-    }
-  });
-
-  app.get('/api/admin/compliance/users', ...requireAdminPermission('compliance_kyc'), async (req: AuthRequest, res) => {
-    try {
-      const q = String(req.query.q || '').trim().toLowerCase();
-      const status = String(req.query.status || 'all').trim().toUpperCase();
-
-      const rows = await db.select().from(users).orderBy(desc(users.createdAt)).limit(300);
-      const verifRows = await db
-        .select()
-        .from(aadhaarVerifications)
-        .orderBy(desc(aadhaarVerifications.createdAt));
-
-      const latestByUser = new Map<string, typeof aadhaarVerifications.$inferSelect>();
-      for (const v of verifRows) {
-        if (!latestByUser.has(v.userId)) {
-          latestByUser.set(v.userId, v);
-        }
+      const [target] = await db.select().from(profiles).where(eq(profiles.id, profileId)).limit(1);
+      if (!target) {
+        return res.status(404).json({ error: 'User profile not found.' });
       }
 
-      const filtered = rows
-        .filter((u) => {
-          if (q && !u.email.toLowerCase().includes(q) && !u.fullName.toLowerCase().includes(q)) {
-            return false;
-          }
-          if (status !== 'ALL') {
-            if (status === 'SUSPENDED') return u.accountStatus === 'suspended';
-            if (status === 'ACTIVE') return u.accountStatus === 'active';
-            if (status === 'FAILED_ANY') {
-              return ['FAILED', 'REJECTED', 'EXPIRED'].includes(u.aadhaarStatus);
-            }
-            return u.aadhaarStatus === status;
-          }
-          return true;
-        })
-        .map((u) => {
-          const latest = latestByUser.get(u.id);
-          // Strictly omit password hashes, OTPs, and full Aadhaar numbers
-          return {
-            id: u.id,
-            fullName: u.fullName,
-            email: u.email,
-            mobileNumber: u.mobileNumber,
-            city: u.city,
-            state: u.state,
-            pinCode: u.pinCode,
-            emailVerified: u.emailVerified,
-            aadhaarStatus: u.aadhaarStatus,
-            verificationMethod: u.verificationMethod,
-            accountStatus: u.accountStatus,
-            suspensionReason: u.suspensionReason,
-            createdAt: u.createdAt.toISOString(),
-            verificationRef: latest
-              ? {
-                  providerName: latest.providerName,
-                  providerTransactionId: latest.providerTransactionId,
-                  maskedAadhaar: latest.maskedAadhaar,
-                  alternativeIdType: latest.alternativeIdType,
-                  alternativeIdLast4: latest.alternativeIdLast4,
-                  alternativeReason: latest.alternativeReason,
-                  consentAccepted: latest.consentAccepted,
-                  consentTimestamp: latest.consentTimestamp,
-                }
-              : null,
-          };
-        });
-
-      res.json({ users: filtered });
-    } catch (err) {
-      console.error('Admin compliance users error:', err);
-      res.status(500).json({ error: 'Unable to load users list.' });
-    }
-  });
-
-  app.patch(
-    '/api/admin/compliance/users/:id/status',
-    ...requireAdminPermission('compliance_kyc'),
-    async (req: AuthRequest, res) => {
-      try {
-        const userId = req.params.id;
-        const { accountStatus, reason } = (req.body || {}) as {
-          accountStatus?: 'active' | 'suspended';
-          reason?: string;
-        };
-        if (accountStatus !== 'active' && accountStatus !== 'suspended') {
-          return res.status(400).json({ error: 'Invalid target account status.' });
-        }
-
-        const [existing] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
-        if (!existing) {
-          return res.status(404).json({ error: 'User not found.' });
-        }
-
-        const targetStatus =
-          accountStatus === 'suspended'
-            ? 'suspended'
-            : existing.aadhaarStatus === 'VERIFIED'
-            ? 'active'
-            : 'pending_verification';
-
-        await db.transaction(async (tx) => {
-          await tx
-            .update(users)
-            .set({
-              accountStatus: targetStatus,
-              suspensionReason:
-                accountStatus === 'suspended' ? String(reason || 'Admin suspended').slice(0, 200) : '',
-              updatedAt: new Date(),
-            })
-            .where(eq(users.id, userId));
-
-          if (accountStatus === 'suspended') {
-            await tx
-              .update(userSessions)
-              .set({ revokedAt: new Date() })
-              .where(eq(userSessions.userId, userId));
-          }
-
-          await writeAuditLog(
-            {
-              userId,
-              adminUserId: req.adminUser?.id,
-              actorEmail: req.adminUser?.email || 'admin',
-              actorRole: 'admin',
-              action: accountStatus === 'suspended' ? 'ADMIN_SUSPENDED_USER' : 'ADMIN_ACTIVATED_USER',
-              entityType: 'users',
-              entityId: userId,
-              details: { reason: reason || '', resultingStatus: targetStatus },
-              ipAddress: req.ip || '',
-            },
-            tx
-          );
-        });
-
-        res.json({ ok: true, accountStatus: targetStatus });
-      } catch (err) {
-        console.error('Admin user status update error:', err);
-        res.status(500).json({ error: 'Unable to update user status.' });
+      if (profileId === req.authUser!.profileId) {
+        return res.status(400).json({ error: 'You cannot change your own active administrative role.' });
       }
-    }
-  );
+      if (isConfiguredAdminEmail(target.email)) {
+        return res.status(403).json({ error: 'Primary platform owner role cannot be modified.' });
+      }
 
-  app.post(
-    '/api/admin/compliance/users/:id/kyc-review',
-    ...requireAdminPermission('compliance_kyc'),
-    async (req: AuthRequest, res) => {
-      try {
-        const userId = req.params.id;
-        const { decision, notes } = (req.body || {}) as {
-          decision?: 'VERIFIED' | 'REJECTED';
-          notes?: string;
-        };
-        if (decision !== 'VERIFIED' && decision !== 'REJECTED') {
-          return res.status(400).json({ error: 'Decision must be VERIFIED or REJECTED.' });
-        }
+      let nextRole = String(body.role || 'user').trim().toLowerCase();
+      let nextTeamRoleId: string | null = null;
 
-        const [latest] = await db
+      if (body.teamRoleId) {
+        const [teamRoleRow] = await db
           .select()
-          .from(aadhaarVerifications)
-          .where(eq(aadhaarVerifications.userId, userId))
-          .orderBy(desc(aadhaarVerifications.createdAt))
+          .from(teamRoles)
+          .where(eq(teamRoles.id, body.teamRoleId))
           .limit(1);
-
-        if (!latest || latest.verificationMethod !== 'alternative_kyc') {
-          return res.status(400).json({
-            error: 'No pending Alternative KYC submission found for this user.',
-          });
+        if (!teamRoleRow || !teamRoleRow.isActive) {
+          return res.status(400).json({ error: 'Selected team role does not exist or is inactive.' });
         }
-
-        const now = new Date();
-        await db.transaction(async (tx) => {
-          await tx
-            .update(aadhaarVerifications)
-            .set({
-              status: decision,
-              failureReason: decision === 'REJECTED' ? String(notes || 'Rejected by compliance admin').slice(0, 200) : '',
-              reviewedByAdminId: req.adminUser?.id || null,
-              verifiedAt: decision === 'VERIFIED' ? now : null,
-              updatedAt: now,
-            })
-            .where(eq(aadhaarVerifications.id, latest.id));
-
-          await tx
-            .update(users)
-            .set({
-              aadhaarStatus: decision,
-              accountStatus: decision === 'VERIFIED' ? 'active' : 'pending_verification',
-              updatedAt: now,
-            })
-            .where(eq(users.id, userId));
-
-          await writeAuditLog(
-            {
-              userId,
-              adminUserId: req.adminUser?.id,
-              actorEmail: req.adminUser?.email || 'admin',
-              actorRole: 'admin',
-              action: `ADMIN_ALT_KYC_${decision}`,
-              entityType: 'aadhaar_verifications',
-              entityId: latest.id,
-              details: { notes: notes || '' },
-              ipAddress: req.ip || '',
-            },
-            tx
-          );
-        });
-
-        res.json({ ok: true, aadhaarStatus: decision });
-      } catch (err) {
-        console.error('Admin KYC review error:', err);
-        res.status(500).json({ error: 'Unable to review alternative KYC.' });
+        nextRole = teamRoleRow.slug;
+        nextTeamRoleId = teamRoleRow.id;
+      } else {
+        const allowedBaseRoles = new Set(['user', 'passenger', 'driver', 'admin', 'super_admin']);
+        if (!allowedBaseRoles.has(nextRole)) {
+          return res.status(400).json({ error: 'Invalid role selection.' });
+        }
       }
-    }
-  );
 
-  app.get('/api/admin/compliance/users/export.csv', ...requireAdminPermission('compliance_kyc'), async (req: AuthRequest, res) => {
-    try {
-      const rows = await db.select().from(users).orderBy(desc(users.createdAt));
-      const headers = [
-        'User ID',
-        'Full Name',
-        'Email',
-        'Mobile Number',
-        'City',
-        'State',
-        'PIN Code',
-        'Email Verified',
-        'Identity Status',
-        'Verification Method',
-        'Account Status',
-        'Created At',
-      ];
-      const csvLines = [
-        headers.map(escapeCsvCell).join(','),
-        ...rows.map((u) =>
-          [
-            u.id,
-            u.fullName,
-            u.email,
-            u.mobileNumber,
-            u.city,
-            u.state,
-            u.pinCode,
-            u.emailVerified ? 'Yes' : 'No',
-            u.aadhaarStatus,
-            u.verificationMethod,
-            u.accountStatus,
-            u.createdAt.toISOString(),
-          ]
-            .map(escapeCsvCell)
-            .join(',')
-        ),
-      ];
+      if ((nextRole === 'super_admin' || nextRole === 'admin') && req.adminUser?.role !== 'super_admin') {
+        return res.status(403).json({ error: 'Only a Super Administrator can grant Admin privileges.' });
+      }
+
+      const [updated] = await db
+        .update(profiles)
+        .set({
+          role: nextRole,
+          teamRoleId: nextTeamRoleId,
+          ...(typeof body.department === 'string' ? { department: body.department.trim().slice(0, 80) } : {}),
+          updatedAt: new Date(),
+        })
+        .where(eq(profiles.id, profileId))
+        .returning();
+
+      if (nextRole === 'super_admin' || nextRole === 'admin') {
+        await db
+          .insert(userRoles)
+          .values({ profileId, role: 'super_admin' })
+          .onConflictDoNothing();
+      } else {
+        await db
+          .delete(userRoles)
+          .where(and(eq(userRoles.profileId, profileId), eq(userRoles.role, 'super_admin')));
+      }
 
       await writeAuditLog({
-        adminUserId: req.adminUser?.id,
-        actorEmail: req.adminUser?.email || 'admin',
-        actorRole: 'admin',
-        action: 'ADMIN_EXPORTED_PERMITTED_USERS_CSV',
-        entityType: 'users',
-        entityId: 'export',
-        details: { count: rows.length },
+        actorProfileId: req.authUser!.profileId,
+        actorEmail: req.authUser!.email,
+        actorRole: req.adminUser?.role || 'super_admin',
+        action: 'ADMIN_UPDATED_USER_ROLE',
+        entityType: 'profiles',
+        entityId: profileId,
+        details: { targetEmail: target.email, role: nextRole, teamRoleId: nextTeamRoleId },
         ipAddress: req.ip || '',
       });
 
-      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-      res.setHeader('Content-Disposition', 'attachment; filename="ridemitra-permitted-users.csv"');
-      res.send(csvLines.join('\r\n'));
+      res.json({ ok: true, profile: updated });
     } catch (err) {
-      console.error('Admin CSV export error:', err);
-      res.status(500).json({ error: 'Failed to export CSV.' });
+      console.error('Admin role assignment error:', err);
+      res.status(500).json({ error: 'Unable to update user role.' });
     }
   });
 
-  // Auth & Profile (RideMitra context endpoint)
+  app.patch('/api/admin/users/:id/status', ...requireAdminPermission('users'), async (req: AuthRequest, res) => {
+    try {
+      const profileId = req.params.id;
+      const body = (req.body || {}) as {
+        accountStatus?: 'active' | 'suspended' | 'deactivated';
+        reason?: string;
+      };
+      const nextStatus = body.accountStatus;
+      if (!nextStatus || !['active', 'suspended', 'deactivated'].includes(nextStatus)) {
+        return res.status(400).json({ error: 'Invalid accountStatus. Must be active, suspended, or deactivated.' });
+      }
+
+      const [target] = await db.select().from(profiles).where(eq(profiles.id, profileId)).limit(1);
+      if (!target) {
+        return res.status(404).json({ error: 'User profile not found.' });
+      }
+      if (profileId === req.authUser!.profileId) {
+        return res.status(400).json({ error: 'You cannot suspend or deactivate your own active session.' });
+      }
+      if (isConfiguredAdminEmail(target.email)) {
+        return res.status(403).json({ error: 'Primary platform owner account cannot be suspended or deactivated.' });
+      }
+
+      const [updated] = await db
+        .update(profiles)
+        .set({ accountStatus: nextStatus, updatedAt: new Date() })
+        .where(eq(profiles.id, profileId))
+        .returning();
+
+      if (supabaseAdmin) {
+        await supabaseAdmin.auth.admin
+          .updateUserById(profileId, {
+            ban_duration: nextStatus === 'active' ? 'none' : '876000h',
+          })
+          .catch(() => {});
+      }
+
+      await writeAuditLog({
+        actorProfileId: req.authUser!.profileId,
+        actorEmail: req.authUser!.email,
+        actorRole: req.adminUser?.role || 'super_admin',
+        action:
+          nextStatus === 'active'
+            ? 'ADMIN_ACTIVATED_USER'
+            : nextStatus === 'suspended'
+            ? 'ADMIN_SUSPENDED_USER'
+            : 'ADMIN_DEACTIVATED_USER',
+        entityType: 'profiles',
+        entityId: profileId,
+        details: { targetEmail: target.email, accountStatus: nextStatus, reason: body.reason || '' },
+        ipAddress: req.ip || '',
+      });
+
+      res.json({ ok: true, profile: updated });
+    } catch (err) {
+      console.error('Admin user status update error:', err);
+      res.status(500).json({ error: 'Unable to update user status.' });
+    }
+  });
+
+  // Auth & Profile (Unified RideMitra context endpoint)
   app.get('/api/auth/me', requireAuth, async (req: AuthRequest, res) => {
     try {
       const ctx = req.authUser!;
@@ -3342,6 +1332,7 @@ export async function createExpressApp(options?: {
       res.json({
         profile,
         roles: ctx.roles,
+        adminUser: req.adminUser || null,
         driverProfile,
         passengerProfile,
         vehicles: driverVehicles,
@@ -3352,6 +1343,7 @@ export async function createExpressApp(options?: {
       res.status(500).json({ error: 'Failed to load user profile' });
     }
   });
+
 
   app.patch('/api/profile', requireAuth, rateLimit(30, 60000), async (req: AuthRequest, res) => {
     try {
@@ -7039,10 +5031,19 @@ export async function createExpressApp(options?: {
     }
   });
 
-  app.get('/api/admin/users', requireAuth, requireRole('super_admin'), async (_req, res) => {
+  app.get('/api/admin/users', ...requireAdminSession, async (req: AuthRequest, res) => {
     try {
+      const canView =
+        adminHasPermission(req.adminUser, 'users') ||
+        adminHasPermission(req.adminUser, 'drivers') ||
+        adminHasPermission(req.adminUser, 'passengers') ||
+        adminHasPermission(req.adminUser, 'team_roles');
+      if (!canView) {
+        return res.status(403).json({ error: 'Access denied. Users directory permission required.' });
+      }
       const allProfiles = await db.select().from(profiles).orderBy(desc(profiles.createdAt));
       const allRoles = await db.select().from(userRoles);
+      const allTeamRoles = await db.select().from(teamRoles);
       const allDrivers = await db.select().from(driverProfiles);
       const allPassengers = await db.select().from(passengerProfiles);
       const allVehicles = await db.select().from(vehicles);
@@ -7052,6 +5053,7 @@ export async function createExpressApp(options?: {
       for (const r of allRoles) {
         rolesMap.set(r.profileId, [...(rolesMap.get(r.profileId) || []), r.role]);
       }
+      const teamRoleMap = new Map(allTeamRoles.map((tr) => [tr.id, tr]));
       const drvMap = new Map(allDrivers.map((d) => [d.profileId, d]));
       const paxMap = new Map(allPassengers.map((p) => [p.profileId, p]));
 
@@ -7060,8 +5062,13 @@ export async function createExpressApp(options?: {
         const pax = paxMap.get(p.id) || null;
         const drvVehicles = drv ? allVehicles.filter((v) => v.driverProfileId === drv.id) : [];
         const vehDocs = drvVehicles.flatMap((v) => allDocs.filter((d) => d.vehicleId === v.id));
+        const teamRole = p.teamRoleId ? teamRoleMap.get(p.teamRoleId) || null : null;
         return {
           ...p,
+          role: p.role,
+          teamRoleId: p.teamRoleId,
+          teamRoleName: teamRole?.name || null,
+          accountStatus: p.accountStatus,
           roles: rolesMap.get(p.id) || ['passenger'],
           driverProfile: drv,
           passengerProfile: pax,
@@ -7070,7 +5077,7 @@ export async function createExpressApp(options?: {
         };
       });
 
-      res.json({ users });
+      res.json({ users, teamRoles: allTeamRoles });
     } catch (err) {
       console.error('Admin users failed:', err);
       res.status(500).json({ error: 'Failed to load users' });
@@ -7404,6 +5411,9 @@ export async function createExpressApp(options?: {
       const deletedInfo = await db.transaction(async (tx) => {
         const [target] = await tx.select().from(profiles).where(eq(profiles.id, profileId));
         if (!target) throw new Error('USER_NOT_FOUND');
+        if (isConfiguredAdminEmail(target.email)) {
+          throw new Error('CANNOT_DELETE_OWNER');
+        }
 
         const [drv] = await tx.select().from(driverProfiles).where(eq(driverProfiles.profileId, profileId));
         const [pax] = await tx.select().from(passengerProfiles).where(eq(passengerProfiles.profileId, profileId));
@@ -7490,7 +5500,6 @@ export async function createExpressApp(options?: {
         await tx.delete(supportTickets).where(eq(supportTickets.profileId, profileId));
         if (pax) await tx.delete(passengerProfiles).where(eq(passengerProfiles.id, pax.id));
         await tx.delete(userRoles).where(eq(userRoles.profileId, profileId));
-        await tx.delete(userCredentials).where(eq(userCredentials.profileId, profileId));
         await tx.delete(notifications).where(eq(notifications.profileId, profileId));
         await tx.delete(profiles).where(eq(profiles.id, profileId));
 
@@ -7514,10 +5523,17 @@ export async function createExpressApp(options?: {
         return { email: target.email, fullName: target.fullName };
       });
 
+      if (supabaseAdmin) {
+        await supabaseAdmin.auth.admin.deleteUser(profileId).catch(() => {});
+      }
+
       res.json({ ok: true, deleted: deletedInfo });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : '';
       if (msg === 'USER_NOT_FOUND') return res.status(404).json({ error: 'User not found.' });
+      if (msg === 'CANNOT_DELETE_OWNER') {
+        return res.status(403).json({ error: 'Primary platform owner account cannot be deleted.' });
+      }
       console.error('Admin delete user failed:', err);
       res.status(500).json({ error: 'Failed to delete user' });
     }
@@ -9105,9 +7121,9 @@ export async function createExpressApp(options?: {
       const shouldEmail = sendEmail !== false;
 
       const realProfiles = await db.select().from(profiles).where(eq(profiles.isDemo, false));
-      const allUsers = await db.select().from(users);
 
       for (const p of realProfiles) {
+        if (p.accountStatus !== 'active') continue;
         await db.insert(notifications).values({
           profileId: p.id,
           title: cleanTitle,
@@ -9116,31 +7132,12 @@ export async function createExpressApp(options?: {
         });
       }
 
-      // Collect unique active email recipients across registered users and live profiles
-      const suspendedEmails = new Set<string>();
-      const suspendedProfileIds = new Set<string>();
-      for (const u of allUsers) {
-        if (u.accountStatus === 'suspended') {
-          if (u.email) suspendedEmails.add(u.email.trim().toLowerCase());
-          if (u.profileId) suspendedProfileIds.add(u.profileId);
-        }
-      }
-
       const recipientMap = new Map<string, string>();
       for (const p of realProfiles) {
-        if (suspendedProfileIds.has(p.id)) continue;
+        if (p.accountStatus !== 'active') continue;
         const em = (p.email || '').trim().toLowerCase();
-        if (em && !suspendedEmails.has(em) && em.includes('@') && !em.endsWith('@demo.ridemitra.in')) {
-          recipientMap.set(em, p.fullName || 'RideMitra Member');
-        }
-      }
-      for (const u of allUsers) {
-        if (u.accountStatus === 'suspended') continue;
-        const em = (u.email || '').trim().toLowerCase();
         if (em && em.includes('@') && !em.endsWith('@demo.ridemitra.in')) {
-          if (!recipientMap.has(em)) {
-            recipientMap.set(em, u.fullName || 'RideMitra Member');
-          }
+          recipientMap.set(em, p.fullName || 'RideMitra Member');
         }
       }
 

@@ -1,7 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
-  ArrowRight,
   CheckCircle2,
   Eye,
   EyeOff,
@@ -10,156 +9,99 @@ import {
   Lock,
   Mail,
   ShieldCheck,
+  User,
 } from 'lucide-react';
 import {
+  isValidEmailFormat,
   useAuth,
   validatePasswordStrengthClient,
-  validateRegistrationFields,
 } from '../context/AuthContext';
 import { AppPage } from '../types/ridemitra';
-import { RegistrationStepper } from '../components/RegistrationStepper';
-
-const INDIAN_STATES = [
-  'Andhra Pradesh',
-  'Arunachal Pradesh',
-  'Assam',
-  'Bihar',
-  'Chhattisgarh',
-  'Goa',
-  'Gujarat',
-  'Haryana',
-  'Himachal Pradesh',
-  'Jharkhand',
-  'Karnataka',
-  'Kerala',
-  'Madhya Pradesh',
-  'Maharashtra',
-  'Manipur',
-  'Meghalaya',
-  'Mizoram',
-  'Nagaland',
-  'Odisha',
-  'Punjab',
-  'Rajasthan',
-  'Sikkim',
-  'Tamil Nadu',
-  'Telangana',
-  'Tripura',
-  'Uttar Pradesh',
-  'Uttarakhand',
-  'West Bengal',
-  'Andaman and Nicobar Islands',
-  'Chandigarh',
-  'Dadra and Nagar Haveli and Daman and Diu',
-  'Delhi (NCT)',
-  'Jammu and Kashmir',
-  'Ladakh',
-  'Lakshadweep',
-  'Puducherry',
-];
 
 export function LoginPage({ onNavigate }: { onNavigate: (page: AppPage) => void }) {
-  const { userAccount, adminUser, loginWithPassword } = useAuth();
+  const { authUser, profile, adminUser, loading, loginWithPassword, supabaseConfigured } = useAuth();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
-  const [rememberMe, setRememberMe] = useState(false);
+  const [rememberMe, setRememberMe] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [accountNotFound, setAccountNotFound] = useState(false);
 
   useEffect(() => {
-    if (adminUser && !userAccount) {
-      onNavigate('admin');
-      return;
+    if (loading) return;
+    if (authUser && profile) {
+      onNavigate(adminUser ? 'admin' : 'dashboard');
     }
-    if (userAccount) {
-      if (userAccount.aadhaarStatus !== 'VERIFIED') {
-        onNavigate('aadhaar-verify');
-      } else if (adminUser) {
-        onNavigate('admin');
-      } else {
-        onNavigate('dashboard');
-      }
-    }
-  }, [adminUser, onNavigate, userAccount]);
+  }, [adminUser, authUser, loading, onNavigate, profile]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
-    setAccountNotFound(false);
-    setSubmitting(true);
 
+    const cleanEmail = email.trim().toLowerCase();
+    if (!isValidEmailFormat(cleanEmail)) {
+      setErrorMsg('Please enter a valid email address.');
+      return;
+    }
+    if (!password) {
+      setErrorMsg('Password is required.');
+      return;
+    }
+
+    setSubmitting(true);
     const res = await loginWithPassword({
-      email: email.trim().toLowerCase(),
+      email: cleanEmail,
       password,
       rememberMe,
     });
     setSubmitting(false);
 
     if (res.ok) {
-      if (res.redirectTo === 'admin') {
-        onNavigate('admin');
-      } else if (res.redirectTo === 'dashboard') {
-        onNavigate('dashboard');
-      } else {
-        onNavigate('aadhaar-verify');
-      }
+      onNavigate(res.redirectTo === 'admin' ? 'admin' : 'dashboard');
       return;
     }
 
-    if (res.code === 'ACCOUNT_NOT_FOUND') {
-      setAccountNotFound(true);
-      setErrorMsg('Your account is not registered. Please create a new account.');
-      return;
-    }
-
-    setErrorMsg(res.error || 'Unable to sign in. Please verify your email and password.');
+    setErrorMsg(res.error || 'Invalid email address or password.');
   };
 
   return (
-    <div className="min-h-[calc(100vh-140px)] bg-white py-10 px-4 sm:px-6 flex items-center justify-center">
-      <div className="w-full max-w-md bg-white border border-slate-200 rounded-2xl p-6 sm:p-8 space-y-6">
+    <div className="min-h-[calc(100vh-140px)] bg-[#F8FAFC] py-10 px-4 sm:px-6 flex items-center justify-center">
+      <div className="w-full max-w-md bg-white border border-slate-200 rounded-2xl shadow-sm p-6 sm:p-8 space-y-6">
         <div className="space-y-2 text-center">
-          <div className="w-48 h-14 mx-auto overflow-hidden rounded-lg bg-white flex items-center justify-center">
+          <div className="w-44 h-12 mx-auto overflow-hidden rounded-lg bg-white flex items-center justify-center">
             <img
               src="/assets/aistudio/Gemini_Generated_Image_8vvvwg8vvvwg8vvv_15bf78bf.png"
               alt="RideMitra — Share Your Ride. Share Your Journey."
               className="w-full h-full object-contain object-center"
             />
           </div>
-          <h1 className="text-2xl font-bold text-slate-900">Sign in to your account</h1>
+          <h1 className="text-2xl font-bold tracking-tight text-[#14213D]">Welcome back</h1>
           <p className="text-sm text-slate-600">
-            Use your registered email ID and password to access your verified account.
+            Sign in with your registered email address and password.
           </p>
         </div>
+
+        {!supabaseConfigured && (
+          <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-950">
+            Supabase environment variables (<code className="font-mono">VITE_SUPABASE_URL</code>,{' '}
+            <code className="font-mono">VITE_SUPABASE_ANON_KEY</code>) are required to sign in.
+          </div>
+        )}
 
         {errorMsg && (
           <div
             role="alert"
-            className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800 space-y-2.5"
+            className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800 flex items-start gap-2.5"
           >
-            <div className="flex items-start gap-2.5">
-              <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
-              <span>{errorMsg}</span>
-            </div>
-            {accountNotFound && (
-              <button
-                type="button"
-                onClick={() => onNavigate('register')}
-                className="w-full h-10 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
-              >
-                Register Now
-                <ArrowRight className="w-4 h-4" />
-              </button>
-            )}
+            <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+            <span>{errorMsg}</span>
           </div>
         )}
 
-        <form onSubmit={handleSubmit} className="space-y-4">
+        <form onSubmit={handleSubmit} className="space-y-4" noValidate>
           <div>
             <label htmlFor="login-email" className="block text-xs font-semibold text-slate-700 mb-1.5">
-              Email Address (Username)
+              Email Address
             </label>
             <div className="relative">
               <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -170,7 +112,7 @@ export function LoginPage({ onNavigate }: { onNavigate: (page: AppPage) => void 
                 autoComplete="email"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
-                placeholder="name@company.com"
+                placeholder="name@example.com"
                 className="w-full h-11 pl-10 pr-3.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
               />
             </div>
@@ -196,7 +138,7 @@ export function LoginPage({ onNavigate }: { onNavigate: (page: AppPage) => void 
                 type="button"
                 onClick={() => setShowPassword((v) => !v)}
                 aria-label={showPassword ? 'Hide password' : 'Show password'}
-                className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-800 p-1 cursor-pointer"
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-800 p-1.5 cursor-pointer"
               >
                 {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
               </button>
@@ -204,7 +146,7 @@ export function LoginPage({ onNavigate }: { onNavigate: (page: AppPage) => void 
           </div>
 
           <div className="flex items-center justify-between gap-3 text-xs">
-            <label className="inline-flex items-center gap-2 text-slate-700 cursor-pointer select-none">
+            <label className="inline-flex items-center gap-2 text-slate-700 cursor-pointer select-none min-h-[36px]">
               <input
                 type="checkbox"
                 checked={rememberMe}
@@ -216,7 +158,7 @@ export function LoginPage({ onNavigate }: { onNavigate: (page: AppPage) => void 
             <button
               type="button"
               onClick={() => onNavigate('forgot-password')}
-              className="text-blue-600 hover:text-blue-700 font-semibold cursor-pointer"
+              className="text-blue-600 hover:text-blue-700 font-semibold cursor-pointer min-h-[36px]"
             >
               Forgot Password?
             </button>
@@ -238,17 +180,15 @@ export function LoginPage({ onNavigate }: { onNavigate: (page: AppPage) => void 
           </button>
         </form>
 
-        <div className="pt-4 border-t border-slate-200 space-y-3 text-xs text-slate-600">
-          <div className="flex items-center justify-between gap-2">
-            <span>New user?</span>
-            <button
-              type="button"
-              onClick={() => onNavigate('register')}
-              className="text-blue-600 hover:text-blue-700 font-semibold cursor-pointer"
-            >
-              Register Now
-            </button>
-          </div>
+        <div className="pt-4 border-t border-slate-200 flex items-center justify-between gap-2 text-xs text-slate-600">
+          <span>New to RideMitra?</span>
+          <button
+            type="button"
+            onClick={() => onNavigate('register')}
+            className="text-blue-600 hover:text-blue-700 font-semibold cursor-pointer"
+          >
+            Create an Account
+          </button>
         </div>
       </div>
     </div>
@@ -256,27 +196,25 @@ export function LoginPage({ onNavigate }: { onNavigate: (page: AppPage) => void 
 }
 
 export function RegisterPage({ onNavigate }: { onNavigate: (page: AppPage) => void }) {
-  const { registerAccount } = useAuth();
+  const { authUser, profile, adminUser, registerAccount, supabaseConfigured } = useAuth();
 
-  const [submitting, setSubmitting] = useState(false);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-
-  // Registration fields
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
-  const [mobileNumber, setMobileNumber] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
-  const [dateOfBirth, setDateOfBirth] = useState('');
-  const [gender, setGender] = useState('');
-  const [address, setAddress] = useState('');
-  const [state, setState] = useState('');
-  const [city, setCity] = useState('');
-  const [pinCode, setPinCode] = useState('');
   const [acceptTerms, setAcceptTerms] = useState(false);
-  const [acceptPrivacy, setAcceptPrivacy] = useState(false);
+
+  const [submitting, setSubmitting] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [verificationSentTo, setVerificationSentTo] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (authUser && profile) {
+      onNavigate(adminUser ? 'admin' : 'dashboard');
+    }
+  }, [adminUser, authUser, onNavigate, profile]);
 
   const pwdValidation = validatePasswordStrengthClient(password);
 
@@ -284,18 +222,13 @@ export function RegisterPage({ onNavigate }: { onNavigate: (page: AppPage) => vo
     e.preventDefault();
     setErrorMsg(null);
 
-    const fieldCheck = validateRegistrationFields({
-      fullName,
-      dateOfBirth,
-      address,
-      gender,
-      city,
-      state,
-      pinCode,
-      mobileNumber,
-    });
-    if (!fieldCheck.ok) {
-      setErrorMsg(fieldCheck.error || 'Please check your registration details.');
+    if (fullName.trim().length < 2) {
+      setErrorMsg('Full Name must contain at least 2 characters.');
+      return;
+    }
+    const cleanEmail = email.trim().toLowerCase();
+    if (!isValidEmailFormat(cleanEmail)) {
+      setErrorMsg('Please enter a valid email address.');
       return;
     }
     if (!pwdValidation.ok) {
@@ -306,26 +239,17 @@ export function RegisterPage({ onNavigate }: { onNavigate: (page: AppPage) => vo
       setErrorMsg('Password and Confirm Password must match.');
       return;
     }
-    if (!acceptTerms || !acceptPrivacy) {
-      setErrorMsg('Please accept both Terms and Conditions and Privacy Policy.');
+    if (!acceptTerms) {
+      setErrorMsg('Please accept the Terms and Conditions and Privacy Policy to continue.');
       return;
     }
 
     setSubmitting(true);
     const res = await registerAccount({
       fullName: fullName.trim(),
-      email: email.trim().toLowerCase(),
-      mobileNumber: mobileNumber.trim(),
+      email: cleanEmail,
       password,
       confirmPassword,
-      dateOfBirth,
-      gender,
-      address: address.trim(),
-      state: state.trim(),
-      city: city.trim(),
-      pinCode: pinCode.trim(),
-      acceptTerms,
-      acceptPrivacy,
     });
     setSubmitting(false);
 
@@ -334,299 +258,221 @@ export function RegisterPage({ onNavigate }: { onNavigate: (page: AppPage) => vo
       return;
     }
 
-    onNavigate('aadhaar-verify');
+    if (res.requiresEmailVerification) {
+      setVerificationSentTo(cleanEmail);
+      return;
+    }
+
+    onNavigate(res.redirectTo === 'admin' ? 'admin' : 'dashboard');
   };
 
   return (
-    <div className="min-h-[calc(100vh-140px)] bg-white py-8 px-4 sm:px-6">
-      <div className="max-w-3xl mx-auto space-y-6">
-        <RegistrationStepper currentStep={1} />
-
-        <div className="bg-white border border-slate-200 rounded-2xl p-6 sm:p-8 space-y-6">
-          <div className="space-y-1">
-            <h1 className="text-2xl font-bold text-slate-900">Create New Account</h1>
-            <p className="text-sm text-slate-600">
-              Complete your personal details to create your account and proceed directly to mandatory Aadhaar verification.
-            </p>
+    <div className="min-h-[calc(100vh-140px)] bg-[#F8FAFC] py-10 px-4 sm:px-6 flex items-center justify-center">
+      <div className="w-full max-w-md bg-white border border-slate-200 rounded-2xl shadow-sm p-6 sm:p-8 space-y-6">
+        <div className="space-y-2 text-center">
+          <div className="w-44 h-12 mx-auto overflow-hidden rounded-lg bg-white flex items-center justify-center">
+            <img
+              src="/assets/aistudio/Gemini_Generated_Image_8vvvwg8vvvwg8vvv_15bf78bf.png"
+              alt="RideMitra — Share Your Ride. Share Your Journey."
+              className="w-full h-full object-contain object-center"
+            />
           </div>
+          <h1 className="text-2xl font-bold tracking-tight text-[#14213D]">Create your account</h1>
+          <p className="text-sm text-slate-600">
+            Sign up with your email address to book rides or offer carpool seats.
+          </p>
+        </div>
 
-          {errorMsg && (
-            <div
-              role="alert"
-              className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800 flex items-start gap-2.5"
-            >
-              <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
-              <span>{errorMsg}</span>
-            </div>
-          )}
+        {!supabaseConfigured && (
+          <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-950">
+            Supabase environment variables (<code className="font-mono">VITE_SUPABASE_URL</code>,{' '}
+            <code className="font-mono">VITE_SUPABASE_ANON_KEY</code>) are required for registration.
+          </div>
+        )}
 
-          <form onSubmit={handleRegisterSubmit} className="space-y-5">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div className="sm:col-span-2">
-                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                    Full Name <span className="text-rose-600">*</span>
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    minLength={2}
-                    value={fullName}
-                    onChange={(e) => setFullName(e.target.value)}
-                    placeholder="As per government ID"
-                    className="w-full h-11 px-3.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
-                  />
-                </div>
+        {errorMsg && (
+          <div
+            role="alert"
+            className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800 flex items-start gap-2.5"
+          >
+            <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+            <span>{errorMsg}</span>
+          </div>
+        )}
 
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                    Email Address (Username) <span className="text-rose-600">*</span>
-                  </label>
-                  <input
-                    type="email"
-                    required
-                    autoComplete="email"
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    placeholder="name@example.com"
-                    className="w-full h-11 px-3.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                    Mobile Number <span className="text-rose-600">*</span>
-                  </label>
-                  <input
-                    type="tel"
-                    required
-                    autoComplete="tel"
-                    value={mobileNumber}
-                    onChange={(e) => setMobileNumber(e.target.value)}
-                    placeholder="10-digit mobile or +91..."
-                    className="w-full h-11 px-3.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                    Password <span className="text-rose-600">*</span>
-                  </label>
-                  <div className="relative">
-                    <input
-                      type={showPassword ? 'text' : 'password'}
-                      required
-                      autoComplete="new-password"
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      placeholder="Min 8 chars, mixed case, digit, symbol"
-                      className="w-full h-11 pl-3.5 pr-10 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowPassword((v) => !v)}
-                      aria-label={showPassword ? 'Hide password' : 'Show password'}
-                      className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-500 cursor-pointer"
-                    >
-                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    </button>
-                  </div>
-                  {password && !pwdValidation.ok && (
-                    <p className="mt-1 text-xs text-rose-600">{pwdValidation.error}</p>
-                  )}
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                    Confirm Password <span className="text-rose-600">*</span>
-                  </label>
-                  <div className="relative">
-                    <input
-                      type={showConfirmPassword ? 'text' : 'password'}
-                      required
-                      autoComplete="new-password"
-                      value={confirmPassword}
-                      onChange={(e) => setConfirmPassword(e.target.value)}
-                      placeholder="Re-enter password"
-                      className="w-full h-11 pl-3.5 pr-10 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowConfirmPassword((v) => !v)}
-                      aria-label={showConfirmPassword ? 'Hide confirm password' : 'Show confirm password'}
-                      className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-500 cursor-pointer"
-                    >
-                      {showConfirmPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    </button>
-                  </div>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                    Date of Birth <span className="text-rose-600">*</span>
-                  </label>
-                  <input
-                    type="date"
-                    required
-                    max={new Date().toISOString().slice(0, 10)}
-                    value={dateOfBirth}
-                    onChange={(e) => setDateOfBirth(e.target.value)}
-                    className="w-full h-11 px-3.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                    Gender (Optional)
-                  </label>
-                  <select
-                    value={gender}
-                    onChange={(e) => setGender(e.target.value)}
-                    className="w-full h-11 px-3.5 rounded-xl border border-slate-300 bg-white text-sm focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
-                  >
-                    <option value="">Prefer not to specify</option>
-                    <option value="male">Male</option>
-                    <option value="female">Female</option>
-                    <option value="other">Other</option>
-                    <option value="prefer_not_to_say">Prefer not to say</option>
-                  </select>
-                </div>
-
-                <div className="sm:col-span-2">
-                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                    Residential Address <span className="text-rose-600">*</span>
-                  </label>
-                  <textarea
-                    required
-                    minLength={5}
-                    rows={2}
-                    value={address}
-                    onChange={(e) => setAddress(e.target.value)}
-                    placeholder="House/Flat No., Street, Locality, Landmark"
-                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                    State <span className="text-rose-600">*</span>
-                  </label>
-                  <select
-                    required
-                    value={state}
-                    onChange={(e) => setState(e.target.value)}
-                    className="w-full h-11 px-3.5 rounded-xl border border-slate-300 bg-white text-sm focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
-                  >
-                    <option value="">Select State / Union Territory</option>
-                    {INDIAN_STATES.map((st) => (
-                      <option key={st} value={st}>
-                        {st}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                      City <span className="text-rose-600">*</span>
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      value={city}
-                      onChange={(e) => setCity(e.target.value)}
-                      placeholder="e.g. Mumbai, Delhi, Bengaluru"
-                      className="w-full h-11 px-3.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                      PIN Code <span className="text-rose-600">*</span>
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      inputMode="numeric"
-                      maxLength={6}
-                      value={pinCode}
-                      onChange={(e) => setPinCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                      placeholder="110001"
-                      className="w-full h-11 px-3.5 rounded-xl border border-slate-300 text-sm font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
-                    />
-                  </div>
-                </div>
-              </div>
-
-              <div className="space-y-2.5 pt-2 border-t border-slate-200 text-xs text-slate-700">
-                <label className="flex items-start gap-2.5 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    required
-                    checked={acceptTerms}
-                    onChange={(e) => setAcceptTerms(e.target.checked)}
-                    className="mt-0.5 w-4 h-4 rounded border-slate-300 text-blue-600"
-                  />
-                  <span>
-                    I accept the{' '}
-                    <button
-                      type="button"
-                      onClick={() => onNavigate('terms')}
-                      className="text-blue-600 underline font-semibold cursor-pointer"
-                    >
-                      Terms and Conditions
-                    </button>
-                    .
-                  </span>
-                </label>
-
-                <label className="flex items-start gap-2.5 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    required
-                    checked={acceptPrivacy}
-                    onChange={(e) => setAcceptPrivacy(e.target.checked)}
-                    className="mt-0.5 w-4 h-4 rounded border-slate-300 text-blue-600"
-                  />
-                  <span>
-                    I accept the{' '}
-                    <button
-                      type="button"
-                      onClick={() => onNavigate('privacy')}
-                      className="text-blue-600 underline font-semibold cursor-pointer"
-                    >
-                      Privacy Policy
-                    </button>
-                    .
-                  </span>
-                </label>
-              </div>
-
-              <button
-                type="submit"
-                disabled={submitting}
-                className="w-full h-11 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
-              >
-                {submitting ? (
-                  <>
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                    Creating Account...
-                  </>
-                ) : (
-                  'Create Account'
-                )}
-              </button>
-            </form>
-
-          <div className="pt-4 border-t border-slate-200 text-center text-xs text-slate-600">
-            Already registered?{' '}
+        {verificationSentTo ? (
+          <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-5 text-center space-y-3.5">
+            <CheckCircle2 className="w-9 h-9 text-emerald-600 mx-auto" />
+            <h2 className="text-base font-bold text-emerald-950">Verify your email address</h2>
+            <p className="text-sm text-emerald-900 leading-relaxed">
+              We sent a verification link to{' '}
+              <span className="font-semibold">{verificationSentTo}</span>. Open your inbox and click
+              the link to activate your account, then sign in.
+            </p>
             <button
               type="button"
               onClick={() => onNavigate('login')}
-              className="text-blue-600 hover:text-blue-700 font-semibold cursor-pointer"
+              className="w-full h-11 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold cursor-pointer transition-colors"
             >
-              Sign In
+              Continue to Login
             </button>
           </div>
+        ) : (
+          <form onSubmit={handleRegisterSubmit} className="space-y-4" noValidate>
+            <div>
+              <label htmlFor="reg-fullname" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                Full Name <span className="text-rose-600">*</span>
+              </label>
+              <div className="relative">
+                <User className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  id="reg-fullname"
+                  type="text"
+                  required
+                  minLength={2}
+                  autoComplete="name"
+                  value={fullName}
+                  onChange={(e) => setFullName(e.target.value)}
+                  placeholder="Enter your full name"
+                  className="w-full h-11 pl-10 pr-3.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label htmlFor="reg-email" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                Email Address <span className="text-rose-600">*</span>
+              </label>
+              <div className="relative">
+                <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  id="reg-email"
+                  type="email"
+                  required
+                  autoComplete="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="name@example.com"
+                  className="w-full h-11 pl-10 pr-3.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label htmlFor="reg-password" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                Password <span className="text-rose-600">*</span>
+              </label>
+              <div className="relative">
+                <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  id="reg-password"
+                  type={showPassword ? 'text' : 'password'}
+                  required
+                  autoComplete="new-password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="Min 8 chars, mixed case, number, symbol"
+                  className="w-full h-11 pl-10 pr-11 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((v) => !v)}
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-800 p-1.5 cursor-pointer"
+                >
+                  {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
+              {password && !pwdValidation.ok && (
+                <p className="mt-1 text-xs text-rose-600">{pwdValidation.error}</p>
+              )}
+            </div>
+
+            <div>
+              <label htmlFor="reg-confirm-password" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                Confirm Password <span className="text-rose-600">*</span>
+              </label>
+              <div className="relative">
+                <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  id="reg-confirm-password"
+                  type={showConfirmPassword ? 'text' : 'password'}
+                  required
+                  autoComplete="new-password"
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  placeholder="Re-enter your password"
+                  className="w-full h-11 pl-10 pr-11 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowConfirmPassword((v) => !v)}
+                  aria-label={showConfirmPassword ? 'Hide confirm password' : 'Show confirm password'}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-800 p-1.5 cursor-pointer"
+                >
+                  {showConfirmPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
+              {confirmPassword && confirmPassword !== password && (
+                <p className="mt-1 text-xs text-rose-600">Passwords do not match.</p>
+              )}
+            </div>
+
+            <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer pt-1">
+              <input
+                type="checkbox"
+                required
+                checked={acceptTerms}
+                onChange={(e) => setAcceptTerms(e.target.checked)}
+                className="mt-0.5 w-4 h-4 rounded border-slate-300 text-blue-600"
+              />
+              <span>
+                I agree to RideMitra&apos;s{' '}
+                <button
+                  type="button"
+                  onClick={() => onNavigate('terms')}
+                  className="text-blue-600 underline font-semibold cursor-pointer"
+                >
+                  Terms
+                </button>{' '}
+                and{' '}
+                <button
+                  type="button"
+                  onClick={() => onNavigate('privacy')}
+                  className="text-blue-600 underline font-semibold cursor-pointer"
+                >
+                  Privacy Policy
+                </button>
+                .
+              </span>
+            </label>
+
+            <button
+              type="submit"
+              disabled={submitting}
+              className="w-full h-11 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
+            >
+              {submitting ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  Creating Account...
+                </>
+              ) : (
+                'Create Account'
+              )}
+            </button>
+          </form>
+        )}
+
+        <div className="pt-4 border-t border-slate-200 flex items-center justify-between gap-2 text-xs text-slate-600">
+          <span>Already have an account?</span>
+          <button
+            type="button"
+            onClick={() => onNavigate('login')}
+            className="text-blue-600 hover:text-blue-700 font-semibold cursor-pointer"
+          >
+            Sign In
+          </button>
         </div>
       </div>
     </div>
@@ -634,7 +480,7 @@ export function RegisterPage({ onNavigate }: { onNavigate: (page: AppPage) => vo
 }
 
 export function ForgotPasswordPage({ onNavigate }: { onNavigate: (page: AppPage) => void }) {
-  const { forgotPassword, systemStatus } = useAuth();
+  const { forgotPassword, supabaseConfigured } = useAuth();
   const [email, setEmail] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -644,8 +490,15 @@ export function ForgotPasswordPage({ onNavigate }: { onNavigate: (page: AppPage)
     e.preventDefault();
     setErrorMsg(null);
     setSentMsg(null);
+
+    const cleanEmail = email.trim().toLowerCase();
+    if (!isValidEmailFormat(cleanEmail)) {
+      setErrorMsg('Please enter a valid registered email address.');
+      return;
+    }
+
     setSubmitting(true);
-    const res = await forgotPassword(email.trim().toLowerCase());
+    const res = await forgotPassword(cleanEmail);
     setSubmitting(false);
     if (!res.ok) {
       setErrorMsg(res.error || 'Could not process password reset.');
@@ -653,30 +506,35 @@ export function ForgotPasswordPage({ onNavigate }: { onNavigate: (page: AppPage)
     }
     setSentMsg(
       res.message ||
-        'If an account exists for that email address, a secure time-limited password reset link has been sent.'
+        'If an account exists for that email address, a secure password reset link has been sent.'
     );
   };
 
   return (
-    <div className="min-h-[calc(100vh-140px)] bg-white py-12 px-4 sm:px-6 flex items-center justify-center">
-      <div className="w-full max-w-md bg-white border border-slate-200 rounded-2xl p-6 sm:p-8 space-y-6">
+    <div className="min-h-[calc(100vh-140px)] bg-[#F8FAFC] py-12 px-4 sm:px-6 flex items-center justify-center">
+      <div className="w-full max-w-md bg-white border border-slate-200 rounded-2xl shadow-sm p-6 sm:p-8 space-y-6">
         <div className="space-y-1.5 text-center">
           <KeyRound className="w-9 h-9 text-blue-600 mx-auto" />
-          <h1 className="text-2xl font-bold text-slate-900">Forgot Password</h1>
+          <h1 className="text-2xl font-bold tracking-tight text-[#14213D]">Forgot Password</h1>
           <p className="text-sm text-slate-600">
-            Enter your registered email ID to receive a secure single-use password reset link.
+            Enter your registered email address to receive a secure password reset link.
           </p>
         </div>
 
-        {!systemStatus.mailConfigured && (
+        {!supabaseConfigured && (
           <div className="rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-950">
-            Configure <code className="font-mono">SMTP_HOST</code> / <code className="font-mono">RESEND_API_KEY</code> in server environment variables to send reset links.
+            Configure <code className="font-mono">VITE_SUPABASE_URL</code> and{' '}
+            <code className="font-mono">VITE_SUPABASE_ANON_KEY</code> to send password reset emails.
           </div>
         )}
 
         {errorMsg && (
-          <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
-            {errorMsg}
+          <div
+            role="alert"
+            className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800 flex items-start gap-2.5"
+          >
+            <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+            <span>{errorMsg}</span>
           </div>
         )}
 
@@ -687,25 +545,29 @@ export function ForgotPasswordPage({ onNavigate }: { onNavigate: (page: AppPage)
             <button
               type="button"
               onClick={() => onNavigate('login')}
-              className="w-full h-10 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold cursor-pointer"
+              className="w-full h-11 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold cursor-pointer"
             >
               Return to Login
             </button>
           </div>
         ) : (
-          <form onSubmit={handleSubmit} className="space-y-4">
+          <form onSubmit={handleSubmit} className="space-y-4" noValidate>
             <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+              <label htmlFor="forgot-email" className="block text-xs font-semibold text-slate-700 mb-1.5">
                 Registered Email Address
               </label>
-              <input
-                type="email"
-                required
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                placeholder="name@example.com"
-                className="w-full h-11 px-3.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
-              />
+              <div className="relative">
+                <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  id="forgot-email"
+                  type="email"
+                  required
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="name@example.com"
+                  className="w-full h-11 pl-10 pr-3.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                />
+              </div>
             </div>
             <button
               type="submit"
@@ -732,20 +594,17 @@ export function ForgotPasswordPage({ onNavigate }: { onNavigate: (page: AppPage)
   );
 }
 
-export function ResetPasswordPage({
-  token,
-  onNavigate,
-}: {
-  token: string;
-  onNavigate: (page: AppPage) => void;
-}) {
-  const { resetPassword } = useAuth();
+export function ResetPasswordPage({ onNavigate }: { onNavigate: (page: AppPage) => void }) {
+  const { session, recoveryMode, clearRecoveryMode, resetPassword } = useAuth();
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPwd, setShowPwd] = useState(false);
+  const [showConfirmPwd, setShowConfirmPwd] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [done, setDone] = useState(false);
+
+  const hasValidRecoverySession = Boolean(session || recoveryMode);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -756,12 +615,12 @@ export function ResetPasswordPage({
       return;
     }
     if (newPassword !== confirmPassword) {
-      setErrorMsg('Passwords do not match.');
+      setErrorMsg('New Password and Confirm New Password do not match.');
       return;
     }
 
     setSubmitting(true);
-    const res = await resetPassword({ token, newPassword, confirmPassword });
+    const res = await resetPassword({ newPassword, confirmPassword });
     setSubmitting(false);
     if (!res.ok) {
       setErrorMsg(res.error || 'Unable to reset password.');
@@ -771,19 +630,23 @@ export function ResetPasswordPage({
   };
 
   return (
-    <div className="min-h-[calc(100vh-140px)] bg-white py-12 px-4 sm:px-6 flex items-center justify-center">
-      <div className="w-full max-w-md bg-white border border-slate-200 rounded-2xl p-6 sm:p-8 space-y-6">
+    <div className="min-h-[calc(100vh-140px)] bg-[#F8FAFC] py-12 px-4 sm:px-6 flex items-center justify-center">
+      <div className="w-full max-w-md bg-white border border-slate-200 rounded-2xl shadow-sm p-6 sm:p-8 space-y-6">
         <div className="space-y-1.5 text-center">
           <ShieldCheck className="w-9 h-9 text-blue-600 mx-auto" />
-          <h1 className="text-2xl font-bold text-slate-900">Set New Password</h1>
+          <h1 className="text-2xl font-bold tracking-tight text-[#14213D]">Set New Password</h1>
           <p className="text-sm text-slate-600">
-            Create a strong password. All previous sessions will be signed out.
+            Choose a strong password for your RideMitra account.
           </p>
         </div>
 
         {errorMsg && (
-          <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
-            {errorMsg}
+          <div
+            role="alert"
+            className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800 flex items-start gap-2.5"
+          >
+            <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+            <span>{errorMsg}</span>
           </div>
         )}
 
@@ -791,58 +654,93 @@ export function ResetPasswordPage({
           <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-5 text-center space-y-3">
             <CheckCircle2 className="w-8 h-8 text-emerald-600 mx-auto" />
             <p className="text-sm font-medium text-emerald-950">
-              Your password has been updated and this reset token is now invalidated.
+              Your password has been updated. Please sign in with your new password.
             </p>
             <button
               type="button"
-              onClick={() => onNavigate('login')}
+              onClick={() => {
+                clearRecoveryMode();
+                onNavigate('login');
+              }}
               className="w-full h-11 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold cursor-pointer"
             >
               Sign In with New Password
             </button>
           </div>
+        ) : !hasValidRecoverySession ? (
+          <div className="rounded-xl border border-amber-200 bg-amber-50 p-5 text-center space-y-3">
+            <p className="text-sm text-amber-950">
+              Your password reset link is missing or has expired. Request a new reset link below.
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                clearRecoveryMode();
+                onNavigate('forgot-password');
+              }}
+              className="w-full h-11 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold cursor-pointer"
+            >
+              Request New Reset Link
+            </button>
+          </div>
         ) : (
-          <form onSubmit={handleSubmit} className="space-y-4">
+          <form onSubmit={handleSubmit} className="space-y-4" noValidate>
             <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+              <label htmlFor="reset-new-pwd" className="block text-xs font-semibold text-slate-700 mb-1.5">
                 New Password
               </label>
               <div className="relative">
+                <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
+                  id="reset-new-pwd"
                   type={showPwd ? 'text' : 'password'}
                   required
                   value={newPassword}
                   onChange={(e) => setNewPassword(e.target.value)}
-                  placeholder="Min 8 chars, mixed case, digit, symbol"
-                  className="w-full h-11 pl-3.5 pr-10 rounded-xl border border-slate-300 text-sm"
+                  placeholder="Min 8 chars, mixed case, number, symbol"
+                  className="w-full h-11 pl-10 pr-11 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
                 />
                 <button
                   type="button"
                   onClick={() => setShowPwd((v) => !v)}
-                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-500 cursor-pointer"
+                  aria-label={showPwd ? 'Hide password' : 'Show password'}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-800 p-1.5 cursor-pointer"
                 >
                   {showPwd ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                 </button>
               </div>
             </div>
             <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+              <label htmlFor="reset-confirm-pwd" className="block text-xs font-semibold text-slate-700 mb-1.5">
                 Confirm New Password
               </label>
-              <input
-                type={showPwd ? 'text' : 'password'}
-                required
-                value={confirmPassword}
-                onChange={(e) => setConfirmPassword(e.target.value)}
-                placeholder="Re-enter new password"
-                className="w-full h-11 px-3.5 rounded-xl border border-slate-300 text-sm"
-              />
+              <div className="relative">
+                <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  id="reset-confirm-pwd"
+                  type={showConfirmPwd ? 'text' : 'password'}
+                  required
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  placeholder="Re-enter new password"
+                  className="w-full h-11 pl-10 pr-11 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowConfirmPwd((v) => !v)}
+                  aria-label={showConfirmPwd ? 'Hide confirm password' : 'Show confirm password'}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-800 p-1.5 cursor-pointer"
+                >
+                  {showConfirmPwd ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
             </div>
             <button
               type="submit"
-              disabled={submitting || !token}
-              className="w-full h-11 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-sm font-semibold cursor-pointer"
+              disabled={submitting}
+              className="w-full h-11 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
             >
+              {submitting ? <Loader2 className="w-4 h-4 animate-spin" /> : null}
               {submitting ? 'Updating Password...' : 'Update Password'}
             </button>
           </form>

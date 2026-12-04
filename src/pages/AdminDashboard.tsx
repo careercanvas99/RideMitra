@@ -32,12 +32,10 @@ import { useAuth } from '../context/AuthContext';
 import { calculateTripCommission, CommissionType, formatINR } from '../lib/commission';
 import { AppPage, TripwisePaymentsResponse } from '../types/ridemitra';
 import { TripwisePaymentsView, formatPayuStatusLabel } from '../components/TripwisePaymentsView';
-import { ComplianceKycPanel } from '../components/ComplianceKycPanel';
 import { TeamRolesPanel } from '../components/TeamRolesPanel';
 
 export type AdminTab =
   | 'dashboard'
-  | 'compliance-kyc'
   | 'team-roles'
   | 'tripwise-payments'
   | 'verifications'
@@ -177,6 +175,8 @@ export function AdminDashboard({
   const [commMgmt, setCommMgmt] = useState<CommissionManagementData | null>(null);
   const [tripwiseData, setTripwiseData] = useState<TripwisePaymentsResponse | null>(null);
   const [users, setUsers] = useState<any[]>([]);
+  const [teamRolesList, setTeamRolesList] = useState<Array<{ id: string; name: string; slug: string; isActive: boolean }>>([]);
+  const [updatingUserGovId, setUpdatingUserGovId] = useState<string | null>(null);
   const [rides, setRides] = useState<any[]>([]);
   const [bookings, setBookings] = useState<any[]>([]);
   const [commSettings, setCommSettings] = useState<any[]>([]);
@@ -391,7 +391,11 @@ export function AdminDashboard({
           setQrPreviewUrl(ps.qrCodeDataUrl || '');
         }
       }
-      if (uRes?.ok) setUsers((await uRes.json()).users || []);
+      if (uRes?.ok) {
+        const ud = await uRes.json();
+        setUsers(ud.users || []);
+        setTeamRolesList(Array.isArray(ud.teamRoles) ? ud.teamRoles : []);
+      }
       if (rRes?.ok) setRides((await rRes.json()).rides || []);
       if (bRes?.ok) setBookings((await bRes.json()).bookings || []);
       if (cRes?.ok) setCommSettings((await cRes.json()).settings || []);
@@ -458,7 +462,6 @@ export function AdminDashboard({
     icon: React.ComponentType<{ className?: string }>;
   }> = [
     { id: 'dashboard', label: 'Overview & Analytics', group: 'Overview', permission: 'dashboard', icon: BarChart3 },
-    { id: 'compliance-kyc', label: 'User & Aadhaar KYC', group: 'Compliance & Access', permission: 'compliance_kyc', icon: ShieldCheck },
     { id: 'team-roles', label: 'Team Roles & Staff', group: 'Compliance & Access', permission: 'team_roles', icon: KeyRound },
     { id: 'drivers', label: 'Drivers & Verification', group: 'Operations', permission: 'drivers', icon: UserCheck },
     { id: 'rides', label: 'Ride Management', group: 'Operations', permission: 'rides', icon: Car },
@@ -860,22 +863,54 @@ export function AdminDashboard({
     }
   };
 
-  const handleQuickApproveUser = async (u: any) => {
-    const res = await authFetch(`/api/admin/users/${u.id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({
-        mobileVerified: true,
-        emailVerified: true,
-        ...(u.driverProfile ? { driverUpdates: { licenseStatus: 'verified' } } : {}),
-        ...(u.vehicles?.[0] ? { vehicleUpdates: { id: u.vehicles[0].id, verificationStatus: 'verified' } } : {}),
-      }),
-    });
-    if (res.ok) {
-      showToast(`${u.fullName} approved & verified.`, 'success');
+  const handleAssignUserRole = async (
+    targetUser: any,
+    selection: { role?: string; teamRoleId?: string | null }
+  ) => {
+    setUpdatingUserGovId(targetUser.id);
+    try {
+      const res = await authFetch(`/api/admin/users/${targetUser.id}/role`, {
+        method: 'PATCH',
+        body: JSON.stringify(selection),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(d.error || 'Could not update user role.', 'error');
+        return;
+      }
+      showToast(`Updated role for ${targetUser.fullName}.`, 'success');
       await loadAll();
-    } else {
-      const d = await res.json();
-      showToast(d.error || 'Could not approve user.', 'error');
+    } catch {
+      showToast('Network error updating user role.', 'error');
+    } finally {
+      setUpdatingUserGovId(null);
+    }
+  };
+
+  const handleUpdateUserAccountStatus = async (
+    targetUser: any,
+    accountStatus: 'active' | 'suspended' | 'deactivated'
+  ) => {
+    setUpdatingUserGovId(targetUser.id);
+    try {
+      const res = await authFetch(`/api/admin/users/${targetUser.id}/status`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          accountStatus,
+          reason: `Updated from Admin Console by ${adminUser?.email || profile?.email || 'admin'}`,
+        }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(d.error || 'Could not update account status.', 'error');
+        return;
+      }
+      showToast(`${targetUser.fullName} marked as ${accountStatus}.`, 'success');
+      await loadAll();
+    } catch {
+      showToast('Network error updating account status.', 'error');
+    } finally {
+      setUpdatingUserGovId(null);
     }
   };
 
@@ -1221,7 +1256,13 @@ export function AdminDashboard({
 
   const filteredUsers = (effectiveActiveTab === 'users' ? users : passengersList).filter((u) => {
     if (!matchesScopeFilter(Boolean(u.isDemo))) return false;
-    if (userRoleFilter !== 'all' && !(u.roles || []).includes(userRoleFilter)) return false;
+    if (
+      userRoleFilter !== 'all' &&
+      !(u.roles || []).includes(userRoleFilter) &&
+      u.role !== userRoleFilter
+    ) {
+      return false;
+    }
     if (userSearch.trim()) {
       const q = userSearch.trim().toLowerCase();
       const hay = `${u.fullName} ${u.email} ${u.phone || ''} ${u.city || ''}`.toLowerCase();
@@ -1386,14 +1427,11 @@ export function AdminDashboard({
                 </span>
               </div>
               <p className="text-xs text-slate-500 mt-0.5">
-                Full Application Control · Identity KYC, Team Roles, Rides, Bookings, PayU Payments &amp; Audit · INR (₹)
+                Full Application Control · Supabase Auth Governance, Team Roles, Rides, Bookings, PayU Payments &amp; Audit · INR (₹)
               </p>
             </div>
           </div>
         </div>
-
-        {/* TAB: USER & AADHAAR KYC COMPLIANCE */}
-        {effectiveActiveTab === 'compliance-kyc' && <ComplianceKycPanel />}
 
         {/* TAB: TEAM ROLES & STAFF ACCESS */}
         {effectiveActiveTab === 'team-roles' && <TeamRolesPanel />}
@@ -2819,8 +2857,10 @@ export function AdminDashboard({
                     className="h-9 px-3 rounded-xl border border-slate-200 bg-white text-xs font-medium"
                   >
                     <option value="all">All Roles</option>
+                    <option value="user">Standard Users</option>
                     <option value="passenger">Passengers</option>
                     <option value="driver">Drivers</option>
+                    <option value="admin">Admins</option>
                     <option value="super_admin">Super Admins</option>
                   </select>
                 )}
@@ -2834,16 +2874,22 @@ export function AdminDashboard({
                     <th className="py-2 pr-4">Name &amp; Phone</th>
                     <th className="py-2 pr-4">Email</th>
                     <th className="py-2 pr-4">City</th>
-                    <th className="py-2 pr-4">Roles</th>
-                    <th className="py-2 pr-4">Verification</th>
-                    <th className="py-2 pr-4">Record Type</th>
+                    <th className="py-2 pr-4">Access Role</th>
+                    <th className="py-2 pr-4">Account Status</th>
+                    <th className="py-2 pr-4">Email Verified</th>
                     <th className="py-2 text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {filteredUsers.map((u) => {
                     const isSelf = u.id === profile?.id;
-                    const fullyVerified = u.mobileVerified && u.emailVerified && (!u.driverProfile || u.driverProfile.licenseStatus === 'verified');
+                    const isPrimaryOwner = (u.email || '').toLowerCase() === 'basam.abhishek9@gmail.com';
+                    const lockedGov = isSelf || isPrimaryOwner || updatingUserGovId === u.id;
+                    const acctStatus = (u.accountStatus || 'active') as 'active' | 'suspended' | 'deactivated';
+                    const roleSelectValue = u.teamRoleId
+                      ? `team:${u.teamRoleId}`
+                      : `base:${u.role || ((u.roles || []).includes('super_admin') ? 'super_admin' : 'user')}`;
+
                     return (
                       <tr key={u.id}>
                         <td className="py-2.5 pr-4">
@@ -2853,14 +2899,60 @@ export function AdminDashboard({
                           <div className="text-[11px] text-slate-500">{u.phone || 'No phone'}</div>
                         </td>
                         <td className="py-2.5 pr-4 text-slate-600">{u.email}</td>
-                        <td className="py-2.5 pr-4">{u.city}</td>
-                        <td className="py-2.5 pr-4 capitalize">{u.roles.join(', ')}</td>
+                        <td className="py-2.5 pr-4">{u.city || '—'}</td>
                         <td className="py-2.5 pr-4">
-                          <span className={fullyVerified ? 'text-[#20A66A] font-semibold' : 'text-amber-700 font-semibold'}>
-                            {fullyVerified ? 'Approved' : 'Pending'}
+                          {effectiveActiveTab === 'users' ? (
+                            <select
+                              aria-label={`Role for ${u.fullName}`}
+                              disabled={lockedGov}
+                              value={roleSelectValue}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                if (val.startsWith('team:')) {
+                                  handleAssignUserRole(u, { teamRoleId: val.slice(5) });
+                                } else {
+                                  handleAssignUserRole(u, { role: val.slice(5), teamRoleId: null });
+                                }
+                              }}
+                              className="h-8 px-2 rounded-lg border border-slate-200 bg-white text-[11px] font-semibold text-[#14213D] disabled:opacity-60"
+                            >
+                              <option value="base:user">User</option>
+                              <option value="base:passenger">Passenger</option>
+                              <option value="base:driver">Driver</option>
+                              <option value="base:admin">Admin</option>
+                              <option value="base:super_admin">Super Admin</option>
+                              {teamRolesList
+                                .filter((tr) => tr.isActive)
+                                .map((tr) => (
+                                  <option key={tr.id} value={`team:${tr.id}`}>
+                                    Team: {tr.name}
+                                  </option>
+                                ))}
+                            </select>
+                          ) : (
+                            <span className="capitalize font-medium text-slate-700">
+                              {u.teamRoleName || u.role || (u.roles || []).join(', ')}
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2.5 pr-4">
+                          <span
+                            className={`inline-block px-2 py-0.5 rounded-md border text-[11px] font-semibold capitalize ${
+                              acctStatus === 'active'
+                                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                                : acctStatus === 'suspended'
+                                ? 'bg-amber-50 border-amber-200 text-amber-800'
+                                : 'bg-rose-50 border-rose-200 text-rose-800'
+                            }`}
+                          >
+                            {acctStatus}
                           </span>
                         </td>
-                        <td className="py-2.5 pr-4">Verified Live</td>
+                        <td className="py-2.5 pr-4">
+                          <span className={u.emailVerified ? 'text-[#20A66A] font-semibold' : 'text-amber-700 font-semibold'}>
+                            {u.emailVerified ? 'Verified' : 'Pending'}
+                          </span>
+                        </td>
                         <td className="py-2.5 text-right space-x-1.5 whitespace-nowrap">
                           <button
                             type="button"
@@ -2876,22 +2968,40 @@ export function AdminDashboard({
                           >
                             <Edit3 className="w-3 h-3" /> Edit
                           </button>
-                          {!fullyVerified && (
+                          {!lockedGov && acctStatus === 'active' && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => handleUpdateUserAccountStatus(u, 'suspended')}
+                                className="px-2.5 py-1 rounded-lg border border-amber-200 bg-amber-50 text-amber-800 font-semibold cursor-pointer"
+                              >
+                                Suspend
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleUpdateUserAccountStatus(u, 'deactivated')}
+                                className="px-2.5 py-1 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 font-semibold cursor-pointer"
+                              >
+                                Deactivate
+                              </button>
+                            </>
+                          )}
+                          {!lockedGov && acctStatus !== 'active' && (
                             <button
                               type="button"
-                              onClick={() => handleQuickApproveUser(u)}
+                              onClick={() => handleUpdateUserAccountStatus(u, 'active')}
                               className="px-2.5 py-1 rounded-lg bg-[#20A66A] text-white font-semibold cursor-pointer"
                             >
-                              Approve
+                              Activate
                             </button>
                           )}
                           <button
                             type="button"
-                            disabled={isSelf}
+                            disabled={isSelf || isPrimaryOwner}
                             onClick={() =>
                               setConfirmDelete({
                                 title: 'Delete User Account',
-                                message: `Permanently delete ${u.fullName} (${u.email}) and all associated rides, bookings, and credentials?`,
+                                message: `Permanently delete ${u.fullName} (${u.email}) and all associated rides, bookings, and records?`,
                                 endpoint: `/api/admin/users/${u.id}`,
                               })
                             }

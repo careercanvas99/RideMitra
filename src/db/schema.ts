@@ -12,15 +12,34 @@ import {
   uuid,
 } from 'drizzle-orm/pg-core';
 
+export const teamRoles = pgTable(
+  'team_roles',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    name: text('name').notNull().unique(),
+    slug: text('slug').notNull().unique(),
+    description: text('description').default('').notNull(),
+    permissions: jsonb('permissions').$type<string[]>().default([]).notNull(),
+    isSystem: boolean('is_system').default(false).notNull(),
+    isActive: boolean('is_active').default(true).notNull(),
+    createdByProfileId: uuid('created_by_profile_id'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (t) => [uniqueIndex('team_roles_slug_uidx').on(t.slug)]
+);
+
 export const profiles = pgTable(
   'profiles',
   {
-    id: uuid('id').defaultRandom().primaryKey(),
-    uid: text('uid').notNull().unique(),
-    fullName: text('full_name').notNull(),
+    id: uuid('id').defaultRandom().primaryKey(), // Matches auth.users.id for Supabase Auth users
+    uid: text('uid').notNull().unique(), // auth.uid()::text
     email: text('email').notNull(),
-    encryptedUsername: text('encrypted_username').default('').notNull(),
-    encryptedEmail: text('encrypted_email').default('').notNull(),
+    fullName: text('full_name').notNull(),
+    role: text('role').default('user').notNull(), // 'user' | 'passenger' | 'driver' | 'admin' | 'super_admin' | team_roles.slug
+    teamRoleId: uuid('team_role_id').references(() => teamRoles.id, { onDelete: 'set null' }),
+    accountStatus: text('account_status').default('active').notNull(), // 'active' | 'suspended' | 'deactivated'
+    department: text('department').default('').notNull(),
     phone: text('phone').default(''),
     dateOfBirth: text('date_of_birth').default(''),
     address: text('address').default(''),
@@ -30,31 +49,20 @@ export const profiles = pgTable(
     avatarUrl: text('avatar_url').default(''),
     bio: text('bio').default(''),
     mobileVerified: boolean('mobile_verified').default(false).notNull(),
-    emailVerified: boolean('email_verified').default(true).notNull(),
+    emailVerified: boolean('email_verified').default(false).notNull(),
     emergencyContactName: text('emergency_contact_name').default(''),
     emergencyContactPhone: text('emergency_contact_phone').default(''),
     isDemo: boolean('is_demo').default(false).notNull(),
+    lastLoginAt: timestamp('last_login_at'),
     createdAt: timestamp('created_at').defaultNow().notNull(),
     updatedAt: timestamp('updated_at').defaultNow().notNull(),
   },
-  (t) => [index('profiles_email_idx').on(t.email)]
+  (t) => [
+    index('profiles_email_idx').on(t.email),
+    index('profiles_role_idx').on(t.role),
+    index('profiles_status_idx').on(t.accountStatus),
+  ]
 );
-
-export const userCredentials = pgTable('user_credentials', {
-  id: uuid('id').defaultRandom().primaryKey(),
-  profileId: uuid('profile_id')
-    .references(() => profiles.id, { onDelete: 'cascade' })
-    .notNull()
-    .unique(),
-  emailHash: text('email_hash').notNull().unique(),
-  usernameHash: text('username_hash').notNull(),
-  encryptedEmail: text('encrypted_email').notNull(),
-  encryptedUsername: text('encrypted_username').notNull(),
-  passwordHash: text('password_hash').notNull(),
-  isAdminCredential: boolean('is_admin_credential').default(false).notNull(),
-  createdAt: timestamp('created_at').defaultNow().notNull(),
-  updatedAt: timestamp('updated_at').defaultNow().notNull(),
-});
 
 export const userRoles = pgTable(
   'user_roles',
@@ -63,7 +71,7 @@ export const userRoles = pgTable(
     profileId: uuid('profile_id')
       .references(() => profiles.id, { onDelete: 'cascade' })
       .notNull(),
-    role: text('role').notNull(), // 'passenger' | 'driver' | 'super_admin'
+    role: text('role').notNull(), // 'passenger' | 'driver' | 'admin' | 'super_admin'
     grantedAt: timestamp('granted_at').defaultNow().notNull(),
   },
   (t) => [uniqueIndex('user_roles_profile_role_uidx').on(t.profileId, t.role)]
@@ -235,9 +243,9 @@ export const bookings = pgTable(
     adminCommissionPaise: integer('admin_commission_paise').notNull(),
     driverNetPaise: integer('driver_net_paise').notNull(),
     totalPayablePaise: integer('total_payable_paise').notNull(),
-    paymentMethod: text('payment_method').default('cash').notNull(), // 'cash' | 'upi'
-    bookingStatus: text('booking_status').default('requested').notNull(), // 'requested' | 'accepted' | 'confirmed' | 'rejected' | 'cancelled' | 'completed'
-    paymentStatus: text('payment_status').default('cash_pending').notNull(), // 'cash_pending' | 'cash_collected' | 'upi_pending' | 'upi_paid' | 'refunded' | 'failed'
+    paymentMethod: text('payment_method').default('cash').notNull(),
+    bookingStatus: text('booking_status').default('requested').notNull(),
+    paymentStatus: text('payment_status').default('cash_pending').notNull(),
     cancellationReason: text('cancellation_reason').default(''),
     cancelledBy: text('cancelled_by').default(''),
     isDemo: boolean('is_demo').default(false).notNull(),
@@ -267,7 +275,7 @@ export const commissionSettings = pgTable('commission_settings', {
   name: text('name').notNull(),
   commissionType: text('commission_type').notNull(), // 'fixed' | 'percentage'
   fixedAmountPaise: integer('fixed_amount_paise').default(0).notNull(),
-  percentageBps: integer('percentage_bps').default(1000).notNull(), // 1000 bps = 10.00%
+  percentageBps: integer('percentage_bps').default(1000).notNull(),
   minCommissionPaise: integer('min_commission_paise').default(0).notNull(),
   maxCommissionPaise: integer('max_commission_paise').default(0).notNull(),
   isDefault: boolean('is_default').default(false).notNull(),
@@ -301,7 +309,7 @@ export const commissionSettlements = pgTable('commission_settlements', {
   screenshotDataUrl: text('screenshot_data_url').notNull(),
   commissionIdsJson: jsonb('commission_ids_json').$type<string[]>().default([]).notNull(),
   rideCount: integer('ride_count').default(0).notNull(),
-  status: text('status').default('payment_verification').notNull(), // 'payment_verification' | 'approved' | 'rejected'
+  status: text('status').default('payment_verification').notNull(),
   adminNotes: text('admin_notes').default('').notNull(),
   reviewedBy: uuid('reviewed_by'),
   reviewedAt: timestamp('reviewed_at'),
@@ -322,18 +330,18 @@ export const tripCommissions = pgTable('trip_commissions', {
   driverProfileId: uuid('driver_profile_id').references(() => driverProfiles.id),
   passengerProfileId: uuid('passenger_profile_id').references(() => passengerProfiles.id),
   commissionSettingId: uuid('commission_setting_id'),
-  appliedSource: text('applied_source').notNull(), // 'global_default' | 'ride_override'
-  commissionType: text('commission_type').notNull(), // 'fixed' | 'percentage'
+  appliedSource: text('applied_source').notNull(),
+  commissionType: text('commission_type').notNull(),
   commissionPercentage: integer('commission_percentage').default(10).notNull(),
   commissionRateSnapshotBps: integer('commission_rate_snapshot_bps').default(1000).notNull(),
   commissionFixedSnapshotPaise: integer('commission_fixed_snapshot_paise').default(0).notNull(),
   commissionableAmountPaise: integer('commissionable_amount_paise').notNull(),
   adminCommissionPaise: integer('admin_commission_paise').notNull(),
   driverNetPaise: integer('driver_net_paise').notNull(),
-  paymentMethod: text('payment_method').default('cash').notNull(), // 'cash' | 'upi'
+  paymentMethod: text('payment_method').default('cash').notNull(),
   paymentReference: text('payment_reference').default('').notNull(),
   settlementId: uuid('settlement_id'),
-  status: text('status').default('pending').notNull(), // 'pending' | 'payment_verification' | 'paid' | 'rejected' | 'reversed'
+  status: text('status').default('pending').notNull(),
   reversedPaise: integer('reversed_paise').default(0).notNull(),
   isDemo: boolean('is_demo').default(false).notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
@@ -347,10 +355,10 @@ export const payments = pgTable('payments', {
     .notNull(),
   paymentRef: text('payment_ref').notNull().unique(),
   utrReference: text('utr_reference').default('').notNull(),
-  paymentMethod: text('payment_method').default('cash').notNull(), // 'cash' | 'upi'
+  paymentMethod: text('payment_method').default('cash').notNull(),
   amountPaise: integer('amount_paise').notNull(),
   currency: text('currency').default('INR').notNull(),
-  status: text('status').default('pending').notNull(), // 'pending' | 'cash_collected' | 'upi_paid' | 'failed' | 'refunded'
+  status: text('status').default('pending').notNull(),
   collectedByDriver: boolean('collected_by_driver').default(false).notNull(),
   verifiedServerSide: boolean('verified_server_side').default(false).notNull(),
   rawPayload: jsonb('raw_payload').default({}),
@@ -371,7 +379,7 @@ export const refunds = pgTable('refunds', {
   commissionReversedPaise: integer('commission_reversed_paise').default(0).notNull(),
   reason: text('reason').notNull(),
   refundReference: text('refund_reference').default('').notNull(),
-  status: text('status').default('pending').notNull(), // 'pending' | 'processed' | 'rejected'
+  status: text('status').default('pending').notNull(),
   processedBy: uuid('processed_by'),
   isDemo: boolean('is_demo').default(false).notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
@@ -393,7 +401,7 @@ export const driverPayouts = pgTable('driver_payouts', {
   grossPaise: integer('gross_paise').notNull(),
   commissionDeductedPaise: integer('commission_deducted_paise').notNull(),
   netPayoutPaise: integer('net_payout_paise').notNull(),
-  payoutStatus: text('payout_status').default('pending').notNull(), // 'pending' | 'collected_in_cash' | 'paid' | 'reversed'
+  payoutStatus: text('payout_status').default('pending').notNull(),
   upiOrBankRef: text('upi_or_bank_ref').default(''),
   settledAt: timestamp('settled_at'),
   isDemo: boolean('is_demo').default(false).notNull(),
@@ -415,7 +423,7 @@ export const reviews = pgTable('reviews', {
   revieweeProfileId: uuid('reviewee_profile_id')
     .references(() => profiles.id)
     .notNull(),
-  rating: integer('rating').notNull(), // 1..5
+  rating: integer('rating').notNull(),
   comment: text('comment').default(''),
   isDemo: boolean('is_demo').default(false).notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
@@ -445,7 +453,7 @@ export const notifications = pgTable('notifications', {
     .notNull(),
   title: text('title').notNull(),
   body: text('body').notNull(),
-  category: text('category').default('booking').notNull(), // 'booking' | 'payment' | 'trip' | 'safety' | 'system'
+  category: text('category').default('booking').notNull(),
   link: text('link').default(''),
   isRead: boolean('is_read').default(false).notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
@@ -469,186 +477,11 @@ export const supportTickets = pgTable('support_tickets', {
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
 
-export const users = pgTable(
-  'users',
-  {
-    id: uuid('id').defaultRandom().primaryKey(),
-    email: text('email').notNull().unique(),
-    mobileNumber: text('mobile_number').notNull().unique(),
-    passwordHash: text('password_hash').notNull(),
-    fullName: text('full_name').notNull(),
-    dateOfBirth: text('date_of_birth').notNull(),
-    gender: text('gender').default('').notNull(),
-    address: text('address').notNull(),
-    state: text('state').notNull(),
-    city: text('city').notNull(),
-    pinCode: text('pin_code').notNull(),
-    termsAcceptedAt: timestamp('terms_accepted_at').defaultNow().notNull(),
-    privacyAcceptedAt: timestamp('privacy_accepted_at').defaultNow().notNull(),
-    emailVerified: boolean('email_verified').default(false).notNull(),
-    emailVerifiedAt: timestamp('email_verified_at'),
-    aadhaarStatus: text('aadhaar_status').default('NOT_STARTED').notNull(), // 'NOT_STARTED' | 'PENDING' | 'VERIFIED' | 'FAILED' | 'REJECTED' | 'EXPIRED'
-    verificationMethod: text('verification_method').default('aadhaar_provider').notNull(), // 'aadhaar_provider' | 'alternative_kyc'
-    accountStatus: text('account_status').default('pending_verification').notNull(), // 'pending_verification' | 'active' | 'suspended'
-    suspensionReason: text('suspension_reason').default('').notNull(),
-    failedLoginAttempts: integer('failed_login_attempts').default(0).notNull(),
-    lockedUntil: timestamp('locked_until'),
-    lastLoginAt: timestamp('last_login_at'),
-    profileId: uuid('profile_id').references(() => profiles.id, { onDelete: 'set null' }),
-    createdAt: timestamp('created_at').defaultNow().notNull(),
-    updatedAt: timestamp('updated_at').defaultNow().notNull(),
-  },
-  (t) => [
-    uniqueIndex('users_email_uidx').on(t.email),
-    uniqueIndex('users_mobile_uidx').on(t.mobileNumber),
-    index('users_aadhaar_status_idx').on(t.aadhaarStatus),
-    index('users_account_status_idx').on(t.accountStatus),
-  ]
-);
-
-export const teamRoles = pgTable(
-  'team_roles',
-  {
-    id: uuid('id').defaultRandom().primaryKey(),
-    name: text('name').notNull().unique(),
-    slug: text('slug').notNull().unique(),
-    description: text('description').default('').notNull(),
-    permissions: jsonb('permissions').$type<string[]>().default([]).notNull(),
-    isSystem: boolean('is_system').default(false).notNull(),
-    isActive: boolean('is_active').default(true).notNull(),
-    createdByAdminId: uuid('created_by_admin_id'),
-    createdAt: timestamp('created_at').defaultNow().notNull(),
-    updatedAt: timestamp('updated_at').defaultNow().notNull(),
-  },
-  (t) => [uniqueIndex('team_roles_slug_uidx').on(t.slug)]
-);
-
-export const adminUsers = pgTable(
-  'admin_users',
-  {
-    id: uuid('id').defaultRandom().primaryKey(),
-    email: text('email').notNull().unique(),
-    fullName: text('full_name').notNull(),
-    passwordHash: text('password_hash').notNull(),
-    role: text('role').default('super_admin').notNull(), // 'super_admin' | custom team_roles.slug
-    teamRoleId: uuid('team_role_id').references(() => teamRoles.id, { onDelete: 'set null' }),
-    department: text('department').default('Platform Administration').notNull(),
-    phone: text('phone').default('').notNull(),
-    isActive: boolean('is_active').default(true).notNull(),
-    failedLoginAttempts: integer('failed_login_attempts').default(0).notNull(),
-    lockedUntil: timestamp('locked_until'),
-    lastLoginAt: timestamp('last_login_at'),
-    createdAt: timestamp('created_at').defaultNow().notNull(),
-    updatedAt: timestamp('updated_at').defaultNow().notNull(),
-  },
-  (t) => [uniqueIndex('admin_users_email_uidx').on(t.email)]
-);
-
-export const emailVerifications = pgTable(
-  'email_verifications',
-  {
-    id: uuid('id').defaultRandom().primaryKey(),
-    userId: uuid('user_id')
-      .references(() => users.id, { onDelete: 'cascade' })
-      .notNull(),
-    email: text('email').notNull(),
-    otpHash: text('otp_hash').notNull(),
-    tokenHash: text('token_hash').notNull().unique(),
-    attempts: integer('attempts').default(0).notNull(),
-    expiresAt: timestamp('expires_at').notNull(),
-    verifiedAt: timestamp('verified_at'),
-    createdAt: timestamp('created_at').defaultNow().notNull(),
-  },
-  (t) => [
-    index('email_verifications_user_idx').on(t.userId),
-    index('email_verifications_expires_idx').on(t.expiresAt),
-  ]
-);
-
-export const aadhaarVerifications = pgTable(
-  'aadhaar_verifications',
-  {
-    id: uuid('id').defaultRandom().primaryKey(),
-    userId: uuid('user_id')
-      .references(() => users.id, { onDelete: 'cascade' })
-      .notNull(),
-    providerName: text('provider_name').default('').notNull(),
-    providerTransactionId: text('provider_transaction_id').notNull().unique(),
-    providerReferenceId: text('provider_reference_id').default('').notNull(),
-    verificationMethod: text('verification_method').default('aadhaar_provider').notNull(), // 'aadhaar_provider' | 'alternative_kyc'
-    status: text('status').default('NOT_STARTED').notNull(), // 'NOT_STARTED' | 'PENDING' | 'VERIFIED' | 'FAILED' | 'REJECTED' | 'EXPIRED'
-    consentAccepted: boolean('consent_accepted').default(false).notNull(),
-    consentTextVersion: text('consent_text_version').default('v1.0-uidai-compliant').notNull(),
-    consentTimestamp: timestamp('consent_timestamp'),
-    maskedAadhaar: text('masked_aadhaar').default('').notNull(),
-    alternativeIdType: text('alternative_id_type').default('').notNull(),
-    alternativeIdLast4: text('alternative_id_last4').default('').notNull(),
-    alternativeReason: text('alternative_reason').default('').notNull(),
-    failureReason: text('failure_reason').default('').notNull(),
-    reviewedByAdminId: uuid('reviewed_by_admin_id').references(() => adminUsers.id, {
-      onDelete: 'set null',
-    }),
-    verifiedAt: timestamp('verified_at'),
-    expiresAt: timestamp('expires_at'),
-    createdAt: timestamp('created_at').defaultNow().notNull(),
-    updatedAt: timestamp('updated_at').defaultNow().notNull(),
-  },
-  (t) => [
-    index('aadhaar_verifications_user_idx').on(t.userId),
-    index('aadhaar_verifications_status_idx').on(t.status),
-  ]
-);
-
-export const passwordResetTokens = pgTable(
-  'password_reset_tokens',
-  {
-    id: uuid('id').defaultRandom().primaryKey(),
-    userId: uuid('user_id')
-      .references(() => users.id, { onDelete: 'cascade' })
-      .notNull(),
-    tokenHash: text('token_hash').notNull().unique(),
-    expiresAt: timestamp('expires_at').notNull(),
-    usedAt: timestamp('used_at'),
-    requestedIp: text('requested_ip').default('').notNull(),
-    createdAt: timestamp('created_at').defaultNow().notNull(),
-  },
-  (t) => [
-    index('password_reset_user_idx').on(t.userId),
-    index('password_reset_expires_idx').on(t.expiresAt),
-  ]
-);
-
-export const userSessions = pgTable(
-  'user_sessions',
-  {
-    id: uuid('id').defaultRandom().primaryKey(),
-    userId: uuid('user_id').references(() => users.id, { onDelete: 'cascade' }),
-    adminUserId: uuid('admin_user_id').references(() => adminUsers.id, { onDelete: 'cascade' }),
-    sessionType: text('session_type').default('user').notNull(), // 'user' | 'admin'
-    sessionTokenHash: text('session_token_hash').notNull().unique(),
-    csrfTokenHash: text('csrf_token_hash').notNull(),
-    rememberMe: boolean('remember_me').default(false).notNull(),
-    ipAddress: text('ip_address').default('').notNull(),
-    userAgent: text('user_agent').default('').notNull(),
-    expiresAt: timestamp('expires_at').notNull(),
-    revokedAt: timestamp('revoked_at'),
-    lastSeenAt: timestamp('last_seen_at').defaultNow().notNull(),
-    createdAt: timestamp('created_at').defaultNow().notNull(),
-  },
-  (t) => [
-    index('user_sessions_user_idx').on(t.userId),
-    index('user_sessions_admin_idx').on(t.adminUserId),
-    index('user_sessions_expires_idx').on(t.expiresAt),
-  ]
-);
-
 export const auditLogs = pgTable(
   'audit_logs',
   {
     id: uuid('id').defaultRandom().primaryKey(),
-    actorProfileId: uuid('actor_profile_id'),
-    userId: uuid('user_id').references(() => users.id, { onDelete: 'set null' }),
-    adminUserId: uuid('admin_user_id').references(() => adminUsers.id, { onDelete: 'set null' }),
+    actorProfileId: uuid('actor_profile_id').references(() => profiles.id, { onDelete: 'set null' }),
     actorEmail: text('actor_email').default('system').notNull(),
     actorRole: text('actor_role').default('system').notNull(),
     action: text('action').notNull(),
@@ -661,28 +494,19 @@ export const auditLogs = pgTable(
   },
   (t) => [
     index('audit_logs_created_idx').on(t.createdAt),
-    index('audit_logs_user_idx').on(t.userId),
-    index('audit_logs_admin_idx').on(t.adminUserId),
+    index('audit_logs_actor_idx').on(t.actorProfileId),
   ]
 );
 
 // Relations
-export const usersRelations = relations(users, ({ many, one }) => ({
-  emailVerifications: many(emailVerifications),
-  aadhaarVerifications: many(aadhaarVerifications),
-  passwordResetTokens: many(passwordResetTokens),
-  sessions: many(userSessions),
-  profile: one(profiles, {
-    fields: [users.profileId],
-    references: [profiles.id],
-  }),
-}));
-
 export const profilesRelations = relations(profiles, ({ many, one }) => ({
   roles: many(userRoles),
   driverProfile: one(driverProfiles),
   passengerProfile: one(passengerProfiles),
-  credential: one(userCredentials),
+  teamRole: one(teamRoles, {
+    fields: [profiles.teamRoleId],
+    references: [teamRoles.id],
+  }),
 }));
 
 export const driverProfilesRelations = relations(driverProfiles, ({ one, many }) => ({

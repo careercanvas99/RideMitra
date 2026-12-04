@@ -10,27 +10,20 @@ interface NavbarProps {
 }
 
 export function Navbar({ currentPage, currentAdminTab, onNavigate }: NavbarProps) {
-  const { userAccount, profile, roles, adminUser, logoutAll } = useAuth();
+  const { authUser, profile, roles, adminUser, logout } = useAuth();
   const safeRoles = Array.isArray(roles) ? roles : [];
   const isAdmin = safeRoles.includes('super_admin') || Boolean(adminUser);
   const isDriver = safeRoles.includes('driver');
-  const isSignedIn = Boolean(userAccount || profile);
+  const isSignedIn = Boolean(authUser);
 
-  const accountTarget: AppPage = userAccount
-    ? userAccount.aadhaarStatus !== 'VERIFIED'
-      ? 'aadhaar-verify'
-      : 'dashboard'
-    : profile
-    ? 'passenger'
-    : 'login';
+  const accountTarget: AppPage = isSignedIn ? 'dashboard' : 'login';
 
   const displayName = (
     adminUser?.fullName ||
-    userAccount?.fullName ||
     profile?.fullName ||
     adminUser?.email ||
-    userAccount?.email ||
     profile?.email ||
+    authUser?.email ||
     'Account'
   ).split(' ')[0];
 
@@ -104,16 +97,12 @@ export function Navbar({ currentPage, currentAdminTab, onNavigate }: NavbarProps
                 type="button"
                 onClick={() => onNavigate(isDriver ? 'driver' : isSignedIn ? accountTarget : 'dashboard')}
                 className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors cursor-pointer ${
-                  ['dashboard', 'aadhaar-verify', 'passenger', 'driver'].includes(currentPage)
+                  ['dashboard', 'passenger', 'driver'].includes(currentPage)
                     ? 'border-blue-600 text-[#14213D] font-semibold'
                     : 'border-transparent text-slate-600 hover:text-[#14213D]'
                 }`}
               >
-                {userAccount && userAccount.aadhaarStatus !== 'VERIFIED'
-                  ? 'Verify Aadhaar'
-                  : isDriver
-                  ? 'Driver Hub'
-                  : 'User Dashboard'}
+                {isDriver ? 'Driver Hub' : 'User Dashboard'}
               </button>
             )}
             {isAdmin && (
@@ -121,7 +110,7 @@ export function Navbar({ currentPage, currentAdminTab, onNavigate }: NavbarProps
                 type="button"
                 onClick={() => onNavigate('admin', currentAdminTab || 'dashboard')}
                 className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors cursor-pointer inline-flex items-center gap-1.5 ${
-                  currentPage === 'admin' || currentPage === 'admin-login'
+                  currentPage === 'admin'
                     ? 'border-blue-600 text-blue-700 font-semibold'
                     : 'border-transparent text-slate-600 hover:text-[#14213D]'
                 }`}
@@ -150,9 +139,7 @@ export function Navbar({ currentPage, currentAdminTab, onNavigate }: NavbarProps
                 onClick={() => onNavigate(accountTarget)}
                 className="px-3.5 py-2 text-sm font-semibold text-white bg-blue-600 rounded-xl hover:bg-blue-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer min-h-[40px]"
               >
-                {userAccount && userAccount.aadhaarStatus !== 'VERIFIED'
-                  ? `${displayName} · Verify ID`
-                  : `${displayName} · Dashboard`}
+                {`${displayName} · Dashboard`}
               </button>
             ) : (
               <button
@@ -168,7 +155,7 @@ export function Navbar({ currentPage, currentAdminTab, onNavigate }: NavbarProps
               <button
                 type="button"
                 onClick={async () => {
-                  await logoutAll();
+                  await logout();
                   onNavigate('home');
                 }}
                 aria-label="Logout"
@@ -221,7 +208,7 @@ export function Navbar({ currentPage, currentAdminTab, onNavigate }: NavbarProps
           type="button"
           onClick={() => onNavigate(isAdmin ? 'admin' : isSignedIn ? accountTarget : 'login')}
           className={`flex flex-col items-center justify-center min-h-[44px] text-[11px] font-medium ${
-            ['dashboard', 'aadhaar-verify', 'passenger', 'driver', 'admin', 'admin-login', 'login', 'register'].includes(currentPage)
+            ['dashboard', 'passenger', 'driver', 'admin', 'login', 'register'].includes(currentPage)
               ? 'text-blue-600'
               : 'text-slate-600'
           }`}
@@ -231,9 +218,7 @@ export function Navbar({ currentPage, currentAdminTab, onNavigate }: NavbarProps
             {isAdmin
               ? 'Admin'
               : isSignedIn
-              ? userAccount && userAccount.aadhaarStatus !== 'VERIFIED'
-                ? 'Verify ID'
-                : 'Account'
+              ? 'Account'
               : 'Sign In'}
           </span>
         </button>

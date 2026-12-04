@@ -58,7 +58,7 @@ interface PassengerBookingItem {
 }
 
 export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage) => void }) {
-  const { profile, roles, notifications, authFetch, refreshProfile, updateUserProfile, logout, showToast } = useAuth();
+  const { profile, roles, notifications, authFetch, refreshProfile, updateUserProfile, showToast } = useAuth();
   const [bookings, setBookings] = useState<PassengerBookingItem[]>([]);
   const [tripwiseData, setTripwiseData] = useState<TripwisePaymentsResponse | null>(null);
   const [paySearch, setPaySearch] = useState('');
@@ -331,16 +331,6 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
               Super Admin Console
             </button>
           )}
-          <button
-            type="button"
-            onClick={async () => {
-              await logout();
-              onNavigate('home');
-            }}
-            className="px-3.5 py-2 rounded-xl border border-slate-200 text-slate-600 text-xs font-semibold hover:bg-slate-50 cursor-pointer"
-          >
-            Sign Out
-          </button>
         </div>
       </div>
 

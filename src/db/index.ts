@@ -9,7 +9,9 @@ declare global {
 function pickPostgresConnectionUrl(): string {
   const candidates = [
     { name: 'DATABASE_URL', value: process.env.DATABASE_URL },
+    { name: 'POSTGRES_URL_NON_POOLING', value: process.env.POSTGRES_URL_NON_POOLING },
     { name: 'POSTGRES_URL', value: process.env.POSTGRES_URL },
+    { name: 'POSTGRES_PRISMA_URL', value: process.env.POSTGRES_PRISMA_URL },
     { name: 'SUPABASE_DB_URL', value: process.env.SUPABASE_DB_URL },
   ];
   for (const candidate of candidates) {
@@ -37,6 +39,7 @@ function buildPoolConfig(): ConstructorParameters<typeof Pool>[0] {
       isLocal = host === 'localhost' || host === '127.0.0.1';
       parsed.searchParams.delete('sslmode');
       parsed.searchParams.delete('pgbouncer');
+      parsed.searchParams.delete('supa');
       cleanConn = parsed.toString();
     } catch {
       isLocal = rawConn.includes('localhost') || rawConn.includes('127.0.0.1');
@@ -53,12 +56,13 @@ function buildPoolConfig(): ConstructorParameters<typeof Pool>[0] {
     };
   }
 
-  const isCloudSqlSocket = Boolean(process.env.SQL_HOST && process.env.SQL_HOST.startsWith('/'));
+  const rawHost = process.env.SQL_HOST || process.env.PGHOST;
+  const isCloudSqlSocket = Boolean(rawHost && rawHost.startsWith('/'));
   return {
-    host: process.env.SQL_HOST,
-    user: process.env.SQL_USER,
-    password: process.env.SQL_PASSWORD,
-    database: process.env.SQL_DB_NAME,
+    host: rawHost,
+    user: process.env.SQL_USER || process.env.PGUSER,
+    password: process.env.SQL_PASSWORD || process.env.PGPASSWORD,
+    database: process.env.SQL_DB_NAME || process.env.PGDATABASE,
     ssl:
       !isCloudSqlSocket && process.env.SQL_SSL === 'true'
         ? { rejectUnauthorized: false }

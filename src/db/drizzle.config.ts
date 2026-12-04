@@ -4,7 +4,12 @@ import * as dotenv from 'dotenv';
 dotenv.config();
 
 const databaseUrl =
-  [process.env.DATABASE_URL, process.env.POSTGRES_URL, process.env.SUPABASE_DB_URL]
+  [
+    process.env.DATABASE_URL,
+    process.env.POSTGRES_URL_NON_POOLING,
+    process.env.POSTGRES_URL,
+    process.env.SUPABASE_DB_URL,
+  ]
     .map((v) => (v || '').trim())
     .find((v) => /^postgres(?:ql)?:\/\//i.test(v)) || '';
 

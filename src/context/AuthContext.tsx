@@ -1,11 +1,17 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import type { Session, User as SupabaseAuthUser } from '@supabase/supabase-js';
 import {
-  AuthUserAccount,
   DriverProfile,
   NotificationItem,
   UserProfile,
   Vehicle,
 } from '../types/ridemitra';
+import {
+  getRememberMePreference,
+  isSupabaseConfigured,
+  setRememberMePreference,
+  supabase,
+} from '../lib/supabaseClient';
 
 export interface ToastItem {
   id: string;
@@ -20,17 +26,16 @@ export interface AuthActionResult {
   error?: string;
   email?: string;
   message?: string;
-  mailConfigured?: boolean;
-  aadhaarStatus?: string;
-  redirectTo?: 'dashboard' | 'aadhaar-verify' | 'passenger' | 'driver' | 'admin';
+  requiresEmailVerification?: boolean;
+  redirectTo?: 'dashboard' | 'passenger' | 'driver' | 'admin' | 'login';
 }
 
 export interface SystemStatus {
+  supabaseConfigured: boolean;
+  supabaseAdminConfigured: boolean;
   mailConfigured: boolean;
   mailProvider: string;
-  aadhaarProviderConfigured: boolean;
-  aadhaarProviderName: string;
-  adminBootstrapped: boolean;
+  payuConfigured: boolean;
 }
 
 export interface AdminUserSessionInfo {
@@ -72,17 +77,10 @@ export function extractErrorMessage(value: unknown, fallback = 'Something went w
   return fallback;
 }
 
-export const ALLOWED_GENDERS = ['', 'male', 'female', 'other', 'prefer_not_to_say'] as const;
-
-export interface RegistrationFieldsInput {
-  fullName?: string;
-  dateOfBirth?: string;
-  address?: string;
-  gender?: string;
-  city?: string;
-  state?: string;
-  pinCode?: string;
-  mobileNumber?: string;
+export function isValidEmailFormat(email: string): boolean {
+  const cleaned = (email || '').trim().toLowerCase();
+  if (!cleaned || cleaned.length > 160) return false;
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleaned);
 }
 
 export function validatePasswordStrengthClient(password: string): { ok: boolean; error?: string } {
@@ -104,79 +102,22 @@ export function validatePasswordStrengthClient(password: string): { ok: boolean;
   return { ok: true };
 }
 
-export function validateRegistrationFields(
-  input: RegistrationFieldsInput,
-  options?: { minAge?: number; maxAge?: number }
-) {
-  const minAge = options?.minAge ?? 18;
-  const maxAge = options?.maxAge ?? 110;
-
-  const fullName = (input.fullName || '').trim().slice(0, 120);
-  const dateOfBirth = (input.dateOfBirth || '').trim();
-  const address = (input.address || '').trim().slice(0, 300);
-  const gender = (input.gender || '').trim().toLowerCase();
-  const city = (input.city || '').trim().slice(0, 80);
-  const state = (input.state || '').trim().slice(0, 80);
-  const pinCode = (input.pinCode || '').trim();
-  const mobileNumber = (input.mobileNumber || '').trim();
-
-  if (fullName.length < 2) {
-    return { ok: false, error: 'Full Name must contain at least 2 characters.' };
-  }
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateOfBirth)) {
-    return { ok: false, error: 'Please select a valid Date of Birth (YYYY-MM-DD).' };
-  }
-  const dobDate = new Date(`${dateOfBirth}T00:00:00Z`);
-  if (Number.isNaN(dobDate.getTime()) || dobDate.toISOString().slice(0, 10) !== dateOfBirth) {
-    return { ok: false, error: 'Please enter a valid calendar Date of Birth.' };
-  }
-  const now = new Date();
-  let age = now.getUTCFullYear() - dobDate.getUTCFullYear();
-  const m = now.getUTCMonth() - dobDate.getUTCMonth();
-  if (m < 0 || (m === 0 && now.getUTCDate() < dobDate.getUTCDate())) {
-    age -= 1;
-  }
-  if (dobDate > now || age < minAge || age > maxAge) {
-    return {
-      ok: false,
-      error: `Users must be aged between ${minAge} and ${maxAge} years to register.`,
-    };
-  }
-  if (address.length < 5) {
-    return { ok: false, error: 'Please enter your complete residential Address.' };
-  }
-  if (state && state.length < 2) {
-    return { ok: false, error: 'Please enter your State.' };
-  }
-  if (city && city.length < 2) {
-    return { ok: false, error: 'Please enter your City.' };
-  }
-  if (pinCode && !/^\d{6}$/.test(pinCode)) {
-    return { ok: false, error: 'PIN Code must be a valid 6-digit postal code.' };
-  }
-  if (mobileNumber) {
-    const digits = mobileNumber.replace(/[^\d]/g, '');
-    if (!(/^[6-9]\d{9}$/.test(digits) || /^91[6-9]\d{9}$/.test(digits) || /^\+[1-9]\d{8,14}$/.test(mobileNumber))) {
-      return { ok: false, error: 'Please enter a valid 10-digit Indian mobile number.' };
-    }
-  }
-  return { ok: true };
-}
-
 interface AuthContextValue {
-  // Verified user account (cookie-backed) + RideMitra profile
-  userAccount: AuthUserAccount | null;
+  session: Session | null;
+  authUser: SupabaseAuthUser | null;
   profile: UserProfile | null;
   roles: string[];
+  adminUser: AdminUserSessionInfo | null;
   driverProfile: DriverProfile | null;
   vehicles: Vehicle[];
   notifications: NotificationItem[];
   loading: boolean;
+  recoveryMode: boolean;
+  clearRecoveryMode: () => void;
+  supabaseConfigured: boolean;
   systemStatus: SystemStatus;
   refreshSystemStatus: () => Promise<void>;
-  refreshSession: () => Promise<AuthUserAccount | null>;
 
-  // Auth workflows
   loginWithPassword: (input: {
     email: string;
     password: string;
@@ -185,53 +126,17 @@ interface AuthContextValue {
   registerAccount: (input: {
     fullName: string;
     email: string;
-    mobileNumber: string;
     password: string;
     confirmPassword: string;
-    dateOfBirth: string;
-    gender: string;
-    address: string;
-    state: string;
-    city: string;
-    pinCode: string;
-    acceptTerms: boolean;
-    acceptPrivacy: boolean;
+    phone?: string;
+    city?: string;
   }) => Promise<AuthActionResult>;
   forgotPassword: (email: string) => Promise<AuthActionResult>;
   resetPassword: (input: {
-    token: string;
     newPassword: string;
     confirmPassword: string;
   }) => Promise<AuthActionResult>;
-
-  // Aadhaar Verification
-  initiateAadhaarVerification: (consentAccepted: boolean) => Promise<{
-    ok: boolean;
-    redirectUrl?: string;
-    transactionId?: string;
-    notConfigured?: boolean;
-    error?: string;
-  }>;
-  submitAlternativeVerification: (input: {
-    consentAccepted: boolean;
-    idType: string;
-    idLast4: string;
-    reason: string;
-  }) => Promise<AuthActionResult>;
-
-  // Verified User Profile & Password
-  updateVerifiedProfile: (updates: {
-    fullName?: string;
-    mobileNumber?: string;
-    dateOfBirth?: string;
-    gender?: string;
-    address?: string;
-    state?: string;
-    city?: string;
-    pinCode?: string;
-  }) => Promise<{ ok: boolean; error?: string; user?: AuthUserAccount }>;
   changePassword: (input: {
-    currentPassword: string;
     newPassword: string;
     confirmPassword: string;
   }) => Promise<AuthActionResult>;
@@ -242,29 +147,23 @@ interface AuthContextValue {
     address?: string;
     gender?: string;
     city?: string;
+    state?: string;
+    bio?: string;
     emergencyContactName?: string;
     emergencyContactPhone?: string;
   }) => Promise<{ ok: boolean; error?: string; profile?: UserProfile }>;
   logout: () => Promise<void>;
-  refreshProfile: () => Promise<void>;
-  authFetch: (url: string, init?: RequestInit) => Promise<Response>;
-
-  // Separate Admin Session
-  adminUser: AdminUserSessionInfo | null;
-  adminBootstrapped: boolean;
-  refreshAdminAuth: () => Promise<AdminUserSessionInfo | null>;
-  bootstrapAdmin: (input: {
-    email: string;
-    fullName: string;
-    password: string;
-    confirmPassword: string;
-  }) => Promise<AuthActionResult>;
-  loginAdmin: (input: { email: string; password: string }) => Promise<AuthActionResult>;
-  logoutAdmin: () => Promise<void>;
   logoutAll: () => Promise<void>;
+  refreshProfile: (explicitToken?: string) => Promise<{
+    profile: UserProfile | null;
+    adminUser: AdminUserSessionInfo | null;
+    roles: string[];
+    errorStatus?: number;
+    errorMessage?: string;
+  }>;
+  authFetch: (url: string, init?: RequestInit) => Promise<Response>;
   adminFetch: (url: string, init?: RequestInit) => Promise<Response>;
 
-  validateRegistrationFields: typeof validateRegistrationFields;
   toasts: ToastItem[];
   showToast: (message: unknown, type?: 'success' | 'error' | 'info') => void;
   dismissToast: (id: string) => void;
@@ -272,42 +171,60 @@ interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
-async function parseJsonSafe(res: Response): Promise<Record<string, any>> {
-  const rawText = await res.text();
-  if (!rawText) return {};
-  try {
-    const parsed = JSON.parse(rawText);
-    return parsed && typeof parsed === 'object' ? parsed : {};
-  } catch {
-    return {};
+function mapSupabaseAuthError(err: { message?: string; status?: number } | null): string {
+  const msg = (err?.message || '').toLowerCase();
+  if (!msg) return 'Authentication failed. Please try again.';
+  if (msg.includes('invalid login credentials') || msg.includes('invalid_credentials')) {
+    return 'Invalid email address or password.';
   }
+  if (msg.includes('email not confirmed')) {
+    return 'Please verify your email address using the confirmation link sent to your inbox before signing in.';
+  }
+  if (msg.includes('user already registered') || msg.includes('already been registered')) {
+    return 'An account with this email address is already registered.';
+  }
+  if (msg.includes('password should be at least')) {
+    return 'Password does not meet security requirements (minimum 8 characters).';
+  }
+  if (msg.includes('rate limit') || msg.includes('too many requests')) {
+    return 'Too many authentication attempts. Please wait a moment and try again.';
+  }
+  if (msg.includes('user is banned') || msg.includes('banned')) {
+    return 'Your account has been suspended or deactivated. Please contact support.';
+  }
+  return err?.message || 'Authentication failed. Please try again.';
 }
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
-  const [userAccount, setUserAccount] = useState<AuthUserAccount | null>(null);
+  const [session, setSession] = useState<Session | null>(null);
+  const [authUser, setAuthUser] = useState<SupabaseAuthUser | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [roles, setRoles] = useState<string[]>([]);
+  const [adminUser, setAdminUser] = useState<AdminUserSessionInfo | null>(null);
   const [driverProfile, setDriverProfile] = useState<DriverProfile | null>(null);
   const [vehicles, setVehicles] = useState<Vehicle[]>([]);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [recoveryMode, setRecoveryMode] = useState<boolean>(() => {
+    const search = new URLSearchParams(window.location.search);
+    const hash = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+    return (
+      search.get('page') === 'reset-password' ||
+      search.get('type') === 'recovery' ||
+      hash.get('type') === 'recovery'
+    );
+  });
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const [systemStatus, setSystemStatus] = useState<SystemStatus>({
+    supabaseConfigured: isSupabaseConfigured,
+    supabaseAdminConfigured: false,
     mailConfigured: false,
-    mailProvider: 'none',
-    aadhaarProviderConfigured: false,
-    aadhaarProviderName: 'Authorized UIDAI KUA / DigiLocker Provider',
-    adminBootstrapped: false,
+    mailProvider: 'supabase',
+    payuConfigured: false,
   });
 
-  const [adminUser, setAdminUser] = useState<AdminUserSessionInfo | null>(null);
-  const [adminBootstrapped, setAdminBootstrapped] = useState(false);
-
-  // In-memory CSRF & optional RideMitra Bearer token (never persisted to localStorage)
-  const tokenRef = useRef<string | null>(null);
-  const csrfTokenRef = useRef<string | null>(null);
-  const adminCsrfRef = useRef<string | null>(null);
+  const sessionRef = useRef<Session | null>(null);
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -325,37 +242,37 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     [dismissToast]
   );
 
-  const authFetch = useCallback(async (url: string, init: RequestInit = {}) => {
-    const headers = new Headers(init.headers || {});
-    const isAdminUrl = url.startsWith('/api/admin') || url.includes('role=admin');
-    if (tokenRef.current && !isAdminUrl) {
-      headers.set('Authorization', `Bearer ${tokenRef.current}`);
-    } else if (tokenRef.current && !adminCsrfRef.current) {
-      headers.set('Authorization', `Bearer ${tokenRef.current}`);
-    }
-    const csrfToUse = isAdminUrl
-      ? adminCsrfRef.current || csrfTokenRef.current
-      : csrfTokenRef.current || adminCsrfRef.current;
-    if (csrfToUse) {
-      headers.set('X-CSRF-Token', csrfToUse);
-    }
-    headers.set('X-Requested-With', 'XMLHttpRequest');
-    if (init.body && !headers.has('Content-Type')) {
-      headers.set('Content-Type', 'application/json');
-    }
-    return fetch(url, { credentials: 'same-origin', ...init, headers });
+  const clearAuthState = useCallback(() => {
+    sessionRef.current = null;
+    setSession(null);
+    setAuthUser(null);
+    setProfile(null);
+    setRoles([]);
+    setAdminUser(null);
+    setDriverProfile(null);
+    setVehicles([]);
+    setNotifications([]);
   }, []);
 
-  const adminFetch = useCallback(async (url: string, init: RequestInit = {}) => {
+  const authFetch = useCallback(async (url: string, init: RequestInit = {}) => {
+    let token = sessionRef.current?.access_token || '';
+    if (!token && supabase) {
+      const { data } = await supabase.auth.getSession();
+      token = data.session?.access_token || '';
+      if (data.session) {
+        sessionRef.current = data.session;
+      }
+    }
+
     const headers = new Headers(init.headers || {});
-    if (adminCsrfRef.current) {
-      headers.set('X-CSRF-Token', adminCsrfRef.current);
+    if (token) {
+      headers.set('Authorization', `Bearer ${token}`);
     }
     headers.set('X-Requested-With', 'XMLHttpRequest');
     if (init.body && !headers.has('Content-Type')) {
       headers.set('Content-Type', 'application/json');
     }
-    return fetch(url, { credentials: 'same-origin', ...init, headers });
+    return fetch(url, { ...init, headers });
   }, []);
 
   const refreshSystemStatus = useCallback(async () => {
@@ -364,401 +281,412 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (res.ok) {
         const d = await res.json();
         setSystemStatus({
+          supabaseConfigured: Boolean(d.supabaseConfigured) && isSupabaseConfigured,
+          supabaseAdminConfigured: Boolean(d.supabaseAdminConfigured),
           mailConfigured: Boolean(d.mailConfigured),
-          mailProvider: String(d.mailProvider || 'none'),
-          aadhaarProviderConfigured: Boolean(d.aadhaarProviderConfigured),
-          aadhaarProviderName: String(d.aadhaarProviderName || 'Authorized UIDAI Provider'),
-          adminBootstrapped: Boolean(d.adminBootstrapped),
+          mailProvider: String(d.mailProvider || 'supabase'),
+          payuConfigured: Boolean(d.payuConfigured),
         });
-        setAdminBootstrapped(Boolean(d.adminBootstrapped));
       }
     } catch {
       // Ignore transient network errors
     }
   }, []);
 
-  const refreshProfile = useCallback(async () => {
-    try {
-      const res = await authFetch('/api/auth/me');
-      if (res.ok) {
-        const data = await res.json();
-        if (data?.profile && typeof data.profile === 'object') {
-          setProfile(data.profile);
-        }
-        setRoles(
-          Array.isArray(data?.roles)
-            ? data.roles.filter((r: unknown): r is string => typeof r === 'string')
-            : ['passenger']
-        );
-        setDriverProfile(data?.driverProfile || null);
-        setVehicles(Array.isArray(data?.vehicles) ? data.vehicles : []);
-        setNotifications(Array.isArray(data?.notifications) ? data.notifications : []);
-      } else if (res.status === 401) {
-        tokenRef.current = null;
+  const refreshProfile = useCallback(
+    async (explicitToken?: string) => {
+      const activeToken = explicitToken || sessionRef.current?.access_token || '';
+      if (!activeToken) {
         setProfile(null);
         setRoles([]);
+        setAdminUser(null);
         setDriverProfile(null);
         setVehicles([]);
         setNotifications([]);
+        return { profile: null, adminUser: null, roles: [] as string[] };
       }
-    } catch {
-      // Ignore
-    }
-  }, [authFetch]);
 
-  const refreshSession = useCallback(async (): Promise<AuthUserAccount | null> => {
-    try {
-      const res = await fetch('/api/auth/session', {
-        credentials: 'same-origin',
-        cache: 'no-store',
-      });
-      if (!res.ok) return null;
-      const data = await res.json();
-      if (data.authenticated && data.user) {
-        setUserAccount(data.user);
-        if (typeof data.csrfToken === 'string') csrfTokenRef.current = data.csrfToken;
-        if (typeof data.bearerToken === 'string' && data.bearerToken) {
-          tokenRef.current = data.bearerToken;
+      try {
+        const headers: Record<string, string> = {
+          Authorization: `Bearer ${activeToken}`,
+          'X-Requested-With': 'XMLHttpRequest',
+        };
+        const res = await fetch('/api/auth/me', { headers, cache: 'no-store' });
+        if (res.ok) {
+          const data = await res.json();
+          const nextProfile = (data?.profile as UserProfile) || null;
+          const nextAdmin = (data?.adminUser as AdminUserSessionInfo) || null;
+          const nextRoles = Array.isArray(data?.roles)
+            ? data.roles.filter((r: unknown): r is string => typeof r === 'string')
+            : ['passenger'];
+          setProfile(nextProfile);
+          setRoles(nextRoles);
+          setAdminUser(nextAdmin);
+          setDriverProfile(data?.driverProfile || null);
+          setVehicles(Array.isArray(data?.vehicles) ? data.vehicles : []);
+          setNotifications(Array.isArray(data?.notifications) ? data.notifications : []);
+          return { profile: nextProfile, adminUser: nextAdmin, roles: nextRoles };
         }
-        if (data.user.aadhaarStatus === 'VERIFIED') {
-          await refreshProfile();
-        }
-        return data.user as AuthUserAccount;
-      }
-      setUserAccount(null);
-      csrfTokenRef.current = null;
-      tokenRef.current = null;
-      setProfile(null);
-      setRoles([]);
-      return null;
-    } catch {
-      return null;
-    }
-  }, [refreshProfile]);
 
-  const refreshAdminAuth = useCallback(async (): Promise<AdminUserSessionInfo | null> => {
-    try {
-      const res = await fetch('/api/admin/auth/status', {
-        credentials: 'same-origin',
-        cache: 'no-store',
-      });
-      if (!res.ok) return null;
-      const d = await res.json();
-      setAdminBootstrapped(Boolean(d.bootstrapped));
-      if (d.authenticated && d.adminUser) {
-        setAdminUser(d.adminUser);
-        if (typeof d.csrfToken === 'string') adminCsrfRef.current = d.csrfToken;
-        await refreshProfile();
-        return d.adminUser as AdminUserSessionInfo;
+        if (res.status === 401 || res.status === 403) {
+          const errBody = await res.json().catch(() => ({}));
+          if (supabase) {
+            await supabase.auth.signOut().catch(() => {});
+          }
+          clearAuthState();
+          return {
+            profile: null,
+            adminUser: null,
+            roles: [] as string[],
+            errorStatus: res.status,
+            errorMessage: extractErrorMessage(errBody.error, 'Session invalid or account suspended.'),
+          };
+        }
+      } catch {
+        // Transient error
       }
-      setAdminUser(null);
-      adminCsrfRef.current = null;
-      return null;
-    } catch {
-      return null;
-    }
-  }, [refreshProfile]);
+      return { profile: null, adminUser: null, roles: [] as string[] };
+    },
+    [clearAuthState]
+  );
 
   useEffect(() => {
-    Promise.all([refreshSystemStatus(), refreshSession(), refreshAdminAuth()]).finally(() =>
-      setLoading(false)
-    );
-  }, [refreshAdminAuth, refreshSession, refreshSystemStatus]);
+    let active = true;
+    refreshSystemStatus();
+
+    if (!supabase) {
+      setLoading(false);
+      return;
+    }
+    const client = supabase;
+
+    const initSession = async () => {
+      try {
+        const params = new URLSearchParams(window.location.search);
+        const code = params.get('code');
+        const typeParam = params.get('type');
+        const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+        if (typeParam === 'recovery' || hashParams.get('type') === 'recovery') {
+          if (active) setRecoveryMode(true);
+        }
+        if (code) {
+          await client.auth.exchangeCodeForSession(code).catch(() => {});
+        }
+
+        const { data } = await client.auth.getSession();
+        if (!active) return;
+        const sess = data.session || null;
+        sessionRef.current = sess;
+        setSession(sess);
+        setAuthUser(sess?.user || null);
+        if (sess?.access_token) {
+          await refreshProfile(sess.access_token);
+        }
+      } finally {
+        if (active) setLoading(false);
+      }
+    };
+
+    initSession();
+
+    const { data: sub } = client.auth.onAuthStateChange(async (event, nextSession) => {
+      if (!active) return;
+      sessionRef.current = nextSession;
+      setSession(nextSession);
+      setAuthUser(nextSession?.user || null);
+
+      if (event === 'PASSWORD_RECOVERY') {
+        setRecoveryMode(true);
+      }
+      if (event === 'SIGNED_OUT' || !nextSession) {
+        clearAuthState();
+        return;
+      }
+      if (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED') {
+        await refreshProfile(nextSession.access_token);
+      }
+    });
+
+    return () => {
+      active = false;
+      sub.subscription.unsubscribe();
+    };
+  }, [clearAuthState, refreshProfile, refreshSystemStatus]);
 
   const loginWithPassword = useCallback(
-    async (input: { email: string; password: string; rememberMe: boolean }): Promise<AuthActionResult> => {
+    async (input: {
+      email: string;
+      password: string;
+      rememberMe: boolean;
+    }): Promise<AuthActionResult> => {
+      const cleanEmail = (input.email || '').trim().toLowerCase();
+      if (!isValidEmailFormat(cleanEmail)) {
+        return { ok: false, error: 'Please enter a valid email address.' };
+      }
+      if (!input.password) {
+        return { ok: false, error: 'Please enter your password.' };
+      }
+      if (!supabase) {
+        return {
+          ok: false,
+          error: 'Supabase authentication is not configured yet. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.',
+        };
+      }
+
       try {
-        const res = await fetch('/api/auth/login', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(input),
+        setRememberMePreference(Boolean(input.rememberMe));
+        const { data, error } = await supabase.auth.signInWithPassword({
+          email: cleanEmail,
+          password: input.password,
         });
-        const data = await parseJsonSafe(res);
-        if (!res.ok) {
+
+        if (error || !data.session || !data.user) {
           return {
             ok: false,
-            status: res.status,
-            code: typeof data.code === 'string' ? data.code : undefined,
-            email: typeof data.email === 'string' ? data.email : input.email,
-            error: extractErrorMessage(
-              data.error,
-              res.status >= 500
-                ? 'Authentication service is temporarily unavailable. Please try again.'
-                : 'Sign-in failed. Please verify your email and password.'
-            ),
-            redirectTo: data.redirectTo,
+            error: mapSupabaseAuthError(error),
           };
         }
 
-        if (typeof data.csrfToken === 'string') csrfTokenRef.current = data.csrfToken;
-        if (typeof data.token === 'string' && data.token) tokenRef.current = data.token;
-        if (data.user) setUserAccount(data.user);
+        sessionRef.current = data.session;
+        setSession(data.session);
+        setAuthUser(data.user);
 
-        if (typeof data.adminCsrfToken === 'string') adminCsrfRef.current = data.adminCsrfToken;
-        if (data.adminUser) {
-          setAdminUser(data.adminUser);
-          setAdminBootstrapped(true);
+        // Sync login timestamp & verify account status server-side
+        const syncRes = await fetch('/api/auth/sync-profile', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${data.session.access_token}`,
+          },
+          body: JSON.stringify({ recordLogin: true }),
+        });
+
+        if (!syncRes.ok) {
+          const syncErr = await syncRes.json().catch(() => ({}));
+          if (syncRes.status === 403) {
+            await supabase.auth.signOut().catch(() => {});
+            clearAuthState();
+            return {
+              ok: false,
+              status: 403,
+              error: extractErrorMessage(
+                syncErr.error,
+                'Your account has been suspended or deactivated. Please contact support.'
+              ),
+            };
+          }
         }
 
-        if (data.redirectTo === 'admin' && data.adminUser) {
-          await refreshProfile();
+        const loaded = await refreshProfile(data.session.access_token);
+        if (loaded.errorStatus === 403) {
+          return {
+            ok: false,
+            status: 403,
+            error: loaded.errorMessage || 'Your account has been suspended.',
+          };
+        }
+
+        if (loaded.adminUser) {
           showToast('Signed in to Administrator Console.', 'success');
-          return {
-            ok: true,
-            status: res.status,
-            redirectTo: 'admin',
-          };
+          return { ok: true, redirectTo: 'admin' };
         }
-
-        if (data.verified) {
-          await refreshProfile();
-          showToast('Signed in successfully.', 'success');
-          return {
-            ok: true,
-            status: res.status,
-            aadhaarStatus: data.aadhaarStatus,
-            redirectTo: data.adminUser ? 'admin' : 'dashboard',
-          };
-        }
-
-        showToast('Please complete Aadhaar verification to activate your account.', 'info');
-        return {
-          ok: true,
-          status: res.status,
-          aadhaarStatus: data.aadhaarStatus,
-          redirectTo: 'aadhaar-verify',
-        };
+        showToast('Signed in successfully.', 'success');
+        return { ok: true, redirectTo: 'dashboard' };
       } catch {
-        return { ok: false, error: 'Unable to reach the authentication server.' };
+        return { ok: false, error: 'Unable to reach Supabase authentication service.' };
       }
     },
-    [refreshProfile, showToast]
+    [clearAuthState, refreshProfile, showToast]
   );
 
   const registerAccount = useCallback(
     async (input: {
       fullName: string;
       email: string;
-      mobileNumber: string;
       password: string;
       confirmPassword: string;
-      dateOfBirth: string;
-      gender: string;
-      address: string;
-      state: string;
-      city: string;
-      pinCode: string;
-      acceptTerms: boolean;
-      acceptPrivacy: boolean;
+      phone?: string;
+      city?: string;
     }): Promise<AuthActionResult> => {
+      const cleanName = (input.fullName || '').trim();
+      const cleanEmail = (input.email || '').trim().toLowerCase();
+      if (cleanName.length < 2) {
+        return { ok: false, error: 'Full Name must contain at least 2 characters.' };
+      }
+      if (!isValidEmailFormat(cleanEmail)) {
+        return { ok: false, error: 'Please enter a valid email address.' };
+      }
+      const pwdCheck = validatePasswordStrengthClient(input.password);
+      if (!pwdCheck.ok) {
+        return { ok: false, error: pwdCheck.error || 'Please use a stronger password.' };
+      }
+      if (input.password !== input.confirmPassword) {
+        return { ok: false, error: 'Password and Confirm Password must match.' };
+      }
+      if (!supabase) {
+        return {
+          ok: false,
+          error: 'Supabase authentication is not configured yet. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.',
+        };
+      }
+
       try {
-        const res = await fetch('/api/auth/register', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(input),
+        setRememberMePreference(getRememberMePreference());
+        const redirectUrl = `${window.location.origin}/?page=login`;
+        const { data, error } = await supabase.auth.signUp({
+          email: cleanEmail,
+          password: input.password,
+          options: {
+            emailRedirectTo: redirectUrl,
+            data: {
+              full_name: cleanName,
+              ...(input.phone?.trim() ? { phone: input.phone.trim() } : {}),
+              ...(input.city?.trim() ? { city: input.city.trim() } : {}),
+            },
+          },
         });
-        const data = await parseJsonSafe(res);
-        if (!res.ok) {
+
+        if (error) {
           return {
             ok: false,
-            status: res.status,
-            mailConfigured: data.mailConfigured,
-            error: extractErrorMessage(data.error, 'Registration failed.'),
+            error: mapSupabaseAuthError(error),
           };
         }
-        if (typeof data.csrfToken === 'string') csrfTokenRef.current = data.csrfToken;
-        if (data.user) setUserAccount(data.user);
-        showToast('Account created! Complete Aadhaar verification to activate your account.', 'success');
+
+        // Prevent duplicate email registrations when Supabase returns obfuscated empty identities
+        if (data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
+          return {
+            ok: false,
+            error: 'An account with this email address is already registered. Please sign in instead.',
+          };
+        }
+
+        if (data.session) {
+          sessionRef.current = data.session;
+          setSession(data.session);
+          setAuthUser(data.user);
+          await fetch('/api/auth/sync-profile', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${data.session.access_token}`,
+            },
+            body: JSON.stringify({
+              fullName: cleanName,
+              phone: input.phone?.trim() || undefined,
+              city: input.city?.trim() || undefined,
+              recordLogin: true,
+            }),
+          }).catch(() => {});
+          const loaded = await refreshProfile(data.session.access_token);
+          showToast('Account created and activated!', 'success');
+          return {
+            ok: true,
+            email: cleanEmail,
+            requiresEmailVerification: false,
+            redirectTo: loaded.adminUser ? 'admin' : 'dashboard',
+          };
+        }
+
         return {
           ok: true,
-          status: res.status,
-          email: data.email || input.email,
-          message: data.message,
-          aadhaarStatus: data.aadhaarStatus,
-          redirectTo: 'aadhaar-verify',
+          email: cleanEmail,
+          requiresEmailVerification: true,
+          message: `We have sent a verification email to ${cleanEmail}. Please click the confirmation link in your inbox before signing in.`,
         };
       } catch {
         return { ok: false, error: 'Network error during registration.' };
       }
     },
-    [showToast]
+    [refreshProfile, showToast]
   );
 
-  const forgotPassword = useCallback(
-    async (email: string): Promise<AuthActionResult> => {
-      try {
-        const res = await fetch('/api/auth/forgot-password', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ email }),
-        });
-        const data = await parseJsonSafe(res);
-        if (!res.ok) {
-          return {
-            ok: false,
-            status: res.status,
-            mailConfigured: data.mailConfigured,
-            error: extractErrorMessage(data.error, 'Unable to send reset link.'),
-          };
-        }
-        return { ok: true, message: data.message };
-      } catch {
-        return { ok: false, error: 'Network error sending password reset request.' };
+  const forgotPassword = useCallback(async (email: string): Promise<AuthActionResult> => {
+    const cleanEmail = (email || '').trim().toLowerCase();
+    if (!isValidEmailFormat(cleanEmail)) {
+      return { ok: false, error: 'Please enter a valid registered email address.' };
+    }
+    if (!supabase) {
+      return {
+        ok: false,
+        error: 'Supabase authentication is not configured yet. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.',
+      };
+    }
+
+    try {
+      const { error } = await supabase.auth.resetPasswordForEmail(cleanEmail, {
+        redirectTo: `${window.location.origin}/?page=reset-password`,
+      });
+      if (error) {
+        return { ok: false, error: mapSupabaseAuthError(error) };
       }
-    },
-    []
-  );
+      return {
+        ok: true,
+        message: `If an account exists for ${cleanEmail}, a secure password reset link has been sent to your email.`,
+      };
+    } catch {
+      return { ok: false, error: 'Network error sending password reset request.' };
+    }
+  }, []);
 
   const resetPassword = useCallback(
-    async (input: {
-      token: string;
-      newPassword: string;
-      confirmPassword: string;
-    }): Promise<AuthActionResult> => {
-      try {
-        const res = await fetch('/api/auth/reset-password', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(input),
-        });
-        const data = await parseJsonSafe(res);
-        if (!res.ok) {
-          return {
-            ok: false,
-            status: res.status,
-            error: extractErrorMessage(data.error, 'Password reset failed.'),
-          };
-        }
-        showToast('Password updated. Please sign in with your new password.', 'success');
-        return { ok: true, message: data.message };
-      } catch {
-        return { ok: false, error: 'Network error resetting password.' };
+    async (input: { newPassword: string; confirmPassword: string }): Promise<AuthActionResult> => {
+      const check = validatePasswordStrengthClient(input.newPassword);
+      if (!check.ok) {
+        return { ok: false, error: check.error || 'Weak password.' };
       }
-    },
-    [showToast]
-  );
+      if (input.newPassword !== input.confirmPassword) {
+        return { ok: false, error: 'New Password and Confirm New Password do not match.' };
+      }
+      if (!supabase) {
+        return { ok: false, error: 'Supabase authentication is not configured.' };
+      }
 
-  const initiateAadhaarVerification = useCallback(
-    async (consentAccepted: boolean) => {
       try {
-        const res = await authFetch('/api/aadhaar/initiate', {
-          method: 'POST',
-          body: JSON.stringify({ consentAccepted }),
-        });
-        const data = await parseJsonSafe(res);
-        if (!res.ok) {
-          return {
-            ok: false,
-            notConfigured: data.code === 'AADHAAR_PROVIDER_NOT_CONFIGURED',
-            error: extractErrorMessage(data.error, 'Unable to start Aadhaar verification.'),
-          };
+        const { error } = await supabase.auth.updateUser({ password: input.newPassword });
+        if (error) {
+          return { ok: false, error: mapSupabaseAuthError(error) };
         }
-        await refreshSession();
+        setRecoveryMode(false);
+        await supabase.auth.signOut().catch(() => {});
+        clearAuthState();
+        showToast('Password reset successful. Please sign in with your new password.', 'success');
         return {
           ok: true,
-          redirectUrl: data.redirectUrl,
-          transactionId: data.transactionId,
+          message: 'Your password has been updated. Please sign in with your new password.',
         };
       } catch {
-        return { ok: false, error: 'Network error starting Aadhaar verification.' };
+        return { ok: false, error: 'Network error updating password.' };
       }
     },
-    [authFetch, refreshSession]
-  );
-
-  const submitAlternativeVerification = useCallback(
-    async (input: {
-      consentAccepted: boolean;
-      idType: string;
-      idLast4: string;
-      reason: string;
-    }): Promise<AuthActionResult> => {
-      try {
-        const res = await authFetch('/api/aadhaar/alternative', {
-          method: 'POST',
-          body: JSON.stringify(input),
-        });
-        const data = await parseJsonSafe(res);
-        if (!res.ok) {
-          return {
-            ok: false,
-            status: res.status,
-            error: extractErrorMessage(data.error, 'Unable to submit alternative verification.'),
-          };
-        }
-        await refreshSession();
-        showToast('Alternative KYC submitted for administrator review.', 'success');
-        return { ok: true, status: res.status, aadhaarStatus: data.status, message: data.message };
-      } catch {
-        return { ok: false, error: 'Network error submitting alternative verification.' };
-      }
-    },
-    [authFetch, refreshSession, showToast]
-  );
-
-  const updateVerifiedProfile = useCallback(
-    async (updates: {
-      fullName?: string;
-      mobileNumber?: string;
-      dateOfBirth?: string;
-      gender?: string;
-      address?: string;
-      state?: string;
-      city?: string;
-      pinCode?: string;
-    }) => {
-      try {
-        const res = await authFetch('/api/user/profile', {
-          method: 'PATCH',
-          body: JSON.stringify(updates),
-        });
-        const data = await parseJsonSafe(res);
-        if (!res.ok) {
-          const msg = extractErrorMessage(data.error, 'Could not update profile.');
-          showToast(msg, 'error');
-          return { ok: false, error: msg };
-        }
-        if (data.user) setUserAccount(data.user);
-        await refreshProfile();
-        showToast('Profile updated successfully.', 'success');
-        return { ok: true, user: data.user as AuthUserAccount };
-      } catch {
-        return { ok: false, error: 'Network error updating profile.' };
-      }
-    },
-    [authFetch, refreshProfile, showToast]
+    [clearAuthState, showToast]
   );
 
   const changePassword = useCallback(
-    async (input: {
-      currentPassword: string;
-      newPassword: string;
-      confirmPassword: string;
-    }): Promise<AuthActionResult> => {
+    async (input: { newPassword: string; confirmPassword: string }): Promise<AuthActionResult> => {
+      const check = validatePasswordStrengthClient(input.newPassword);
+      if (!check.ok) {
+        return { ok: false, error: check.error || 'Weak password.' };
+      }
+      if (input.newPassword !== input.confirmPassword) {
+        return { ok: false, error: 'New Password and Confirm New Password do not match.' };
+      }
+      if (!supabase) {
+        return { ok: false, error: 'Supabase authentication is not configured.' };
+      }
+
       try {
-        const res = await authFetch('/api/user/change-password', {
-          method: 'POST',
-          body: JSON.stringify(input),
-        });
-        const data = await parseJsonSafe(res);
-        if (!res.ok) {
-          return {
-            ok: false,
-            status: res.status,
-            error: extractErrorMessage(data.error, 'Could not change password.'),
-          };
+        const { error } = await supabase.auth.updateUser({ password: input.newPassword });
+        if (error) {
+          return { ok: false, error: mapSupabaseAuthError(error) };
         }
-        showToast('Password changed successfully.', 'success');
-        return { ok: true, message: data.message };
+        showToast('Password updated successfully.', 'success');
+        return { ok: true, message: 'Password updated successfully.' };
       } catch {
-        return { ok: false, error: 'Network error changing password.' };
+        return { ok: false, error: 'Network error updating password.' };
       }
     },
-    [authFetch, showToast]
+    [showToast]
   );
 
   const updateUserProfile = useCallback(
@@ -769,6 +697,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       address?: string;
       gender?: string;
       city?: string;
+      state?: string;
+      bio?: string;
       emergencyContactName?: string;
       emergencyContactPhone?: string;
     }) => {
@@ -777,7 +707,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           method: 'PATCH',
           body: JSON.stringify(updates),
         });
-        const data = await parseJsonSafe(res);
+        const data = await res.json().catch(() => ({}));
         if (!res.ok) {
           const msg = extractErrorMessage(data.error, 'Could not update profile.');
           showToast(msg, 'error');
@@ -785,6 +715,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         }
         if (data.profile) setProfile(data.profile);
         await refreshProfile();
+        showToast('Profile saved successfully.', 'success');
         return { ok: true, profile: data.profile as UserProfile };
       } catch {
         const msg = 'Network error saving profile.';
@@ -796,217 +727,46 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
 
   const logout = useCallback(async () => {
-    const userHeaders: Record<string, string> = { 'X-Requested-With': 'XMLHttpRequest' };
-    if (csrfTokenRef.current) userHeaders['X-CSRF-Token'] = csrfTokenRef.current;
-
-    const tasks: Promise<unknown>[] = [
-      fetch('/api/auth/logout', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: userHeaders,
-      }),
-    ];
-
-    // If the active RideMitra profile came from an admin session (without a separate user login),
-    // also terminate the admin session so Sign Out actually signs the user out everywhere.
-    if (!userAccount && (adminUser || roles.includes('super_admin'))) {
-      const admHeaders: Record<string, string> = { 'X-Requested-With': 'XMLHttpRequest' };
-      if (adminCsrfRef.current) admHeaders['X-CSRF-Token'] = adminCsrfRef.current;
-      tasks.push(
-        fetch('/api/admin/auth/logout', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: admHeaders,
-        })
-      );
-      adminCsrfRef.current = null;
-      setAdminUser(null);
-    }
-
     try {
-      await Promise.allSettled(tasks);
+      if (supabase) {
+        await supabase.auth.signOut();
+      }
     } catch {
       // Ignore network errors during sign-out
     }
-
-    tokenRef.current = null;
-    csrfTokenRef.current = null;
-    setUserAccount(null);
-    setProfile(null);
-    setRoles([]);
-    setDriverProfile(null);
-    setVehicles([]);
-    setNotifications([]);
+    setRecoveryMode(false);
+    clearAuthState();
     showToast('Signed out cleanly.', 'info');
-  }, [adminUser, roles, showToast, userAccount]);
-
-  const bootstrapAdmin = useCallback(
-    async (input: {
-      email: string;
-      fullName: string;
-      password: string;
-      confirmPassword: string;
-    }): Promise<AuthActionResult> => {
-      try {
-        const res = await fetch('/api/admin/auth/bootstrap', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(input),
-        });
-        const data = await parseJsonSafe(res);
-        if (!res.ok) {
-          return {
-            ok: false,
-            status: res.status,
-            error: extractErrorMessage(data.error, 'Could not create administrator account.'),
-          };
-        }
-        setAdminBootstrapped(true);
-        setAdminUser(data.adminUser);
-        if (typeof data.csrfToken === 'string') adminCsrfRef.current = data.csrfToken;
-        await refreshProfile();
-        showToast('Administrator account created and signed in.', 'success');
-        return { ok: true };
-      } catch {
-        return { ok: false, error: 'Network error creating administrator.' };
-      }
-    },
-    [refreshProfile, showToast]
-  );
-
-  const loginAdmin = useCallback(
-    async (input: { email: string; password: string }): Promise<AuthActionResult> => {
-      try {
-        const res = await fetch('/api/admin/auth/login', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(input),
-        });
-        const data = await parseJsonSafe(res);
-        if (!res.ok) {
-          return {
-            ok: false,
-            status: res.status,
-            error: extractErrorMessage(
-              data.error,
-              res.status >= 500
-                ? 'Administrator authentication service is temporarily unavailable. Please try again.'
-                : 'Invalid administrator credentials.'
-            ),
-          };
-        }
-        setAdminBootstrapped(true);
-        setAdminUser(data.adminUser);
-        if (typeof data.csrfToken === 'string') adminCsrfRef.current = data.csrfToken;
-        await refreshProfile();
-        showToast('Signed in to Administrator Console.', 'success');
-        return { ok: true, redirectTo: 'admin' };
-      } catch {
-        return { ok: false, error: 'Network error signing in.' };
-      }
-    },
-    [refreshProfile, showToast]
-  );
-
-  const logoutAdmin = useCallback(async () => {
-    const admHeaders: Record<string, string> = { 'X-Requested-With': 'XMLHttpRequest' };
-    if (adminCsrfRef.current) admHeaders['X-CSRF-Token'] = adminCsrfRef.current;
-    try {
-      await fetch('/api/admin/auth/logout', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: admHeaders,
-      });
-    } catch {
-      // Ignore
-    }
-    adminCsrfRef.current = null;
-    setAdminUser(null);
-
-    if (userAccount || tokenRef.current) {
-      await refreshProfile();
-    } else {
-      setProfile(null);
-      setRoles([]);
-      setDriverProfile(null);
-      setVehicles([]);
-      setNotifications([]);
-    }
-    showToast('Administrator signed out.', 'info');
-  }, [refreshProfile, showToast, userAccount]);
-
-  const logoutAll = useCallback(async () => {
-    const userHeaders: Record<string, string> = { 'X-Requested-With': 'XMLHttpRequest' };
-    if (csrfTokenRef.current) userHeaders['X-CSRF-Token'] = csrfTokenRef.current;
-    const admHeaders: Record<string, string> = { 'X-Requested-With': 'XMLHttpRequest' };
-    if (adminCsrfRef.current) admHeaders['X-CSRF-Token'] = adminCsrfRef.current;
-
-    try {
-      await Promise.allSettled([
-        fetch('/api/auth/logout', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: userHeaders,
-        }),
-        fetch('/api/admin/auth/logout', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: admHeaders,
-        }),
-      ]);
-    } catch {
-      // Ignore
-    }
-
-    tokenRef.current = null;
-    csrfTokenRef.current = null;
-    adminCsrfRef.current = null;
-    setUserAccount(null);
-    setAdminUser(null);
-    setProfile(null);
-    setRoles([]);
-    setDriverProfile(null);
-    setVehicles([]);
-    setNotifications([]);
-    showToast('Signed out cleanly.', 'info');
-  }, [showToast]);
+  }, [clearAuthState, showToast]);
 
   return (
     <AuthContext.Provider
       value={{
-        userAccount,
+        session,
+        authUser,
         profile,
         roles,
+        adminUser,
         driverProfile,
         vehicles,
         notifications,
         loading,
+        recoveryMode,
+        clearRecoveryMode: () => setRecoveryMode(false),
+        supabaseConfigured: isSupabaseConfigured,
         systemStatus,
         refreshSystemStatus,
-        refreshSession,
         loginWithPassword,
         registerAccount,
         forgotPassword,
         resetPassword,
-        initiateAadhaarVerification,
-        submitAlternativeVerification,
-        updateVerifiedProfile,
         changePassword,
         updateUserProfile,
         logout,
+        logoutAll: logout,
         refreshProfile,
         authFetch,
-        adminUser,
-        adminBootstrapped,
-        refreshAdminAuth,
-        bootstrapAdmin,
-        loginAdmin,
-        logoutAdmin,
-        logoutAll,
-        adminFetch,
-        validateRegistrationFields,
+        adminFetch: authFetch,
         toasts,
         showToast,
         dismissToast,

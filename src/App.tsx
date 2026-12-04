@@ -16,10 +16,10 @@ import {
   RegisterPage,
   ResetPasswordPage,
 } from './pages/AuthFlowPages';
-import { AadhaarVerificationPage } from './pages/AadhaarVerificationPage';
 import { UserDashboardPage } from './pages/UserDashboardPage';
-import { ComplianceAdminPage } from './pages/ComplianceAdminPage';
 import { AppPage } from './types/ridemitra';
+
+const PROTECTED_PAGES: AppPage[] = ['dashboard', 'passenger', 'driver', 'offer', 'admin'];
 
 function AppShell({
   mapsEnabled,
@@ -28,20 +28,36 @@ function AppShell({
   mapsEnabled: boolean;
   quotaExceeded: boolean;
 }) {
-  const { roles, adminUser, toasts, dismissToast } = useAuth();
+  const {
+    authUser,
+    profile,
+    roles,
+    adminUser,
+    loading,
+    recoveryMode,
+    showToast,
+    toasts,
+    dismissToast,
+  } = useAuth();
   const [initialUrlState] = useState(() => {
     const params = new URLSearchParams(window.location.search);
-    const resetToken = params.get('reset_token') || '';
+    const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
     const pageParam = params.get('page') || '';
+    const isRecovery =
+      params.get('type') === 'recovery' || hashParams.get('type') === 'recovery';
 
     let startPage: AppPage = 'home';
-    if (resetToken) startPage = 'reset-password';
-    else if (pageParam === 'aadhaar-verify') startPage = 'aadhaar-verify';
-    else if (pageParam === 'admin-login') startPage = 'admin-login';
-    else if (pageParam === 'dashboard') startPage = 'dashboard';
+    if (isRecovery || pageParam === 'reset-password') startPage = 'reset-password';
+    else if (pageParam === 'forgot-password') startPage = 'forgot-password';
+    else if (pageParam === 'register') startPage = 'register';
     else if (pageParam === 'login') startPage = 'login';
+    else if (pageParam === 'dashboard') startPage = 'dashboard';
+    else if (pageParam === 'passenger') startPage = 'passenger';
+    else if (pageParam === 'driver') startPage = 'driver';
+    else if (pageParam === 'offer') startPage = 'offer';
+    else if (pageParam === 'admin') startPage = 'admin';
 
-    return { startPage, resetToken };
+    return { startPage };
   });
 
   const [currentPage, setCurrentPage] = useState<AppPage>(initialUrlState.startPage);
@@ -53,18 +69,51 @@ function AppShell({
     seats: 1,
   });
 
+  const isSuperAdmin = Array.isArray(roles) && roles.includes('super_admin');
+  const hasAdminAccess = Boolean(adminUser) || (Boolean(profile) && isSuperAdmin);
+
   useEffect(() => {
+    if (loading) return;
     if (
-      initialUrlState.resetToken ||
-      window.location.search.includes('page=')
+      window.location.search.includes('page=') ||
+      window.location.search.includes('code=') ||
+      window.location.search.includes('type=')
     ) {
       window.history.replaceState({}, '', window.location.pathname);
     }
-  }, [initialUrlState.resetToken]);
+  }, [loading]);
+
+  useEffect(() => {
+    if (loading) return;
+    if (recoveryMode && currentPage !== 'reset-password') {
+      setCurrentPage('reset-password');
+      return;
+    }
+    if (!authUser && PROTECTED_PAGES.includes(currentPage)) {
+      setCurrentPage('login');
+      return;
+    }
+    if (authUser && profile && currentPage === 'admin' && !hasAdminAccess) {
+      showToast('Administrator permissions are required to access the Admin Console.', 'error');
+      setCurrentPage('dashboard');
+    }
+  }, [authUser, currentPage, hasAdminAccess, loading, profile, recoveryMode, showToast]);
 
   const navigate = (page: AppPage, adminTab?: AdminTab) => {
     if (adminTab) {
       setAdminRequestedTab(adminTab);
+    }
+    if (!loading && !authUser && PROTECTED_PAGES.includes(page)) {
+      showToast('Please sign in to continue.', 'info');
+      setCurrentPage('login');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
+    if (!loading && page === 'admin' && !hasAdminAccess) {
+      showToast('Administrator permissions are required to access the Admin Console.', 'error');
+      setCurrentPage(authUser ? 'dashboard' : 'login');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
     }
     setCurrentPage(page);
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -74,8 +123,6 @@ function AppShell({
     setSearchParams(params);
     navigate('find');
   };
-
-  const isSuperAdmin = Array.isArray(roles) && roles.includes('super_admin');
 
   return (
     <div className="min-h-screen flex flex-col bg-[#F8FAFC] text-[#172033]">
@@ -116,28 +163,40 @@ function AppShell({
           />
         )}
         {currentPage === 'offer' && (
-          <OfferRidePage
-            mapsEnabled={mapsEnabled}
-            quotaExceeded={quotaExceeded}
-            onNavigate={navigate}
-          />
-        )}
-        {currentPage === 'passenger' && <PassengerDashboard onNavigate={navigate} />}
-        {currentPage === 'driver' && <DriverDashboard onNavigate={navigate} />}
-        {(currentPage === 'admin' || currentPage === 'admin-login') &&
-          (adminUser || isSuperAdmin ? (
-            <AdminDashboard onNavigate={navigate} requestedTab={adminRequestedTab} />
+          authUser ? (
+            <OfferRidePage
+              mapsEnabled={mapsEnabled}
+              quotaExceeded={quotaExceeded}
+              onNavigate={navigate}
+            />
           ) : (
-            <ComplianceAdminPage onNavigate={navigate} requestedTab={adminRequestedTab} />
-          ))}
+            <LoginPage onNavigate={navigate} />
+          )
+        )}
+        {currentPage === 'passenger' && (
+          authUser ? <PassengerDashboard onNavigate={navigate} /> : <LoginPage onNavigate={navigate} />
+        )}
+        {currentPage === 'driver' && (
+          authUser ? <DriverDashboard onNavigate={navigate} /> : <LoginPage onNavigate={navigate} />
+        )}
+        {currentPage === 'admin' && (
+          authUser ? (
+            hasAdminAccess ? (
+              <AdminDashboard onNavigate={navigate} requestedTab={adminRequestedTab} />
+            ) : (
+              <UserDashboardPage onNavigate={navigate} />
+            )
+          ) : (
+            <LoginPage onNavigate={navigate} />
+          )
+        )}
         {currentPage === 'login' && <LoginPage onNavigate={navigate} />}
         {currentPage === 'register' && <RegisterPage onNavigate={navigate} />}
         {currentPage === 'forgot-password' && <ForgotPasswordPage onNavigate={navigate} />}
-        {currentPage === 'reset-password' && (
-          <ResetPasswordPage token={initialUrlState.resetToken} onNavigate={navigate} />
+        {currentPage === 'reset-password' && <ResetPasswordPage onNavigate={navigate} />}
+        {currentPage === 'dashboard' && (
+          authUser ? <UserDashboardPage onNavigate={navigate} /> : <LoginPage onNavigate={navigate} />
         )}
-        {currentPage === 'aadhaar-verify' && <AadhaarVerificationPage onNavigate={navigate} />}
-        {currentPage === 'dashboard' && <UserDashboardPage onNavigate={navigate} />}
         {['how-it-works', 'safety', 'about', 'contact', 'terms', 'privacy', 'refund-policy'].includes(
           currentPage
         ) && <InfoPage page={currentPage} onNavigate={navigate} />}

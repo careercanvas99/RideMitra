@@ -203,51 +203,80 @@ export async function purgeAllDemoData(): Promise<void> {
   });
 }
 
+async function runOptionalDdl(statement: ReturnType<typeof sql>): Promise<void> {
+  try {
+    await db.execute(statement);
+  } catch (err: any) {
+    const code = String(err?.code || err?.cause?.code || '');
+    const msg = String(err?.message || err?.cause?.message || '').toLowerCase();
+    if (code === '42501' || msg.includes('must be owner') || msg.includes('permission denied')) {
+      return;
+    }
+    throw err;
+  }
+}
+
 async function ensureCoreAuthSchema(): Promise<void> {
   try {
-    await db.execute(sql`
-      CREATE TABLE IF NOT EXISTS public.team_roles (
-        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-        name text NOT NULL,
-        slug text NOT NULL UNIQUE,
-        description text NOT NULL DEFAULT '',
-        permissions jsonb NOT NULL DEFAULT '[]'::jsonb,
-        is_system boolean NOT NULL DEFAULT false,
-        is_active boolean NOT NULL DEFAULT true,
-        created_by uuid,
-        created_at timestamptz NOT NULL DEFAULT now(),
-        updated_at timestamptz NOT NULL DEFAULT now()
-      )
+    const tableRows = await db.execute(sql`
+      SELECT table_name
+      FROM information_schema.tables
+      WHERE table_schema = 'public'
+        AND table_name IN ('team_roles', 'profiles')
     `);
-    await db.execute(sql`
-      CREATE TABLE IF NOT EXISTS public.admin_users (
-        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-        email text NOT NULL UNIQUE,
-        full_name text NOT NULL,
-        password_hash text NOT NULL,
-        role text NOT NULL DEFAULT 'super_admin',
-        team_role_id uuid,
-        department text NOT NULL DEFAULT 'Platform Administration',
-        phone text NOT NULL DEFAULT '',
-        is_active boolean NOT NULL DEFAULT true,
-        failed_login_attempts integer NOT NULL DEFAULT 0,
-        locked_until timestamptz,
-        last_login_at timestamptz,
-        created_at timestamptz NOT NULL DEFAULT now(),
-        updated_at timestamptz NOT NULL DEFAULT now()
-      )
-    `);
-    await db.execute(sql`ALTER TABLE public.admin_users ADD COLUMN IF NOT EXISTS team_role_id uuid`);
-    await db.execute(sql`ALTER TABLE public.admin_users ADD COLUMN IF NOT EXISTS department text NOT NULL DEFAULT 'Platform Administration'`);
-    await db.execute(sql`ALTER TABLE public.admin_users ADD COLUMN IF NOT EXISTS phone text NOT NULL DEFAULT ''`);
-    await db.execute(sql`ALTER TABLE public.admin_users DROP CONSTRAINT IF EXISTS admin_users_role_check`);
+    const existingTables = new Set(
+      (tableRows.rows || []).map((r: any) => String(r.table_name || ''))
+    );
+
+    if (!existingTables.has('team_roles')) {
+      await runOptionalDdl(sql`
+        CREATE TABLE IF NOT EXISTS public.team_roles (
+          id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+          name text NOT NULL UNIQUE,
+          slug text NOT NULL UNIQUE,
+          description text NOT NULL DEFAULT '',
+          permissions jsonb NOT NULL DEFAULT '[]'::jsonb,
+          is_system boolean NOT NULL DEFAULT false,
+          is_active boolean NOT NULL DEFAULT true,
+          created_by_profile_id uuid,
+          created_at timestamptz NOT NULL DEFAULT now(),
+          updated_at timestamptz NOT NULL DEFAULT now()
+        )
+      `);
+    }
+
+    if (existingTables.has('profiles')) {
+      const profColsRes = await db.execute(sql`
+        SELECT column_name
+        FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'profiles'
+      `);
+      const profCols = new Set(
+        (profColsRes.rows || []).map((r: any) => String(r.column_name || ''))
+      );
+      if (!profCols.has('role')) {
+        await runOptionalDdl(sql`ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS role text NOT NULL DEFAULT 'user'`);
+      }
+      if (!profCols.has('team_role_id')) {
+        await runOptionalDdl(sql`ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS team_role_id uuid`);
+      }
+      if (!profCols.has('account_status')) {
+        await runOptionalDdl(sql`ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS account_status text NOT NULL DEFAULT 'active'`);
+      }
+      if (!profCols.has('department')) {
+        await runOptionalDdl(sql`ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS department text NOT NULL DEFAULT ''`);
+      }
+      if (!profCols.has('last_login_at')) {
+        await runOptionalDdl(sql`ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS last_login_at timestamptz`);
+      }
+    }
   } catch (err) {
     console.warn('ensureCoreAuthSchema warning:', err instanceof Error ? err.message : err);
   }
 }
 
 export async function runSeedIfEmpty(): Promise<void> {
-  // 0. Self-heal core RBAC / admin schema columns on live databases
+  // 0. Self-heal core Supabase RBAC columns on live databases
   await ensureCoreAuthSchema();
 
   // 1. Remove any legacy demo passengers, demo drivers, or demo rides

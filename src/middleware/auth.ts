@@ -1,30 +1,23 @@
 import type { NextFunction, Request, Response } from 'express';
-import { and, eq, gt, isNull } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
+import type { User as SupabaseUser } from '@supabase/supabase-js';
 import { db } from '../db/index.ts';
 import {
-  adminUsers,
   driverProfiles,
   passengerProfiles,
   profiles,
   teamRoles,
   userRoles,
-  userSessions,
-  users,
 } from '../db/schema.ts';
-import {
-  ADMIN_SESSION_COOKIE,
-  hashSecretToken,
-  parseCookies,
-  timingSafeHexEqual,
-  USER_SESSION_COOKIE,
-  verifySessionToken,
-} from '../lib/security.ts';
+import { verifySupabaseAccessToken } from '../lib/supabaseAdmin.ts';
 
 export interface AuthUserContext {
   uid: string;
   email: string;
   profileId: string;
   fullName: string;
+  role: string;
+  accountStatus: string;
   phone: string;
   dateOfBirth: string;
   address: string;
@@ -33,28 +26,6 @@ export interface AuthUserContext {
   roles: string[];
   driverProfileId: string | null;
   passengerProfileId: string | null;
-}
-
-export interface SessionUserRecord {
-  id: string;
-  email: string;
-  mobileNumber: string;
-  fullName: string;
-  dateOfBirth: string;
-  gender: string;
-  address: string;
-  state: string;
-  city: string;
-  pinCode: string;
-  emailVerified: boolean;
-  emailVerifiedAt: Date | null;
-  aadhaarStatus: string;
-  verificationMethod: string;
-  accountStatus: string;
-  suspensionReason: string;
-  profileId: string | null;
-  createdAt: Date;
-  updatedAt: Date;
 }
 
 export interface AdminUserRecord {
@@ -73,21 +44,9 @@ export interface AdminUserRecord {
 }
 
 export interface AuthRequest extends Request {
+  supabaseUser?: SupabaseUser;
   authUser?: AuthUserContext;
-  sessionUser?: SessionUserRecord;
-  sessionRecord?: {
-    id: string;
-    csrfTokenHash: string;
-    rememberMe: boolean;
-    expiresAt: Date;
-  };
   adminUser?: AdminUserRecord;
-  adminSessionRecord?: {
-    id: string;
-    csrfTokenHash: string;
-    expiresAt: Date;
-  };
-  authenticatedViaCookie?: boolean;
 }
 
 export const DEFAULT_OWNER_ADMIN_EMAIL = 'basam.abhishek9@gmail.com';
@@ -98,34 +57,128 @@ export function getConfiguredAdminEmail(): string {
 }
 
 export function isConfiguredAdminEmail(email: string): boolean {
-  const normalized = email.trim().toLowerCase();
+  const normalized = (email || '').trim().toLowerCase();
   const envAdmin = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
   if (envAdmin && normalized === envAdmin) return true;
   return normalized === DEFAULT_OWNER_ADMIN_EMAIL;
 }
 
-export async function resolveAdminPermissionsAndRole(adm: typeof adminUsers.$inferSelect): Promise<{
-  roleName: string;
-  permissions: string[];
-}> {
-  if (adm.role === 'super_admin') {
-    return { roleName: 'Super Administrator', permissions: ['all'] };
-  }
-  try {
-    const roleRow = adm.teamRoleId
-      ? (await db.select().from(teamRoles).where(eq(teamRoles.id, adm.teamRoleId)).limit(1))[0]
-      : (await db.select().from(teamRoles).where(eq(teamRoles.slug, adm.role)).limit(1))[0];
+export function getPgErrorInfo(err: unknown): { code: string; message: string } {
+  const e = err as { code?: unknown; message?: unknown; cause?: { code?: unknown; message?: unknown } } | null;
+  const code = String(e?.cause?.code ?? e?.code ?? '');
+  const message = String(e?.cause?.message ?? e?.message ?? '').toLowerCase();
+  return { code, message };
+}
 
-    if (!roleRow || !roleRow.isActive) {
-      return { roleName: adm.role, permissions: [] };
-    }
-    const perms = Array.isArray(roleRow.permissions)
-      ? roleRow.permissions.filter((p): p is string => typeof p === 'string')
-      : [];
-    return { roleName: roleRow.name, permissions: perms };
-  } catch {
-    return { roleName: adm.role, permissions: [] };
+export function isPgMissingColumnError(err: unknown): boolean {
+  const { code, message } = getPgErrorInfo(err);
+  return code === '42703' || (message.includes('column') && message.includes('does not exist'));
+}
+
+export function isPgMissingTableError(err: unknown): boolean {
+  const { code, message } = getPgErrorInfo(err);
+  return code === '42P01' || (message.includes('relation') && message.includes('does not exist'));
+}
+
+export function isPgTransientError(err: unknown): boolean {
+  const { code, message } = getPgErrorInfo(err);
+  return (
+    code === 'ECONNRESET' ||
+    code === 'ETIMEDOUT' ||
+    code === 'EPIPE' ||
+    code === '57P01' ||
+    code === '57P03' ||
+    code === '08001' ||
+    code === '08003' ||
+    code === '08006' ||
+    message.includes('connection terminated') ||
+    message.includes('econnreset') ||
+    message.includes('etimedout') ||
+    message.includes('socket') ||
+    message.includes('timeout exceeded when trying to connect')
+  );
+}
+
+export function isPgConnectivityFailure(err: unknown): boolean {
+  const { code, message } = getPgErrorInfo(err);
+  return (
+    isPgTransientError(err) ||
+    code === 'ECONNREFUSED' ||
+    code === 'ENOTFOUND' ||
+    code === '28P01' ||
+    code === '3D000' ||
+    message.includes('connect econnrefused') ||
+    message.includes('getaddrinfo')
+  );
+}
+
+export async function runDbWithTransientRetry<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    if (!isPgTransientError(err)) throw err;
+    return await fn();
   }
+}
+
+export async function resolveProfileAdminRecord(
+  profile: typeof profiles.$inferSelect
+): Promise<AdminUserRecord | null> {
+  if (profile.accountStatus !== 'active') return null;
+
+  const isOwnerEmail = isConfiguredAdminEmail(profile.email) && profile.emailVerified;
+  const roleLower = (profile.role || 'user').trim().toLowerCase();
+
+  if (roleLower === 'super_admin' || roleLower === 'admin' || isOwnerEmail) {
+    return {
+      id: profile.id,
+      email: profile.email,
+      fullName: profile.fullName,
+      role: 'super_admin',
+      roleName: 'Super Administrator',
+      teamRoleId: profile.teamRoleId || null,
+      permissions: ['all'],
+      department: profile.department || 'Executive Administration',
+      phone: profile.phone || '',
+      isActive: true,
+      lastLoginAt: profile.lastLoginAt || null,
+      createdAt: profile.createdAt,
+    };
+  }
+
+  try {
+    const roleRow = profile.teamRoleId
+      ? (await db.select().from(teamRoles).where(eq(teamRoles.id, profile.teamRoleId)).limit(1))[0]
+      : roleLower !== 'user' && roleLower !== 'passenger' && roleLower !== 'driver'
+      ? (await db.select().from(teamRoles).where(eq(teamRoles.slug, roleLower)).limit(1))[0]
+      : undefined;
+
+    if (roleRow && roleRow.isActive) {
+      const perms = Array.isArray(roleRow.permissions)
+        ? roleRow.permissions.filter((p): p is string => typeof p === 'string')
+        : [];
+      if (perms.length > 0) {
+        return {
+          id: profile.id,
+          email: profile.email,
+          fullName: profile.fullName,
+          role: roleRow.slug,
+          roleName: roleRow.name,
+          teamRoleId: roleRow.id,
+          permissions: perms,
+          department: profile.department || 'Operations',
+          phone: profile.phone || '',
+          isActive: true,
+          lastLoginAt: profile.lastLoginAt || null,
+          createdAt: profile.createdAt,
+        };
+      }
+    }
+  } catch {
+    // Ignore team_roles lookup failure on unprivileged users
+  }
+
+  return null;
 }
 
 export function adminHasPermission(admin: AdminUserRecord | undefined, permission: string): boolean {
@@ -137,7 +190,6 @@ export function adminHasPermission(admin: AdminUserRecord | undefined, permissio
 function inferAdminPermissionFromPath(pathStr: string): string {
   const p = pathStr.toLowerCase();
   if (p.startsWith('/api/admin/overview')) return 'dashboard';
-  if (p.startsWith('/api/admin/compliance')) return 'compliance_kyc';
   if (p.startsWith('/api/admin/team-roles') || p.startsWith('/api/admin/team-members')) return 'team_roles';
   if (p.startsWith('/api/admin/payment-settings')) return 'upi_settings';
   if (p.startsWith('/api/admin/settlements')) return 'payment_verification';
@@ -154,8 +206,90 @@ function inferAdminPermissionFromPath(pathStr: string): string {
   return 'all';
 }
 
+export async function syncOrCreateProfileForSupabaseUser(
+  supaUser: SupabaseUser
+): Promise<typeof profiles.$inferSelect> {
+  const supaId = supaUser.id;
+  const email = (supaUser.email || '').trim().toLowerCase();
+  const emailVerified = Boolean(supaUser.email_confirmed_at);
+  const metaFullName = String(supaUser.user_metadata?.full_name || '').trim();
+  const fallbackName = email ? email.split('@')[0] : 'RideMitra User';
+  const fullName = metaFullName.length >= 2 ? metaFullName.slice(0, 120) : fallbackName;
+  const metaCity = String(supaUser.user_metadata?.city || '').trim() || 'Hyderabad';
+  const metaPhone = String(supaUser.user_metadata?.phone || '').trim();
+
+  // 1. Lookup by primary UUID (auth.users.id) or uid
+  let [existing] = await db
+    .select()
+    .from(profiles)
+    .where(sql`${profiles.id} = ${supaId}::uuid OR ${profiles.uid} = ${supaId} OR ${profiles.uid} = ${'supabase-' + supaId}`)
+    .limit(1);
+
+  // 2. Fallback lookup by email if a legacy profile existed before Supabase migration
+  if (!existing && email) {
+    [existing] = await db
+      .select()
+      .from(profiles)
+      .where(sql`lower(${profiles.email}) = ${email}`)
+      .limit(1);
+  }
+
+  const isOwnerAdmin = Boolean(email && isConfiguredAdminEmail(email) && emailVerified);
+
+  if (existing) {
+    const nextUpdates: Partial<typeof profiles.$inferInsert> = {};
+    if (email && existing.email.toLowerCase() !== email) nextUpdates.email = email;
+    if (emailVerified && !existing.emailVerified) nextUpdates.emailVerified = true;
+    if (metaFullName.length >= 2 && existing.fullName !== metaFullName && existing.fullName === fallbackName) {
+      nextUpdates.fullName = metaFullName.slice(0, 120);
+    }
+    if (isOwnerAdmin && existing.role !== 'super_admin') {
+      nextUpdates.role = 'super_admin';
+    }
+    if (Object.keys(nextUpdates).length > 0) {
+      nextUpdates.updatedAt = new Date();
+      const [updated] = await db
+        .update(profiles)
+        .set(nextUpdates)
+        .where(eq(profiles.id, existing.id))
+        .returning();
+      return updated || existing;
+    }
+    return existing;
+  }
+
+  // Create fresh profile row linked to Supabase Auth user UUID.
+  // Never trust client metadata for `role` — assign 'user' (or trusted owner admin email only).
+  const initialRole = isOwnerAdmin ? 'super_admin' : 'user';
+  const [created] = await db
+    .insert(profiles)
+    .values({
+      id: supaId,
+      uid: supaId,
+      email: email || `${supaId}@users.local`,
+      fullName,
+      role: initialRole,
+      accountStatus: 'active',
+      phone: metaPhone,
+      city: metaCity,
+      emailVerified,
+      lastLoginAt: new Date(),
+    })
+    .onConflictDoUpdate({
+      target: profiles.uid,
+      set: {
+        email: email || `${supaId}@users.local`,
+        emailVerified,
+        updatedAt: new Date(),
+      },
+    })
+    .returning();
+
+  return created;
+}
+
 export async function loadAuthUserByProfileId(profileId: string): Promise<AuthUserContext | null> {
-  const [profile] = await db.select().from(profiles).where(eq(profiles.id, profileId));
+  const [profile] = await db.select().from(profiles).where(eq(profiles.id, profileId)).limit(1);
   if (!profile) return null;
 
   const [passengerProfile] = await db
@@ -179,6 +313,20 @@ export async function loadAuthUserByProfileId(profileId: string): Promise<AuthUs
     })
     .onConflictDoNothing();
 
+  if (
+    profile.role === 'super_admin' ||
+    profile.role === 'admin' ||
+    (isConfiguredAdminEmail(profile.email) && profile.emailVerified)
+  ) {
+    await db
+      .insert(userRoles)
+      .values({
+        profileId: profile.id,
+        role: 'super_admin',
+      })
+      .onConflictDoNothing();
+  }
+
   const roleRows = await db
     .select()
     .from(userRoles)
@@ -187,418 +335,104 @@ export async function loadAuthUserByProfileId(profileId: string): Promise<AuthUs
   const [driverProfile] = await db
     .select()
     .from(driverProfiles)
-    .where(eq(driverProfiles.profileId, profile.id));
+    .where(eq(driverProfiles.profileId, profile.id))
+    .limit(1);
+
+  const mergedRoles = Array.from(
+    new Set([
+      ...roleRows.map((r) => r.role),
+      ...(profile.role && profile.role !== 'user' ? [profile.role] : []),
+    ])
+  );
 
   return {
     uid: profile.uid,
     email: profile.email,
     profileId: profile.id,
     fullName: profile.fullName,
+    role: profile.role,
+    accountStatus: profile.accountStatus,
     phone: profile.phone || '',
     dateOfBirth: profile.dateOfBirth || '',
     address: profile.address || '',
     gender: profile.gender || '',
     city: profile.city || 'Hyderabad',
-    roles: roleRows.map((r) => r.role),
+    roles: mergedRoles,
     driverProfileId: driverProfile ? driverProfile.id : null,
     passengerProfileId: passengerProfile.id,
   };
 }
 
-async function buildAdminAuthContext(adm: AdminUserRecord): Promise<AuthUserContext> {
-  const [matchingProfile] = await db
-    .select()
-    .from(profiles)
-    .where(eq(profiles.email, adm.email))
-    .limit(1);
-
-  if (matchingProfile) {
-    const ctx = await loadAuthUserByProfileId(matchingProfile.id);
-    if (ctx) {
-      const mergedRoles = Array.from(
-        new Set([
-          ...ctx.roles,
-          ...(adm.role === 'super_admin' || adm.permissions.includes('all')
-            ? ['super_admin']
-            : [adm.role]),
-        ])
-      );
-      return { ...ctx, roles: mergedRoles };
-    }
+async function resolveBearerSupabaseUser(token: string): Promise<{
+  supaUser: SupabaseUser;
+  profile: typeof profiles.$inferSelect;
+  authUser: AuthUserContext;
+  adminUser: AdminUserRecord | null;
+} | { error: string; status: number }> {
+  const { user: supaUser, error } = await verifySupabaseAccessToken(token);
+  if (!supaUser) {
+    return { error: error || 'Authentication required. Please sign in.', status: 401 };
   }
 
-  return {
-    uid: `adm-${adm.id}`,
-    email: adm.email,
-    profileId: adm.id,
-    fullName: adm.fullName,
-    phone: adm.phone || '',
-    dateOfBirth: '',
-    address: '',
-    gender: '',
-    city: 'Hyderabad',
-    roles:
-      adm.role === 'super_admin' || adm.permissions.includes('all')
-        ? ['super_admin', 'passenger']
-        : [adm.role],
-    driverProfileId: null,
-    passengerProfileId: null,
-  };
-}
-
-async function resolveCookieUserSession(req: Request) {
-  const cookies = parseCookies(req.headers.cookie);
-  const rawToken = cookies[USER_SESSION_COOKIE];
-  if (!rawToken) return null;
-
-  const tokenHash = hashSecretToken(rawToken);
-  const now = new Date();
-  const [sess] = await db
-    .select()
-    .from(userSessions)
-    .where(
-      and(
-        eq(userSessions.sessionTokenHash, tokenHash),
-        eq(userSessions.sessionType, 'user'),
-        isNull(userSessions.revokedAt),
-        gt(userSessions.expiresAt, now)
-      )
-    )
-    .limit(1);
-
-  if (!sess || !sess.userId) return null;
-
-  const [usr] = await db.select().from(users).where(eq(users.id, sess.userId)).limit(1);
-  if (!usr) return null;
-
-  return { sess, usr };
-}
-
-async function resolveCookieAdminSession(req: Request) {
-  const cookies = parseCookies(req.headers.cookie);
-  const rawToken = cookies[ADMIN_SESSION_COOKIE];
-  if (!rawToken) return null;
-
-  const tokenHash = hashSecretToken(rawToken);
-  const now = new Date();
-  const [sess] = await db
-    .select()
-    .from(userSessions)
-    .where(
-      and(
-        eq(userSessions.sessionTokenHash, tokenHash),
-        eq(userSessions.sessionType, 'admin'),
-        isNull(userSessions.revokedAt),
-        gt(userSessions.expiresAt, now)
-      )
-    )
-    .limit(1);
-
-  if (!sess || !sess.adminUserId) return null;
-
-  const [adm] = await db
-    .select()
-    .from(adminUsers)
-    .where(eq(adminUsers.id, sess.adminUserId))
-    .limit(1);
-  if (!adm || !adm.isActive) return null;
-
-  const { roleName, permissions } = await resolveAdminPermissionsAndRole(adm);
-
-  const adminRecord: AdminUserRecord = {
-    id: adm.id,
-    email: adm.email,
-    fullName: adm.fullName,
-    role: adm.role,
-    roleName,
-    teamRoleId: adm.teamRoleId || null,
-    permissions,
-    department: adm.department || 'Platform Administration',
-    phone: adm.phone || '',
-    isActive: adm.isActive,
-    lastLoginAt: adm.lastLoginAt,
-    createdAt: adm.createdAt,
-  };
-
-  return { sess, adm: adminRecord };
-}
-
-async function resolveAuthToken(token: string): Promise<AuthUserContext | null> {
-  if (!token.startsWith('rm_tok_')) return null;
-  const payload = verifySessionToken(token);
-  if (!payload) return null;
-  return loadAuthUserByProfileId(payload.profileId);
-}
-
-/**
- * Verifies same-origin & double-submit CSRF token for cookie-authenticated mutations.
- */
-export const requireCsrfProtection = (
-  req: AuthRequest,
-  res: Response,
-  next: NextFunction
-) => {
-  if (['GET', 'HEAD', 'OPTIONS'].includes(req.method.toUpperCase())) {
-    return next();
-  }
-
-  // Only enforce cookie CSRF when request uses cookie-based session
-  if (!req.authenticatedViaCookie) {
-    return next();
-  }
-
-  const originHeader = req.headers.origin;
-  if (originHeader) {
-    try {
-      const originHost = new URL(String(originHeader)).host.toLowerCase();
-      const expectedHost = String(
-        req.headers['x-forwarded-host'] || req.headers.host || ''
-      )
-        .split(',')[0]
-        .trim()
-        .toLowerCase();
-      if (expectedHost && originHost !== expectedHost) {
-        return res.status(403).json({ error: 'Cross-site request blocked (Origin mismatch).' });
-      }
-    } catch {
-      return res.status(403).json({ error: 'Invalid request origin.' });
-    }
-  }
-
-  const csrfToken = String(req.headers['x-csrf-token'] || '').trim();
-  const expectedHash =
-    req.adminSessionRecord?.csrfTokenHash || req.sessionRecord?.csrfTokenHash || '';
-
-  if (!csrfToken || !expectedHash) {
-    return res.status(403).json({ error: 'Missing CSRF security token. Please refresh and try again.' });
-  }
-
-  const presentedHash = hashSecretToken(csrfToken);
-  if (!timingSafeHexEqual(presentedHash, expectedHash)) {
-    return res.status(403).json({ error: 'Invalid CSRF security token.' });
-  }
-
-  next();
-};
-
-export const requireUserSession = async (
-  req: AuthRequest,
-  res: Response,
-  next: NextFunction
-) => {
-  try {
-    const resolved = await resolveCookieUserSession(req);
-    if (!resolved) {
-      return res.status(401).json({ error: 'Authentication required. Please sign in.' });
-    }
-    if (resolved.usr.accountStatus === 'suspended') {
-      return res.status(403).json({
-        code: 'ACCOUNT_SUSPENDED',
-        error: 'Your account has been suspended. Please contact support.',
-      });
-    }
-
-    req.sessionUser = resolved.usr;
-    req.sessionRecord = {
-      id: resolved.sess.id,
-      csrfTokenHash: resolved.sess.csrfTokenHash,
-      rememberMe: resolved.sess.rememberMe,
-      expiresAt: resolved.sess.expiresAt,
+  const bannedUntilRaw = (supaUser as unknown as { banned_until?: string | null }).banned_until;
+  if (bannedUntilRaw && new Date(bannedUntilRaw).getTime() > Date.now()) {
+    return {
+      error: 'Your account has been suspended. Please contact support.',
+      status: 403,
     };
-    req.authenticatedViaCookie = true;
-
-    if (resolved.usr.profileId) {
-      const ctx = await loadAuthUserByProfileId(resolved.usr.profileId);
-      if (ctx) req.authUser = ctx;
-    }
-
-    // Touch last_seen_at asynchronously without blocking request
-    db.update(userSessions)
-      .set({ lastSeenAt: new Date() })
-      .where(eq(userSessions.id, resolved.sess.id))
-      .catch(() => {});
-
-    next();
-  } catch (err) {
-    console.error('Session verification error:', err);
-    return res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
   }
-};
 
-export const requireVerifiedUser = [
-  requireUserSession,
-  (req: AuthRequest, res: Response, next: NextFunction) => {
-    const usr = req.sessionUser;
-    if (!usr) {
-      return res.status(401).json({ error: 'Authentication required.' });
-    }
-    if (usr.aadhaarStatus !== 'VERIFIED') {
-      return res.status(403).json({
-        code: 'AADHAAR_VERIFICATION_REQUIRED',
-        aadhaarStatus: usr.aadhaarStatus,
-        redirectTo: 'aadhaar-verify',
-        error: 'Mandatory Aadhaar verification must be completed before accessing your dashboard.',
-      });
-    }
-    if (usr.accountStatus === 'suspended') {
-      return res.status(403).json({
-        code: 'ACCOUNT_SUSPENDED',
-        error: 'Your account has been suspended.',
-      });
-    }
-    next();
-  },
-];
-
-export const requireAdminSession = async (
-  req: AuthRequest,
-  res: Response,
-  next: NextFunction
-) => {
-  try {
-    const resolved = await resolveCookieAdminSession(req);
-    if (resolved) {
-      req.adminUser = resolved.adm;
-      req.adminSessionRecord = {
-        id: resolved.sess.id,
-        csrfTokenHash: resolved.sess.csrfTokenHash,
-        expiresAt: resolved.sess.expiresAt,
-      };
-      req.authenticatedViaCookie = true;
-      req.authUser = await buildAdminAuthContext(resolved.adm);
-      return next();
-    }
-
-    // Fallback for super_admin Bearer token sessions
-    const authHeader = req.headers.authorization;
-    if (authHeader?.startsWith('Bearer ')) {
-      const token = authHeader.slice('Bearer '.length).trim();
-      const ctx = await resolveAuthToken(token);
-      if (ctx && ctx.roles.includes('super_admin')) {
-        req.authUser = ctx;
-        req.adminUser = {
-          id: ctx.profileId,
-          email: ctx.email,
-          fullName: ctx.fullName,
-          role: 'super_admin',
-          roleName: 'Super Administrator',
-          teamRoleId: null,
-          permissions: ['all'],
-          department: 'Executive Administration',
-          phone: ctx.phone || '',
-          isActive: true,
-          lastLoginAt: null,
-          createdAt: new Date(),
-        };
-        return next();
-      }
-    }
-
-    return res.status(401).json({ error: 'Administrator authentication required.' });
-  } catch (err) {
-    console.error('Admin session verification error:', err);
-    return res.status(401).json({ error: 'Administrator session invalid or expired.' });
+  const profile = await runDbWithTransientRetry(() => syncOrCreateProfileForSupabaseUser(supaUser));
+  if (profile.accountStatus === 'suspended' || profile.accountStatus === 'deactivated') {
+    return {
+      error:
+        profile.accountStatus === 'suspended'
+          ? 'Your account has been suspended by an administrator.'
+          : 'Your account has been deactivated. Please contact support.',
+      status: 403,
+    };
   }
-};
 
-export const requireAdminPermission = (permission: string) => [
-  requireAdminSession,
-  requireCsrfProtection,
-  (req: AuthRequest, res: Response, next: NextFunction) => {
-    if (!adminHasPermission(req.adminUser, permission)) {
-      return res.status(403).json({
-        error: `Access denied. Your team role (${req.adminUser?.roleName || 'Staff'}) does not include the "${permission}" permission.`,
-      });
-    }
-    next();
-  },
-];
+  const authUser = await loadAuthUserByProfileId(profile.id);
+  if (!authUser) {
+    return { error: 'User profile could not be loaded.', status: 401 };
+  }
+
+  const adminUser = await resolveProfileAdminRecord(profile);
+  return { supaUser, profile, authUser, adminUser };
+}
+
+function extractBearerToken(req: Request): string {
+  const authHeader = req.headers.authorization || '';
+  if (!authHeader.startsWith('Bearer ')) return '';
+  return authHeader.slice('Bearer '.length).trim();
+}
 
 export const requireAuth = async (
   req: AuthRequest,
   res: Response,
   next: NextFunction
 ) => {
-  const isAdminPath = req.originalUrl.startsWith('/api/admin') || req.query.role === 'admin';
-
-  // When calling admin routes with an active admin cookie session, prefer admin cookie first
-  if (isAdminPath) {
-    try {
-      const resolvedAdmin = await resolveCookieAdminSession(req);
-      if (resolvedAdmin) {
-        req.adminUser = resolvedAdmin.adm;
-        req.adminSessionRecord = {
-          id: resolvedAdmin.sess.id,
-          csrfTokenHash: resolvedAdmin.sess.csrfTokenHash,
-          expiresAt: resolvedAdmin.sess.expiresAt,
-        };
-        req.authenticatedViaCookie = true;
-        req.authUser = await buildAdminAuthContext(resolvedAdmin.adm);
-        return next();
-      }
-    } catch {
-      // Fall through to Bearer / user cookie
-    }
-  }
-
-  const authHeader = req.headers.authorization;
-  if (authHeader?.startsWith('Bearer ')) {
-    const token = authHeader.slice('Bearer '.length).trim();
-    if (token) {
-      try {
-        const authUser = await resolveAuthToken(token);
-        if (authUser) {
-          req.authUser = authUser;
-          return next();
-        }
-      } catch {
-        // Fall through to cookie check
-      }
-    }
+  const token = extractBearerToken(req);
+  if (!token) {
+    return res.status(401).json({ error: 'Authentication required. Please sign in.' });
   }
 
   try {
-    const resolved = await resolveCookieUserSession(req);
-    if (resolved && resolved.usr.profileId && resolved.usr.accountStatus !== 'suspended') {
-      const authUser = await loadAuthUserByProfileId(resolved.usr.profileId);
-      if (authUser) {
-        req.authUser = authUser;
-        req.sessionUser = resolved.usr;
-        req.sessionRecord = {
-          id: resolved.sess.id,
-          csrfTokenHash: resolved.sess.csrfTokenHash,
-          rememberMe: resolved.sess.rememberMe,
-          expiresAt: resolved.sess.expiresAt,
-        };
-        req.authenticatedViaCookie = true;
-        return next();
-      }
+    const resolved = await resolveBearerSupabaseUser(token);
+    if ('error' in resolved) {
+      return res.status(resolved.status).json({ error: resolved.error });
     }
+    req.supabaseUser = resolved.supaUser;
+    req.authUser = resolved.authUser;
+    if (resolved.adminUser) {
+      req.adminUser = resolved.adminUser;
+    }
+    next();
   } catch (err) {
-    console.error('Auth verification failed:', err);
+    console.error('Supabase auth verification error:', err);
+    return res.status(401).json({ error: 'Invalid or expired session. Please sign in again.' });
   }
-
-  // Allow admin session cookie on any authenticated route across the entire app
-  if (!isAdminPath) {
-    try {
-      const resolvedAdmin = await resolveCookieAdminSession(req);
-      if (resolvedAdmin) {
-        req.adminUser = resolvedAdmin.adm;
-        req.adminSessionRecord = {
-          id: resolvedAdmin.sess.id,
-          csrfTokenHash: resolvedAdmin.sess.csrfTokenHash,
-          expiresAt: resolvedAdmin.sess.expiresAt,
-        };
-        req.authenticatedViaCookie = true;
-        req.authUser = await buildAdminAuthContext(resolvedAdmin.adm);
-        return next();
-      }
-    } catch {
-      // Ignore
-    }
-  }
-
-  return res.status(401).json({ error: 'Authentication required. Please sign in.' });
 };
 
 export const optionalAuth = async (
@@ -606,66 +440,76 @@ export const optionalAuth = async (
   _res: Response,
   next: NextFunction
 ) => {
-  const authHeader = req.headers.authorization;
-  if (authHeader?.startsWith('Bearer ')) {
-    const token = authHeader.slice('Bearer '.length).trim();
-    if (token) {
-      try {
-        const authUser = await resolveAuthToken(token);
-        if (authUser) {
-          req.authUser = authUser;
-          return next();
-        }
-      } catch {
-        // Ignore invalid optional token
-      }
-    }
-  }
+  const token = extractBearerToken(req);
+  if (!token) return next();
+
   try {
-    const resolved = await resolveCookieUserSession(req);
-    if (resolved && resolved.usr.profileId && resolved.usr.accountStatus !== 'suspended') {
-      const authUser = await loadAuthUserByProfileId(resolved.usr.profileId);
-      if (authUser) {
-        req.authUser = authUser;
-        req.sessionUser = resolved.usr;
+    const resolved = await resolveBearerSupabaseUser(token);
+    if (!('error' in resolved)) {
+      req.supabaseUser = resolved.supaUser;
+      req.authUser = resolved.authUser;
+      if (resolved.adminUser) {
+        req.adminUser = resolved.adminUser;
       }
     }
   } catch {
-    // Ignore optional cookie errors
-  }
-  if (!req.authUser) {
-    try {
-      const resolvedAdmin = await resolveCookieAdminSession(req);
-      if (resolvedAdmin) {
-        req.adminUser = resolvedAdmin.adm;
-        req.authUser = await buildAdminAuthContext(resolvedAdmin.adm);
-      }
-    } catch {
-      // Ignore optional admin cookie errors
-    }
+    // Ignore optional auth failures
   }
   next();
 };
 
+export const requireAdminSession = [
+  requireAuth,
+  (req: AuthRequest, res: Response, next: NextFunction) => {
+    if (!req.adminUser || !req.adminUser.isActive) {
+      return res.status(403).json({
+        error: 'Administrator privileges required. Normal users cannot access admin resources.',
+      });
+    }
+    next();
+  },
+];
+
+export const requireAdminPermission = (permission: string) => [
+  requireAuth,
+  (req: AuthRequest, res: Response, next: NextFunction) => {
+    if (!req.adminUser || !req.adminUser.isActive) {
+      return res.status(403).json({
+        error: 'Administrator privileges required.',
+      });
+    }
+    if (!adminHasPermission(req.adminUser, permission)) {
+      return res.status(403).json({
+        error: `Access denied. Your team role (${req.adminUser.roleName}) does not include the "${permission}" permission.`,
+      });
+    }
+    next();
+  },
+];
+
 export const requireRole = (role: 'super_admin' | 'driver' | 'passenger') => {
   return (req: AuthRequest, res: Response, next: NextFunction) => {
-    if (!req.authUser && !req.adminUser) {
+    if (!req.authUser) {
       return res.status(401).json({ error: 'Authentication required.' });
     }
-    if (role === 'super_admin' && req.adminUser) {
+    if (role === 'super_admin') {
+      if (!req.adminUser || !req.adminUser.isActive) {
+        return res.status(403).json({
+          error: 'Access denied. Administrator permissions required.',
+        });
+      }
       const neededPerm = inferAdminPermissionFromPath(req.originalUrl || req.path || '');
       if (!adminHasPermission(req.adminUser, neededPerm)) {
         return res.status(403).json({
           error: `Access denied. Your team role (${req.adminUser.roleName}) lacks permission for this module.`,
         });
       }
-      return requireCsrfProtection(req, res, next);
+      return next();
     }
-    if (!req.authUser || !req.authUser.roles.includes(role)) {
-      return res.status(403).json({ error: `Access denied. ${role.replace('_', ' ')} permission required.` });
-    }
-    if (role === 'super_admin' && req.authenticatedViaCookie) {
-      return requireCsrfProtection(req, res, next);
+    if (!req.authUser.roles.includes(role)) {
+      return res.status(403).json({
+        error: `Access denied. ${role.replace('_', ' ')} permission required.`,
+      });
     }
     next();
   };
