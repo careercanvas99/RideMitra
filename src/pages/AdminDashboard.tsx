@@ -30,9 +30,10 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { calculateTripCommission, CommissionType, formatINR } from '../lib/commission';
-import { AppPage, TripwisePaymentsResponse } from '../types/ridemitra';
-import { TripwisePaymentsView, formatPayuStatusLabel } from '../components/TripwisePaymentsView';
+import { AppPage, DriverPayoutItem, TripwisePaymentsResponse } from '../types/ridemitra';
+import { TripwisePaymentsView, formatCashfreeStatusLabel } from '../components/TripwisePaymentsView';
 import { TeamRolesPanel } from '../components/TeamRolesPanel';
+import { LocationInput } from '../components/LocationInput';
 
 export type AdminTab =
   | 'dashboard'
@@ -183,9 +184,22 @@ export function AdminDashboard({
   const [reviews, setReviews] = useState<any[]>([]);
   const [tickets, setTickets] = useState<any[]>([]);
   const [auditLogs, setAuditLogs] = useState<any[]>([]);
+  const [driverPayouts, setDriverPayouts] = useState<DriverPayoutItem[]>([]);
+  const [gatewayConfig, setGatewayConfig] = useState<{
+    provider: string;
+    configured: boolean;
+    environment: string;
+    apiVersion: string;
+    appIdMasked: string;
+    secretKeyMasked: string;
+    isActive: boolean;
+    source: string;
+  } | null>(null);
+  const [runningEod, setRunningEod] = useState(false);
+  const [releasingPayoutId, setReleasingPayoutId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
-  // Filters for Tripwise PayU Payments
+  // Filters for Tripwise Cashfree Payments
   const [tripwiseSearch, setTripwiseSearch] = useState('');
   const [tripwiseStatusFilter, setTripwiseStatusFilter] = useState('all');
 
@@ -357,7 +371,7 @@ export function AdminDashboard({
       const safeFetch = (allowed: boolean, url: string) =>
         allowed ? authFetch(url) : Promise.resolve(null);
 
-      const [ovRes, cmRes, twRes, paySetRes, uRes, rRes, bRes, cRes, revRes, tRes, aRes, emRes] =
+      const [ovRes, cmRes, twRes, paySetRes, uRes, rRes, bRes, cRes, revRes, tRes, aRes, emRes, txRes, gwRes] =
         await Promise.all([
           safeFetch(hasPerm('dashboard'), `/api/admin/overview?scope=${scope}`),
           safeFetch(
@@ -374,6 +388,8 @@ export function AdminDashboard({
           safeFetch(hasPerm('tickets'), '/api/admin/support-tickets'),
           safeFetch(hasPerm('audit'), '/api/admin/audit-logs'),
           safeFetch(hasPerm('notifications') || hasPerm('settings'), '/api/admin/email-status'),
+          safeFetch(hasPerm('commissions') || hasPerm('reports'), '/api/admin/transactions'),
+          safeFetch(hasPerm('upi_settings') || hasPerm('settings'), '/api/admin/gateway-config'),
         ]);
 
       if (ovRes?.ok) setOverview(await ovRes.json());
@@ -403,6 +419,14 @@ export function AdminDashboard({
       if (tRes?.ok) setTickets((await tRes.json()).tickets || []);
       if (aRes?.ok) setAuditLogs((await aRes.json()).logs || []);
       if (emRes?.ok) setEmailStatus(await emRes.json());
+      if (txRes?.ok) {
+        const txJson = await txRes.json();
+        setDriverPayouts(Array.isArray(txJson.payouts) ? txJson.payouts : []);
+      }
+      if (gwRes?.ok) {
+        const gwJson = await gwRes.json();
+        setGatewayConfig(gwJson.config || null);
+      }
     } catch (err) {
       console.error('Admin load error:', err);
     } finally {
@@ -465,7 +489,7 @@ export function AdminDashboard({
     { id: 'team-roles', label: 'Team Roles & Staff', group: 'Compliance & Access', permission: 'team_roles', icon: KeyRound },
     { id: 'drivers', label: 'Drivers & Verification', group: 'Operations', permission: 'drivers', icon: UserCheck },
     { id: 'rides', label: 'Ride Management', group: 'Operations', permission: 'rides', icon: Car },
-    { id: 'bookings', label: 'Bookings & PayU', group: 'Operations', permission: 'bookings', icon: ClipboardList },
+    { id: 'bookings', label: 'Bookings & Cashfree', group: 'Operations', permission: 'bookings', icon: ClipboardList },
     { id: 'passengers', label: 'Passengers', group: 'Operations', permission: 'passengers', icon: Users },
     { id: 'tripwise-payments', label: 'Tripwise Payments', group: 'Finance', permission: 'tripwise_payments', icon: IndianRupee },
     {
@@ -627,6 +651,53 @@ export function AdminDashboard({
     a.remove();
     URL.revokeObjectURL(url);
     showToast('Excel-ready CSV report downloaded.', 'success');
+  };
+
+  const handleReleaseDriverPayout = async (payoutId: string) => {
+    setReleasingPayoutId(payoutId);
+    try {
+      const res = await authFetch(`/api/admin/driver-payouts/${payoutId}/release`, {
+        method: 'POST',
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(d.error || 'Unable to release payout to bank account.', 'error');
+        return;
+      }
+      showToast('Driver bank payout released successfully.', 'success');
+      await loadAll();
+    } catch {
+      showToast('Network error releasing driver payout.', 'error');
+    } finally {
+      setReleasingPayoutId(null);
+    }
+  };
+
+  const handleRunEodSweep = async () => {
+    setRunningEod(true);
+    try {
+      const res = await authFetch('/api/admin/driver-payouts/run-eod', {
+        method: 'POST',
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(d.error || 'EOD sweep failed.', 'error');
+        return;
+      }
+      const released = d.summary?.released ?? 0;
+      const missingBank = d.summary?.bankDetailsMissing ?? 0;
+      showToast(
+        `End-of-Day Sweep complete: ${released} payout(s) released${
+          missingBank > 0 ? ` · ${missingBank} awaiting driver bank details` : ''
+        }.`,
+        'success'
+      );
+      await loadAll();
+    } catch {
+      showToast('Network error running End-of-Day sweep.', 'error');
+    } finally {
+      setRunningEod(false);
+    }
   };
 
   const handleVerifyDriver = async (driverProfileId: string, status: 'verified' | 'rejected') => {
@@ -1104,9 +1175,9 @@ export function AdminDashboard({
       pickupStop: b.pickupStop || '',
       dropoffStop: b.dropoffStop || '',
       seatsBooked: b.seatsBooked || 1,
-      paymentMethod: b.paymentMethod || 'payu',
+      paymentMethod: b.paymentMethod || 'cashfree',
       bookingStatus: b.bookingStatus || 'requested',
-      paymentStatus: b.paymentStatus || 'payu_pending',
+      paymentStatus: b.paymentStatus || 'pending_trip_start',
       cancellationReason: b.cancellationReason || '',
     });
   };
@@ -1427,7 +1498,7 @@ export function AdminDashboard({
                 </span>
               </div>
               <p className="text-xs text-slate-500 mt-0.5">
-                Full Application Control · Supabase Auth Governance, Team Roles, Rides, Bookings, PayU Payments &amp; Audit · INR (₹)
+                Full Application Control · Supabase Auth Governance, Team Roles, Rides, Bookings, Cashfree Payments &amp; Audit · INR (₹)
               </p>
             </div>
           </div>
@@ -1560,7 +1631,7 @@ export function AdminDashboard({
           </div>
         )}
 
-        {/* TAB: TRIPWISE PAYU PAYMENTS */}
+        {/* TAB: TRIPWISE CASHFREE PAYMENTS */}
         {effectiveActiveTab === 'tripwise-payments' && (
           <TripwisePaymentsView
             role="admin"
@@ -1830,7 +1901,7 @@ export function AdminDashboard({
                     { label: 'Generated', val: formatINR(commMgmt.summary.totalGeneratedPaise), mono: true },
                     { label: 'Collected', val: formatINR(commMgmt.summary.totalCollectedPaise), mono: true },
                     { label: 'Pending Dues', val: formatINR(commMgmt.summary.totalPendingPaise), mono: true },
-                    { label: 'PayU Paid Rides', val: commMgmt.summary.cashPaidRidesCount },
+                    { label: 'Cashfree Paid Rides', val: commMgmt.summary.cashPaidRidesCount },
                     { label: 'Verify Queue', val: commMgmt.summary.pendingVerificationCount },
                     { label: 'Active Drivers', val: commMgmt.summary.activeDriversCount },
                     { label: 'With Pending Dues', val: commMgmt.summary.pendingCommissionDriversCount },
@@ -1929,6 +2000,104 @@ export function AdminDashboard({
                 </table>
               </div>
             )}
+
+            {/* Driver Bank Payouts & End-of-Day Settlement Queue */}
+            <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3 overflow-x-auto">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-bold text-[#14213D]">
+                    Driver Bank Payouts &amp; End-of-Day Settlement ({driverPayouts.length})
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    90% net driver payouts are released upon trip completion or automatically swept at End of Day (11:59 PM IST).
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={runningEod}
+                  onClick={handleRunEodSweep}
+                  className="px-4 py-2 rounded-xl bg-[#20A66A] hover:bg-[#198e59] disabled:opacity-60 text-white text-xs font-bold cursor-pointer"
+                >
+                  {runningEod ? 'Running EOD Sweep...' : 'Run End-of-Day Bank Payout Sweep'}
+                </button>
+              </div>
+              {driverPayouts.length === 0 ? (
+                <p className="text-xs text-slate-500">No driver payout records yet.</p>
+              ) : (
+                <table className="w-full text-xs text-left">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-slate-500">
+                      <th className="py-2 pr-4">Driver &amp; Corridor</th>
+                      <th className="py-2 pr-4">Bank Account / IFSC</th>
+                      <th className="py-2 pr-4 text-right">Gross Bill</th>
+                      <th className="py-2 pr-4 text-right">10% Fee</th>
+                      <th className="py-2 pr-4 text-right">90% Payout</th>
+                      <th className="py-2 pr-4">Payout Status</th>
+                      <th className="py-2 pr-4">Ref / Due Time</th>
+                      <th className="py-2 text-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {driverPayouts.map((dp) => (
+                      <tr key={dp.id}>
+                        <td className="py-2.5 pr-4">
+                          <div className="font-semibold text-[#14213D]">{dp.driverName || 'Driver'}</div>
+                          <div className="text-[11px] text-slate-500">
+                            {dp.originCity || ''} → {dp.destinationCity || ''}
+                          </div>
+                        </td>
+                        <td className="py-2.5 pr-4 font-mono text-[11px]">
+                          <div>{dp.bankAccountMasked || 'Not Linked'}</div>
+                          <div className="text-slate-500">{dp.bankIfscCode || '—'}</div>
+                        </td>
+                        <td className="py-2.5 pr-4 text-right font-mono tabular-nums">
+                          {formatINR(dp.grossPaise)}
+                        </td>
+                        <td className="py-2.5 pr-4 text-right font-mono tabular-nums text-slate-600">
+                          {formatINR(dp.commissionDeductedPaise)}
+                        </td>
+                        <td className="py-2.5 pr-4 text-right font-mono tabular-nums font-bold text-[#20A66A]">
+                          {formatINR(dp.netPayoutPaise)}
+                        </td>
+                        <td className="py-2.5 pr-4 font-semibold capitalize">
+                          <span
+                            className={
+                              dp.payoutStatus === 'released'
+                                ? 'text-[#20A66A]'
+                                : dp.payoutStatus === 'bank_details_required'
+                                ? 'text-red-700'
+                                : 'text-amber-700'
+                            }
+                          >
+                            {dp.payoutStatus.replace(/_/g, ' ')}
+                          </span>
+                        </td>
+                        <td className="py-2.5 pr-4 font-mono text-[11px] text-slate-500">
+                          <div>{dp.upiOrBankRef || '—'}</div>
+                          {dp.payoutDueAt && !dp.settledAt && (
+                            <div>
+                              EOD {new Date(dp.payoutDueAt).toLocaleDateString('en-IN')}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-2.5 text-right">
+                          {dp.payoutStatus !== 'released' && (
+                            <button
+                              type="button"
+                              disabled={releasingPayoutId === dp.id}
+                              onClick={() => handleReleaseDriverPayout(dp.id)}
+                              className="px-2.5 py-1 rounded-lg bg-[#14213D] text-white font-semibold cursor-pointer disabled:opacity-60"
+                            >
+                              {releasingPayoutId === dp.id ? 'Releasing...' : 'Release Now'}
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
 
             {/* Detailed Per-Ride Commission Ledger */}
             {commMgmt && (
@@ -2374,6 +2543,52 @@ export function AdminDashboard({
               <div className="font-mono font-bold text-sm text-[#14213D]">{upiId}</div>
               <div className="text-xs text-slate-500">{accountHolderName}</div>
             </div>
+
+            {gatewayConfig && (
+              <div className="lg:col-span-12 bg-white rounded-2xl border border-slate-200 p-6 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-bold text-[#14213D]">
+                      Cashfree Payment Gateway Configuration (Active)
+                    </h3>
+                    <p className="text-xs text-slate-500">
+                      Production credentials stored securely in Supabase PostgreSQL (secret key masked).
+                    </p>
+                  </div>
+                  <span
+                    className={`px-3 py-1 rounded-lg text-xs font-bold border ${
+                      gatewayConfig.configured
+                        ? 'bg-emerald-50 border-emerald-200 text-[#0B7A53]'
+                        : 'bg-amber-50 border-amber-200 text-amber-800'
+                    }`}
+                  >
+                    {gatewayConfig.configured ? 'Cashfree PG Active' : 'Not Configured'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs">
+                  <div className="rounded-xl bg-[#F8FAFC] border border-slate-200 p-3">
+                    <div className="text-slate-500">Environment</div>
+                    <div className="font-bold uppercase text-[#14213D] mt-0.5">{gatewayConfig.environment}</div>
+                  </div>
+                  <div className="rounded-xl bg-[#F8FAFC] border border-slate-200 p-3">
+                    <div className="text-slate-500">API Version</div>
+                    <div className="font-mono font-bold text-[#14213D] mt-0.5">{gatewayConfig.apiVersion}</div>
+                  </div>
+                  <div className="rounded-xl bg-[#F8FAFC] border border-slate-200 p-3">
+                    <div className="text-slate-500">App ID (Masked)</div>
+                    <div className="font-mono font-bold text-[#14213D] mt-0.5">{gatewayConfig.appIdMasked || '—'}</div>
+                  </div>
+                  <div className="rounded-xl bg-[#F8FAFC] border border-slate-200 p-3">
+                    <div className="text-slate-500">Secret Key (Masked)</div>
+                    <div className="font-mono font-bold text-[#14213D] mt-0.5">{gatewayConfig.secretKeyMasked || '—'}</div>
+                  </div>
+                  <div className="rounded-xl bg-[#F8FAFC] border border-slate-200 p-3">
+                    <div className="text-slate-500">Config Source</div>
+                    <div className="font-semibold capitalize text-[#20A66A] mt-0.5">{gatewayConfig.source}</div>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -2658,14 +2873,14 @@ export function AdminDashboard({
           </div>
         )}
 
-        {/* TAB: BOOKINGS & PAYU PAYMENTS */}
+        {/* TAB: BOOKINGS & CASHFREE PAYMENTS */}
         {(effectiveActiveTab === 'bookings' || effectiveActiveTab === 'reports') && (
           <div className="space-y-6">
             {effectiveActiveTab === 'reports' && commMgmt && (
               <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3 overflow-x-auto">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="text-sm font-bold text-[#14213D]">
-                    PayU &amp; Trip Payment Records ({commMgmt.cashRides.length})
+                    Cashfree &amp; Trip Payment Records ({commMgmt.cashRides.length})
                   </h3>
                   <button
                     type="button"
@@ -2703,7 +2918,7 @@ export function AdminDashboard({
                           {formatINR(cr.adminCommissionPaise)}
                         </td>
                         <td className="py-2.5 capitalize font-semibold">
-                          {formatPayuStatusLabel(cr.paymentStatus)} ({cr.bookingStatus})
+                          {formatCashfreeStatusLabel(cr.paymentStatus)} ({cr.bookingStatus})
                         </td>
                       </tr>
                     ))}
@@ -2774,7 +2989,7 @@ export function AdminDashboard({
                         </td>
                         <td className="py-2.5 pr-4 text-right font-mono tabular-nums">{formatINR(b.driverNetPaise)}</td>
                         <td className="py-2.5 pr-4 capitalize">
-                          <span className="font-semibold">{b.bookingStatus}</span> · {formatPayuStatusLabel(b.paymentStatus || '')}
+                          <span className="font-semibold">{b.bookingStatus}</span> · {formatCashfreeStatusLabel(b.paymentStatus || '')}
                         </td>
                         <td className="py-2.5 text-right space-x-1.5 whitespace-nowrap">
                           <button
@@ -3239,7 +3454,7 @@ export function AdminDashboard({
               <div className="rounded-xl bg-slate-50 border border-slate-200 p-3.5 text-xs text-slate-600 space-y-1.5">
                 <div className="font-semibold text-[#14213D]">Automated Email Triggers Active:</div>
                 <ul className="list-disc pl-4 space-y-1">
-                  <li>Rider Trip Details &amp; PayU Receipt on Booking / Confirmation / Cancellation</li>
+                  <li>Rider Trip Details &amp; Cashfree Receipt on Booking / Confirmation / Cancellation</li>
                   <li>Driver Offer-a-Ride Confirmation &amp; Booking Alerts</li>
                   <li>Welcome &amp; Security Password Reset Emails</li>
                 </ul>
@@ -3307,11 +3522,11 @@ export function AdminDashboard({
               </div>
               <div className="py-3 flex justify-between">
                 <span className="text-slate-600">Payment Gateway Mode</span>
-                <span className="font-semibold text-[#20A66A]">PayU Payment Gateway (OAuth2 + OneAPI)</span>
+                <span className="font-semibold text-[#20A66A]">Cashfree Payment Gateway (v2023-08-01)</span>
               </div>
               <div className="py-3 flex justify-between">
-                <span className="text-slate-600">Driver Commission Settlement</span>
-                <span className="font-semibold text-[#20A66A]">Instant PayU PG Settlement (or Admin Review Fallback)</span>
+                <span className="text-slate-600">Driver Payout &amp; Commission Settlement</span>
+                <span className="font-semibold text-[#20A66A]">10% per-person fee · 90% Driver Bank Release + EOD Sweep</span>
               </div>
               <div className="py-3 flex justify-between">
                 <span className="text-slate-600">PostgreSQL Overbooking &amp; Settlement Lock</span>
@@ -3734,12 +3949,13 @@ export function AdminDashboard({
                 />
               </div>
               <div>
-                <label className="block font-semibold text-slate-600 mb-1">City</label>
-                <input
-                  type="text"
+                <LocationInput
+                  compact
+                  label="City"
+                  placeholder="Select city in India"
                   value={editUserModal.city}
-                  onChange={(e) => setEditUserModal({ ...editUserModal, city: e.target.value })}
-                  className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm"
+                  onChange={(val) => setEditUserModal({ ...editUserModal, city: val })}
+                  onSelectLocation={(loc) => setEditUserModal({ ...editUserModal, city: loc.city })}
                 />
               </div>
               <div>
@@ -3956,12 +4172,13 @@ export function AdminDashboard({
                 />
               </div>
               <div>
-                <label className="block font-semibold text-slate-600 mb-1">City</label>
-                <input
-                  type="text"
+                <LocationInput
+                  compact
+                  label="City"
+                  placeholder="Select city in India"
                   value={editDriverModal.city}
-                  onChange={(e) => setEditDriverModal({ ...editDriverModal, city: e.target.value })}
-                  className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm"
+                  onChange={(val) => setEditDriverModal({ ...editDriverModal, city: val })}
+                  onSelectLocation={(loc) => setEditDriverModal({ ...editDriverModal, city: loc.city })}
                 />
               </div>
               <div>
@@ -4182,23 +4399,37 @@ export function AdminDashboard({
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
               <div>
-                <label className="block font-semibold text-slate-600 mb-1">Origin City *</label>
-                <input
-                  type="text"
+                <LocationInput
+                  compact
                   required
+                  label="Origin City *"
+                  placeholder="Select origin city"
                   value={editRideModal.originCity}
-                  onChange={(e) => setEditRideModal({ ...editRideModal, originCity: e.target.value })}
-                  className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm"
+                  onChange={(val) => setEditRideModal({ ...editRideModal, originCity: val })}
+                  onSelectLocation={(loc) =>
+                    setEditRideModal({
+                      ...editRideModal,
+                      originCity: loc.city,
+                      originAddress: loc.address || editRideModal.originAddress,
+                    })
+                  }
                 />
               </div>
               <div>
-                <label className="block font-semibold text-slate-600 mb-1">Destination City *</label>
-                <input
-                  type="text"
+                <LocationInput
+                  compact
                   required
+                  label="Destination City *"
+                  placeholder="Select destination city"
                   value={editRideModal.destinationCity}
-                  onChange={(e) => setEditRideModal({ ...editRideModal, destinationCity: e.target.value })}
-                  className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm"
+                  onChange={(val) => setEditRideModal({ ...editRideModal, destinationCity: val })}
+                  onSelectLocation={(loc) =>
+                    setEditRideModal({
+                      ...editRideModal,
+                      destinationCity: loc.city,
+                      destinationAddress: loc.address || editRideModal.destinationAddress,
+                    })
+                  }
                 />
               </div>
               <div>
@@ -4475,8 +4706,7 @@ export function AdminDashboard({
                   onChange={(e) => setEditBookingModal({ ...editBookingModal, paymentMethod: e.target.value })}
                   className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-sm"
                 >
-                  <option value="payu">PayU PG</option>
-                  <option value="paytm">Legacy Paytm PG</option>
+                  <option value="cashfree">Cashfree PG</option>
                   <option value="cash">Cash</option>
                   <option value="upi">Direct UPI</option>
                 </select>
@@ -4503,10 +4733,9 @@ export function AdminDashboard({
                   onChange={(e) => setEditBookingModal({ ...editBookingModal, paymentStatus: e.target.value })}
                   className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-sm"
                 >
-                  <option value="payu_pending">PayU PG Pending</option>
-                  <option value="payu_paid">PayU PG Paid</option>
-                  <option value="paytm_pending">Legacy Paytm PG Pending</option>
-                  <option value="paytm_paid">Legacy Paytm PG Paid</option>
+                  <option value="pending_trip_start">Pay After Trip Starts</option>
+                  <option value="cashfree_pending">Cashfree PG Pending</option>
+                  <option value="cashfree_paid">Cashfree PG Paid</option>
                   <option value="cash_pending">Cash Pending</option>
                   <option value="cash_collected">Cash Collected</option>
                   <option value="upi_pending">UPI Pending</option>

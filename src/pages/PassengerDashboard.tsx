@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   Bell,
   CheckCircle2,
+  Clock,
   CreditCard,
   LifeBuoy,
   Phone,
@@ -12,9 +13,17 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { formatINR } from '../lib/commission';
-import { AppPage, PayuDetails, TripwisePaymentsResponse } from '../types/ridemitra';
-import { PayUCheckoutModal, PayUInitPayload, PayUReceiptModal } from '../components/PaytmCheckoutModal';
-import { formatPayuStatusLabel, TripwisePaymentsView } from '../components/TripwisePaymentsView';
+import { AppPage, CashfreeDetails, TripwisePaymentsResponse } from '../types/ridemitra';
+import {
+  CashfreeCheckoutModal,
+  CashfreeInitPayload,
+  CashfreeReceiptModal,
+} from '../components/CashfreeCheckoutModal';
+import {
+  formatCashfreeStatusLabel,
+  TripwisePaymentsView,
+} from '../components/TripwisePaymentsView';
+import { LocationInput } from '../components/LocationInput';
 
 interface PassengerBookingItem {
   id: string;
@@ -53,22 +62,25 @@ interface PassengerBookingItem {
     paymentMethod: string;
     status: string;
     collectedByDriver: boolean;
-    rawPayload?: Partial<PayuDetails> | null;
+    rawPayload?: Partial<CashfreeDetails> | null;
   } | null;
 }
 
 export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage) => void }) {
-  const { profile, roles, notifications, authFetch, refreshProfile, updateUserProfile, showToast } = useAuth();
+  const { profile, roles, notifications, authFetch, refreshProfile, updateUserProfile, showToast } =
+    useAuth();
   const [bookings, setBookings] = useState<PassengerBookingItem[]>([]);
   const [tripwiseData, setTripwiseData] = useState<TripwisePaymentsResponse | null>(null);
   const [paySearch, setPaySearch] = useState('');
   const [payStatusFilter, setPayStatusFilter] = useState('all');
   const [loading, setLoading] = useState(true);
-  const [tab, setTab] = useState<'upcoming' | 'payments' | 'history' | 'profile' | 'support'>('upcoming');
+  const [tab, setTab] = useState<'upcoming' | 'payments' | 'history' | 'profile' | 'support'>(
+    'upcoming'
+  );
 
-  // PayU retry / checkout & receipt inspection state
-  const [payuInit, setPayuInit] = useState<PayUInitPayload | null>(null);
-  const [payuTitle, setPayuTitle] = useState('');
+  // Cashfree checkout & receipt inspection state
+  const [cashfreeInit, setCashfreeInit] = useState<CashfreeInitPayload | null>(null);
+  const [cashfreeTitle, setCashfreeTitle] = useState('');
   const [inspectReceipt, setInspectReceipt] = useState<PassengerBookingItem | null>(null);
 
   // Profile form state
@@ -150,7 +162,7 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
         <div className="bg-white rounded-2xl border border-slate-200 p-8 space-y-4">
           <h1 className="text-xl font-bold text-[#14213D]">Sign In Required</h1>
           <p className="text-sm text-slate-600">
-            Sign in to view your upcoming journeys, tripwise PayU PG payments, and profile.
+            Sign in to view your upcoming journeys, tripwise Cashfree PG payments, and profile.
           </p>
           <button
             type="button"
@@ -166,33 +178,32 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
 
   const handlePayPendingBooking = async (bookingId: string, label?: string) => {
     try {
-      const res = await authFetch('/api/payments/payu/initiate', {
+      const res = await authFetch('/api/payments/cashfree/initiate', {
         method: 'POST',
         body: JSON.stringify({ purpose: 'booking', bookingId }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        showToast(data.error || 'Could not initiate PayU payment.', 'error');
+        showToast(data.error || 'Could not initiate Cashfree payment.', 'error');
         return;
       }
-      setPayuTitle(label || 'Complete Ride Booking Payment');
-      setPayuInit({
+      setCashfreeTitle(label || 'Complete Full Trip Fare via Cashfree');
+      setCashfreeInit({
         purpose: 'booking',
         bookingId: data.bookingId || bookingId,
         rideId: data.rideId,
         orderId: data.orderId,
+        cfOrderId: data.cfOrderId,
+        paymentSessionId: data.paymentSessionId,
         txnToken: data.txnToken,
         mid: data.mid,
         env: data.env,
-        host: data.host,
         mode: data.mode,
         amountPaise: data.amountPaise,
         amountInr: data.amountInr,
-        paymentUrl: data.paymentUrl,
-        oauthVerified: data.oauthVerified,
       });
     } catch {
-      showToast('Network error initiating PayU payment.', 'error');
+      showToast('Network error initiating Cashfree payment.', 'error');
     }
   };
 
@@ -391,10 +402,26 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                   </div>
                 ) : (
                   (tab === 'upcoming' ? upcomingBookings : pastBookings).map((b) => {
-                    const isPayuPending =
-                      b.paymentStatus === 'payu_pending' || b.paymentStatus === 'paytm_pending';
-                    const isPayuPaid =
-                      b.paymentStatus === 'payu_paid' || b.paymentStatus === 'paytm_paid';
+                    const isAccepted =
+                      b.bookingStatus === 'confirmed' || b.bookingStatus === 'completed';
+                    const isTripStartedOrDone =
+                      b.ride?.status === 'active' || b.ride?.status === 'completed';
+                    const isCashfreePaid = b.paymentStatus === 'cashfree_paid';
+                    const isPendingPayment =
+                      b.paymentStatus === 'pending_trip_start' ||
+                      b.paymentStatus === 'cashfree_pending' ||
+                      b.paymentStatus === 'pending';
+                    const canPayNow =
+                      isAccepted &&
+                      isTripStartedOrDone &&
+                      !isCashfreePaid &&
+                      b.bookingStatus !== 'cancelled';
+
+                    const hasRealDriverPhone =
+                      isAccepted &&
+                      Boolean(b.ride?.driverPhone) &&
+                      b.ride.driverPhone !== 'Shared when driver accepts';
+
                     return (
                       <div key={b.id} className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3">
                         <div className="flex flex-wrap items-start justify-between gap-3">
@@ -409,7 +436,10 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                                     timeStyle: 'short',
                                   })
                                 : 'Scheduled'}{' '}
-                              · {b.seatsBooked} seat(s) · Pickup: {b.pickupStop}
+                              · {b.seatsBooked} seat(s) · Pickup: {b.pickupStop} · Trip:{' '}
+                              <span className="capitalize font-semibold text-[#14213D]">
+                                {b.ride?.status || 'scheduled'}
+                              </span>
                             </div>
                           </div>
                           <div className="text-right">
@@ -424,30 +454,49 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                               ·{' '}
                               <span
                                 className={`font-semibold ${
-                                  isPayuPaid
+                                  isCashfreePaid
                                     ? 'text-[#20A66A]'
-                                    : isPayuPending
+                                    : isPendingPayment
                                     ? 'text-amber-700'
                                     : 'text-[#14213D]'
                                 }`}
                               >
-                                {formatPayuStatusLabel(b.paymentStatus)}
+                                {formatCashfreeStatusLabel(b.paymentStatus)}
                               </span>
                             </div>
                           </div>
                         </div>
 
                         <div className="text-xs text-slate-600 pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
-                          <div className="space-y-0.5">
-                            <div>
-                              Driver: <span className="font-semibold text-[#14213D]">{b.ride.driverName}</span>{' '}
-                              · {b.ride.vehicle.makeModel} ({b.ride.vehicle.registrationNumber}) ·{' '}
-                              <Phone className="w-3 h-3 inline text-[#20A66A]" /> {b.ride.driverPhone}
+                          <div className="space-y-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span>
+                                Driver: <span className="font-semibold text-[#14213D]">{b.ride.driverName}</span>
+                              </span>
+                              <span>·</span>
+                              <span>
+                                {b.ride.vehicle.makeModel} ({b.ride.vehicle.registrationNumber})
+                              </span>
+                              <span>·</span>
+                              {hasRealDriverPhone ? (
+                                <a
+                                  href={`tel:${b.ride.driverPhone}`}
+                                  className="inline-flex items-center gap-1 font-mono font-bold text-[#0B7A53] bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md hover:bg-emerald-100"
+                                >
+                                  <Phone className="w-3 h-3" />
+                                  <span>{b.ride.driverPhone}</span>
+                                </a>
+                              ) : (
+                                <span className="text-slate-500 inline-flex items-center gap-1">
+                                  <Phone className="w-3 h-3 text-slate-400" />
+                                  <span>Shared when driver accepts</span>
+                                </span>
+                              )}
                             </div>
                             {b.payment?.paymentRef && (
                               <div className="text-[11px] font-mono text-slate-500">
                                 Order: {b.payment.paymentRef}
-                                {b.payment.utrReference ? ` · UTR: ${b.payment.utrReference}` : ''}
+                                {b.payment.utrReference ? ` · Ref: ${b.payment.utrReference}` : ''}
                                 {b.payment.rawPayload?.paymentMode
                                   ? ` · ${b.payment.rawPayload.paymentMode}`
                                   : ''}
@@ -455,7 +504,7 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                             )}
                           </div>
                           <div className="flex flex-wrap items-center gap-2">
-                            {isPayuPending && b.bookingStatus !== 'cancelled' && (
+                            {canPayNow ? (
                               <button
                                 type="button"
                                 onClick={() =>
@@ -466,8 +515,19 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                                 }
                                 className="px-3 py-1.5 rounded-lg bg-[#0B7A53] hover:bg-[#096444] text-white text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
                               >
-                                <CreditCard className="w-3.5 h-3.5 text-emerald-200" /> Pay via PayU PG
+                                <CreditCard className="w-3.5 h-3.5 text-emerald-200" /> Pay Full Fare via Cashfree
                               </button>
+                            ) : (
+                              isPendingPayment &&
+                              b.bookingStatus !== 'cancelled' &&
+                              b.bookingStatus !== 'rejected' && (
+                                <span className="px-2.5 py-1 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-semibold inline-flex items-center gap-1">
+                                  <Clock className="w-3 h-3" />
+                                  {!isAccepted
+                                    ? 'Waiting for driver acceptance'
+                                    : 'Cashfree payment opens after trip starts'}
+                                </span>
+                              )
                             )}
                             {b.payment && (
                               <button
@@ -523,7 +583,9 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-semibold text-slate-600 mb-1">Contact Phone (For Ride Coordination)</label>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1">
+                      Contact Phone (For Ride Coordination)
+                    </label>
                     <input
                       type="tel"
                       value={phone}
@@ -565,7 +627,9 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                     </select>
                   </div>
                   <div className="sm:col-span-2">
-                    <label className="block text-xs font-semibold text-slate-600 mb-1">Residential Address</label>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1">
+                      Residential Address
+                    </label>
                     <input
                       type="text"
                       value={address}
@@ -575,16 +639,18 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-semibold text-slate-600 mb-1">Home City</label>
-                    <input
-                      type="text"
+                    <LocationInput
+                      label="Home City"
+                      placeholder="Select your city (e.g. Hyderabad, Bengaluru)"
                       value={city}
-                      onChange={(e) => setCity(e.target.value)}
-                      className="w-full h-11 px-3 rounded-xl border border-slate-200 text-sm"
+                      onChange={setCity}
+                      onSelectLocation={(loc) => setCity(loc.city)}
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-semibold text-slate-600 mb-1">Emergency Contact Name</label>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1">
+                      Emergency Contact Name
+                    </label>
                     <input
                       type="text"
                       value={emergencyName}
@@ -594,7 +660,9 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-semibold text-slate-600 mb-1">Emergency Contact Phone</label>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1">
+                      Emergency Contact Phone
+                    </label>
                     <input
                       type="tel"
                       value={emergencyPhone}
@@ -633,7 +701,7 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                         className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-white text-sm"
                       >
                         <option value="safety">Safety / Report User</option>
-                        <option value="payment">PayU Payment Issue</option>
+                        <option value="payment">Cashfree Payment Issue</option>
                         <option value="refund">Refund Request</option>
                         <option value="driver_issue">Driver / Ride Concern</option>
                         <option value="general">General Support</option>
@@ -658,7 +726,7 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                       required
                       value={ticketDesc}
                       onChange={(e) => setTicketDesc(e.target.value)}
-                      placeholder="Provide trip details, booking ID, PayU Order ID, or user concern..."
+                      placeholder="Provide trip details, booking ID, Cashfree Order ID, or user concern..."
                       className="w-full p-3 rounded-xl border border-slate-200 text-sm"
                     />
                   </div>
@@ -735,18 +803,18 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
         </div>
       )}
 
-      {/* PayU Checkout Modal for pending bookings */}
-      {payuInit && (
-        <PayUCheckoutModal
-          initData={payuInit}
-          title={payuTitle}
-          onSuccess={({ payuDetails }) => {
-            setPayuInit(null);
-            showToast(`PayU payment verified! Txn ID: ${payuDetails.txnId}`, 'success');
+      {/* Cashfree Checkout Modal for bookings after trip starts */}
+      {cashfreeInit && (
+        <CashfreeCheckoutModal
+          initData={cashfreeInit}
+          title={cashfreeTitle}
+          onSuccess={({ cashfreeDetails }) => {
+            setCashfreeInit(null);
+            showToast(`Cashfree payment verified! Payment ID: ${cashfreeDetails.txnId}`, 'success');
             loadData();
           }}
           onClose={() => {
-            setPayuInit(null);
+            setCashfreeInit(null);
             loadData();
           }}
         />
@@ -754,26 +822,28 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
 
       {/* Receipt Inspection Modal */}
       {inspectReceipt && inspectReceipt.payment && (
-        <PayUReceiptModal
+        <CashfreeReceiptModal
           routeLabel={`${inspectReceipt.ride.originCity} → ${inspectReceipt.ride.destinationCity}`}
           passengerName={profile.fullName}
           amountPaise={inspectReceipt.totalPayablePaise}
           driverNetPaise={inspectReceipt.driverNetPaise}
           adminCommissionPaise={inspectReceipt.adminCommissionPaise}
           paymentStatus={inspectReceipt.paymentStatus}
-          payuDetails={{
+          cashfreeDetails={{
             orderId: inspectReceipt.payment.rawPayload?.orderId || inspectReceipt.payment.paymentRef || '',
             txnId: inspectReceipt.payment.rawPayload?.txnId || '',
             bankTxnId:
               inspectReceipt.payment.rawPayload?.bankTxnId || inspectReceipt.payment.utrReference || '',
-            paymentMode: inspectReceipt.payment.rawPayload?.paymentMode || 'UPI',
-            gatewayName: inspectReceipt.payment.rawPayload?.gatewayName || 'PAYU_PG',
-            respCode: inspectReceipt.payment.rawPayload?.respCode || '01',
-            respMsg: inspectReceipt.payment.rawPayload?.respMsg || 'Txn Success',
+            paymentMode: inspectReceipt.payment.rawPayload?.paymentMode || 'CASHFREE',
+            gatewayName: inspectReceipt.payment.rawPayload?.gatewayName || 'CASHFREE_PG',
+            respCode: inspectReceipt.payment.rawPayload?.respCode || '00',
+            respMsg:
+              inspectReceipt.payment.rawPayload?.respMsg ||
+              formatCashfreeStatusLabel(inspectReceipt.paymentStatus),
             txnDate: inspectReceipt.payment.rawPayload?.txnDate || inspectReceipt.createdAt,
-            mid: inspectReceipt.payment.rawPayload?.mid || 'RM_PAYU_SANDBOX',
-            checksumVerified: Boolean(inspectReceipt.payment.rawPayload?.checksumVerified ?? true),
-            mode: inspectReceipt.payment.rawPayload?.mode || 'sandbox',
+            mid: inspectReceipt.payment.rawPayload?.mid || 'CASHFREE',
+            checksumVerified: Boolean(inspectReceipt.payment.rawPayload?.checksumVerified ?? false),
+            mode: inspectReceipt.payment.rawPayload?.mode || 'production',
           }}
           onClose={() => setInspectReceipt(null)}
         />
@@ -832,4 +902,3 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
     </div>
   );
 }
-

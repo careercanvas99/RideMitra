@@ -38,7 +38,7 @@ export const DRIVER_WARNING_MESSAGE =
   'Commission payment is pending for 1 completed ride. Clear your dues soon to avoid ride booking suspension at 2 unpaid rides.';
 
 export const DRIVER_VERIFICATION_MESSAGE =
-  'Your PayU PG commission settlement is awaiting Admin verification. New ride bookings stay paused until approval.';
+  'Your Cashfree PG commission settlement is awaiting Admin verification. New ride bookings stay paused until approval.';
 
 /**
  * Pure integer-paise commission calculator.
@@ -91,4 +91,18 @@ export function formatINR(paise: number): string {
     currency: 'INR',
     maximumFractionDigits: rupees % 1 === 0 ? 0 : 2,
   }).format(rupees);
+}
+
+/**
+ * Returns 23:59:59 IST on the same IST calendar day as `fromDate`.
+ * Used for End-of-Day (EOD) driver bank payout settlement guarantees.
+ */
+export function getEndOfIstDayDate(fromDate: Date = new Date()): Date {
+  const istOffsetMs = 5.5 * 60 * 60 * 1000;
+  const istShifted = new Date(fromDate.getTime() + istOffsetMs);
+  const year = istShifted.getUTCFullYear();
+  const month = istShifted.getUTCMonth();
+  const day = istShifted.getUTCDate();
+  const utcEndMs = Date.UTC(year, month, day, 23, 59, 59, 0) - istOffsetMs;
+  return new Date(utcEndMs);
 }

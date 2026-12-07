@@ -258,8 +258,8 @@ export function RegisterPage({ onNavigate }: { onNavigate: (page: AppPage) => vo
       return;
     }
 
-    if (res.requiresEmailVerification) {
-      setVerificationSentTo(cleanEmail);
+    if (res.redirectTo === 'login') {
+      onNavigate('login');
       return;
     }
 

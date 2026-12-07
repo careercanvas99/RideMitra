@@ -37,12 +37,12 @@ export function InfoPage({ page }: { page: AppPage; onNavigate?: (p: AppPage) =>
               desc: 'Enter your origin, destination, and travel date in INR. Drivers publish spare seats along their planned route with optional intermediate stops.',
             },
             {
-              step: '02. Book & Pay via PayU PG',
-              desc: 'Review verified driver profiles, vehicle details, and clear INR breakdown. Pay securely through PayU Payment Gateway (UPI, Wallets, Cards, NetBanking).',
+              step: '02. Reserve Seat & Unlock Driver Contact',
+              desc: 'Reserve your seat with zero upfront charge. As soon as the driver accepts your request, the driver mobile number unlocks. Full fare payment via Cashfree PG opens only once the trip starts.',
             },
             {
-              step: '03. Complete & Track Tripwise',
-              desc: 'Every trip payment records PayU Order ID, Txn ID, Bank UTR, 90% driver earnings, and 10% platform commission—settled directly via PayU PG.',
+              step: '03. Complete & Auto-Settle Bank Payout',
+              desc: 'Pay securely through Cashfree Payment Gateway after the trip starts. Upon trip completion, 10% platform commission per person is deducted and 90% net earnings are released to the driver bank account (or by End of Day).',
             },
           ].map((s) => (
             <div key={s.step} className="bg-white rounded-2xl border border-slate-200 p-6 space-y-2">

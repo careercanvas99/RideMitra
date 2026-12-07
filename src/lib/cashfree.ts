@@ -1,0 +1,705 @@
+import crypto from 'crypto';
+import { eq } from 'drizzle-orm';
+import { db } from '../db/index.ts';
+import { paymentGatewayConfigs } from '../db/schema.ts';
+
+export type CashfreePaymentMode =
+  | 'UPI'
+  | 'DEBIT_CARD'
+  | 'CREDIT_CARD'
+  | 'NET_BANKING'
+  | 'WALLET'
+  | string;
+
+export interface CashfreeTransactionDetails {
+  orderId: string;
+  cfOrderId?: string;
+  paymentSessionId?: string;
+  txnId: string;
+  bankTxnId: string;
+  paymentMode: CashfreePaymentMode;
+  gatewayName: string;
+  respCode: string;
+  respMsg: string;
+  txnAmountPaise: number;
+  txnDate: string;
+  mid: string;
+  checksumVerified: boolean;
+  mode: 'production' | 'sandbox';
+  payerInfo?: string;
+}
+
+export interface CashfreeCredentials {
+  appId: string;
+  secretKey: string;
+  environment: 'production' | 'sandbox';
+  apiVersion: string;
+  baseUrl: string;
+  isActive: boolean;
+  configured: boolean;
+  source: 'database' | 'env' | 'none';
+}
+
+export function maskCredential(val: string, startChars = 6, endChars = 4): string {
+  const clean = String(val || '').trim();
+  if (!clean) return '';
+  if (clean.length <= startChars + endChars) {
+    return `${clean.slice(0, 2)}****${clean.slice(-2)}`;
+  }
+  return `${clean.slice(0, startChars)}****${clean.slice(-endChars)}`;
+}
+
+export async function getCashfreeCredentials(): Promise<CashfreeCredentials> {
+  let dbAppId = '';
+  let dbSecretKey = '';
+  let dbEnv = '';
+  let dbApiVersion = '';
+  let dbActive = true;
+
+  try {
+    const rows = await db
+      .select()
+      .from(paymentGatewayConfigs)
+      .where(eq(paymentGatewayConfigs.provider, 'cashfree'))
+      .limit(1);
+
+    if (rows[0]) {
+      dbAppId = String(rows[0].appId || '').trim();
+      dbSecretKey = String(rows[0].secretKey || '').trim();
+      dbEnv = String(rows[0].environment || '').trim().toLowerCase();
+      dbApiVersion = String(rows[0].apiVersion || '').trim();
+      dbActive = rows[0].isActive !== false;
+    }
+  } catch (err) {
+    console.warn(
+      'Cashfree DB config lookup warning:',
+      err instanceof Error ? err.message : err
+    );
+  }
+
+  const envAppId = (process.env.CASHFREE_APP_ID || '').trim();
+  const envSecretKey = (process.env.CASHFREE_SECRET_KEY || '').trim();
+  const envMode = (process.env.CASHFREE_ENV || '').trim().toLowerCase();
+  const envApiVersion = (process.env.CASHFREE_API_VERSION || '2023-08-01').trim();
+
+  const appId = dbAppId || envAppId;
+  const secretKey = dbSecretKey || envSecretKey;
+  const rawEnv = dbEnv || envMode || (secretKey.startsWith('cfsk_ma_prod_') ? 'production' : 'sandbox');
+  const environment: 'production' | 'sandbox' =
+    rawEnv === 'production' || rawEnv === 'prod' || rawEnv === 'live' ? 'production' : 'sandbox';
+  const apiVersion = dbApiVersion || envApiVersion || '2023-08-01';
+  const baseUrl =
+    environment === 'production'
+      ? 'https://api.cashfree.com/pg'
+      : 'https://sandbox.cashfree.com/pg';
+
+  return {
+    appId,
+    secretKey,
+    environment,
+    apiVersion,
+    baseUrl,
+    isActive: dbActive,
+    configured: Boolean(appId && secretKey && dbActive),
+    source: dbAppId && dbSecretKey ? 'database' : envAppId && envSecretKey ? 'env' : 'none',
+  };
+}
+
+export async function getCashfreePublicMeta(): Promise<{
+  provider: 'cashfree';
+  configured: boolean;
+  environment: 'production' | 'sandbox';
+  apiVersion: string;
+  appIdMasked: string;
+  secretKeyMasked: string;
+  isActive: boolean;
+  source: 'database' | 'env' | 'none';
+}> {
+  const cfg = await getCashfreeCredentials();
+  return {
+    provider: 'cashfree',
+    configured: cfg.configured,
+    environment: cfg.environment,
+    apiVersion: cfg.apiVersion,
+    appIdMasked: maskCredential(cfg.appId, 6, 4),
+    secretKeyMasked: maskCredential(cfg.secretKey, 5, 4),
+    isActive: cfg.isActive,
+    source: cfg.source,
+  };
+}
+
+function getCashfreeSessionSecret(secretKey: string): string {
+  const base =
+    secretKey ||
+    process.env.CASHFREE_SECRET_KEY ||
+    process.env.SUPABASE_JWT_SECRET ||
+    'ridemitra-cashfree-session-key';
+  return crypto.createHash('sha256').update(`cashfree:${base}`).digest('hex');
+}
+
+function signCashfreeSessionToken(
+  payload: Record<string, unknown>,
+  secretKey: string,
+  env: 'production' | 'sandbox'
+): string {
+  const prefix = env === 'production' ? 'CF_LIVE_' : 'CF_SBX_';
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getCashfreeSessionSecret(secretKey))
+    .update(`${prefix}${encoded}`)
+    .digest('base64url');
+  return `${prefix}${encoded}.${sig}`;
+}
+
+export function verifyCashfreeSessionToken(
+  token: string,
+  secretKey: string
+): Record<string, unknown> | null {
+  try {
+    const prefix = token.startsWith('CF_LIVE_')
+      ? 'CF_LIVE_'
+      : token.startsWith('CF_SBX_')
+      ? 'CF_SBX_'
+      : '';
+    if (!prefix) return null;
+    const raw = token.slice(prefix.length);
+    const [encoded, sig] = raw.split('.');
+    if (!encoded || !sig) return null;
+    const expected = crypto
+      .createHmac('sha256', getCashfreeSessionSecret(secretKey))
+      .update(`${prefix}${encoded}`)
+      .digest('base64url');
+    const a = Buffer.from(sig, 'utf8');
+    const b = Buffer.from(expected, 'utf8');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as Record<
+      string,
+      unknown
+    >;
+    if (typeof parsed.exp === 'number' && Date.now() > parsed.exp) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function verifyCashfreeWebhookSignature(params: {
+  rawBody: string;
+  timestamp: string;
+  signature: string;
+  secretKey: string;
+}): boolean {
+  if (!params.rawBody || !params.timestamp || !params.signature || !params.secretKey) {
+    return false;
+  }
+  try {
+    const signedPayload = `${params.timestamp}${params.rawBody}`;
+    const expected = crypto
+      .createHmac('sha256', params.secretKey)
+      .update(signedPayload)
+      .digest('base64');
+    const a = Buffer.from(params.signature.trim(), 'utf8');
+    const b = Buffer.from(expected, 'utf8');
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeIndianPhone(phone?: string): string {
+  const digits = String(phone || '').replace(/\D/g, '');
+  if (digits.length >= 10) {
+    const last10 = digits.slice(-10);
+    if (/^[6-9]\d{9}$/.test(last10)) return last10;
+  }
+  return '9876543210';
+}
+
+function sanitizeCustomerId(id: string): string {
+  const clean = String(id || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  return (clean || 'rm_customer').slice(0, 48);
+}
+
+export async function initiateCashfreeOrder(params: {
+  orderId: string;
+  amountPaise: number;
+  customerId: string;
+  customerName?: string;
+  customerEmail?: string;
+  customerPhone?: string;
+  purpose: 'booking' | 'driver_commission';
+  description?: string;
+  callbackUrl: string;
+}): Promise<{
+  gateway: 'cashfree';
+  orderId: string;
+  cfOrderId: string;
+  paymentSessionId: string;
+  paymentLinkUrl?: string;
+  txnToken: string;
+  mid: string;
+  env: 'production' | 'sandbox';
+  mode: 'production' | 'sandbox';
+  amountPaise: number;
+  amountInr: string;
+  apiVersion: string;
+  checksumVerified: boolean;
+}> {
+  const cfg = await getCashfreeCredentials();
+  if (!cfg.configured) {
+    throw new Error('CASHFREE_NOT_CONFIGURED');
+  }
+
+  const amountInrNumber = Number((Math.max(100, params.amountPaise) / 100).toFixed(2));
+  const amountInr = amountInrNumber.toFixed(2);
+
+  // Cashfree Production requires https return_url if supplied.
+  const safeReturnUrl = params.callbackUrl.startsWith('https://')
+    ? params.callbackUrl
+    : `https://ridemitra.live/?cf_order_id=${encodeURIComponent(params.orderId)}`;
+
+  const payload = {
+    order_id: params.orderId,
+    order_amount: amountInrNumber,
+    order_currency: 'INR',
+    customer_details: {
+      customer_id: sanitizeCustomerId(params.customerId),
+      customer_name: (params.customerName || 'RideMitra Customer').slice(0, 80),
+      customer_email: (params.customerEmail || 'support@ridemitra.live').slice(0, 100),
+      customer_phone: sanitizeIndianPhone(params.customerPhone),
+    },
+    order_meta: {
+      return_url: safeReturnUrl,
+    },
+    order_note:
+      params.description ||
+      (params.purpose === 'driver_commission'
+        ? 'RideMitra Driver Platform Commission Settlement'
+        : 'RideMitra Full Trip Fare Payment'),
+  };
+
+  const orderRes = await fetch(`${cfg.baseUrl}/orders`, {
+    method: 'POST',
+    headers: {
+      'x-client-id': cfg.appId,
+      'x-client-secret': cfg.secretKey,
+      'x-api-version': cfg.apiVersion,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify(payload),
+  });
+
+  const orderJson = (await orderRes.json().catch(() => ({}))) as {
+    cf_order_id?: string | number;
+    order_id?: string;
+    payment_session_id?: string;
+    order_status?: string;
+    message?: string;
+    code?: string;
+    type?: string;
+  };
+
+  if (!orderRes.ok || !orderJson.payment_session_id) {
+    const errMsg =
+      orderJson.message || `Cashfree order creation failed (HTTP ${orderRes.status})`;
+    throw new Error(`CASHFREE_ORDER_ERROR:${errMsg}`);
+  }
+
+  const cfOrderId = String(orderJson.cf_order_id || '');
+  const paymentSessionId = String(orderJson.payment_session_id);
+
+  // Create a Cashfree Hosted Payment Link (`payments.cashfree.com/links/...`)
+  // so payments can complete even if the current preview domain is not whitelisted for embedded modal checkout.
+  let paymentLinkUrl = '';
+  try {
+    const expiryIso = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+    const createLinkBody = (includeReturnUrl: boolean) => ({
+      link_id: params.orderId,
+      link_amount: amountInrNumber,
+      link_currency: 'INR',
+      link_purpose: (
+        params.description ||
+        (params.purpose === 'driver_commission'
+          ? 'RideMitra Driver Commission Settlement'
+          : 'RideMitra Full Trip Fare')
+      ).slice(0, 120),
+      customer_details: {
+        customer_name: (params.customerName || 'RideMitra Customer').slice(0, 80),
+        customer_email: (params.customerEmail || 'support@ridemitra.live').slice(0, 100),
+        customer_phone: sanitizeIndianPhone(params.customerPhone),
+      },
+      ...(includeReturnUrl ? { link_meta: { return_url: safeReturnUrl } } : {}),
+      link_expiry_time: expiryIso,
+    });
+
+    const cfHeaders = {
+      'x-client-id': cfg.appId,
+      'x-client-secret': cfg.secretKey,
+      'x-api-version': cfg.apiVersion,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    };
+
+    let linkRes = await fetch(`${cfg.baseUrl}/links`, {
+      method: 'POST',
+      headers: cfHeaders,
+      body: JSON.stringify(createLinkBody(true)),
+    });
+    let linkJson = (await linkRes.json().catch(() => ({}))) as {
+      link_url?: string;
+      message?: string;
+    };
+
+    if ((!linkRes.ok || !linkJson.link_url) && /return_url|domain|whitelist/i.test(String(linkJson.message || ''))) {
+      linkRes = await fetch(`${cfg.baseUrl}/links`, {
+        method: 'POST',
+        headers: cfHeaders,
+        body: JSON.stringify(createLinkBody(false)),
+      });
+      linkJson = (await linkRes.json().catch(() => ({}))) as {
+        link_url?: string;
+        message?: string;
+      };
+    }
+
+    if (linkRes.ok && linkJson.link_url) {
+      paymentLinkUrl = String(linkJson.link_url);
+    }
+  } catch {
+    // Non-fatal: PG order session is already created
+  }
+
+  const txnToken = signCashfreeSessionToken(
+    {
+      orderId: params.orderId,
+      cfOrderId,
+      amountPaise: params.amountPaise,
+      customerId: params.customerId,
+      purpose: params.purpose,
+      exp: Date.now() + 45 * 60 * 1000,
+    },
+    cfg.secretKey,
+    cfg.environment
+  );
+
+  return {
+    gateway: 'cashfree',
+    orderId: params.orderId,
+    cfOrderId,
+    paymentSessionId,
+    paymentLinkUrl: paymentLinkUrl || undefined,
+    txnToken,
+    mid: maskCredential(cfg.appId, 6, 4),
+    env: cfg.environment,
+    mode: cfg.environment,
+    amountPaise: params.amountPaise,
+    amountInr,
+    apiVersion: cfg.apiVersion,
+    checksumVerified: true,
+  };
+}
+
+export async function verifyCashfreeOrder(params: {
+  orderId: string;
+  txnToken?: string;
+  expectedAmountPaise: number;
+  paymentMode?: string;
+  payerInfo?: string;
+}): Promise<{ verified: boolean; details: CashfreeTransactionDetails }> {
+  const cfg = await getCashfreeCredentials();
+  const nowIso = new Date().toISOString();
+  const maskedAppId = maskCredential(cfg.appId, 6, 4) || 'CASHFREE_PG';
+
+  if (!cfg.configured) {
+    return {
+      verified: false,
+      details: {
+        orderId: params.orderId,
+        txnId: '',
+        bankTxnId: '',
+        paymentMode: params.paymentMode || 'UPI',
+        gatewayName: 'CASHFREE_PG',
+        respCode: 'NOT_CONFIGURED',
+        respMsg: 'Cashfree Payment Gateway credentials are not configured on the server.',
+        txnAmountPaise: params.expectedAmountPaise,
+        txnDate: nowIso,
+        mid: maskedAppId,
+        checksumVerified: false,
+        mode: cfg.environment,
+      },
+    };
+  }
+
+  if (params.txnToken) {
+    const parsedToken = verifyCashfreeSessionToken(params.txnToken, cfg.secretKey);
+    if (!parsedToken || parsedToken.orderId !== params.orderId) {
+      return {
+        verified: false,
+        details: {
+          orderId: params.orderId,
+          txnId: '',
+          bankTxnId: '',
+          paymentMode: params.paymentMode || 'UPI',
+          gatewayName: 'CASHFREE_PG',
+          respCode: 'INVALID_SIGNATURE',
+          respMsg: 'Invalid or expired Cashfree session signature.',
+          txnAmountPaise: params.expectedAmountPaise,
+          txnDate: nowIso,
+          mid: maskedAppId,
+          checksumVerified: false,
+          mode: cfg.environment,
+        },
+      };
+    }
+  }
+
+  try {
+    const headers = {
+      'x-client-id': cfg.appId,
+      'x-client-secret': cfg.secretKey,
+      'x-api-version': cfg.apiVersion,
+      Accept: 'application/json',
+    };
+
+    const orderRes = await fetch(
+      `${cfg.baseUrl}/orders/${encodeURIComponent(params.orderId)}`,
+      { method: 'GET', headers }
+    );
+
+    const orderJson = (await orderRes.json().catch(() => ({}))) as {
+      cf_order_id?: string | number;
+      order_id?: string;
+      order_amount?: number;
+      order_status?: string;
+      payment_session_id?: string;
+      message?: string;
+    };
+
+    if (!orderRes.ok) {
+      return {
+        verified: false,
+        details: {
+          orderId: params.orderId,
+          txnId: '',
+          bankTxnId: '',
+          paymentMode: params.paymentMode || 'UPI',
+          gatewayName: 'CASHFREE_PG',
+          respCode: `HTTP_${orderRes.status}`,
+          respMsg: orderJson.message || 'Unable to verify order status with Cashfree.',
+          txnAmountPaise: params.expectedAmountPaise,
+          txnDate: nowIso,
+          mid: maskedAppId,
+          checksumVerified: false,
+          mode: cfg.environment,
+        },
+      };
+    }
+
+    const paymentsRes = await fetch(
+      `${cfg.baseUrl}/orders/${encodeURIComponent(params.orderId)}/payments`,
+      { method: 'GET', headers }
+    );
+    const paymentsList = (await paymentsRes.json().catch(() => [])) as Array<{
+      cf_payment_id?: string | number;
+      payment_status?: string;
+      payment_amount?: number;
+      payment_group?: string;
+      bank_reference?: string;
+      payment_message?: string;
+      payment_time?: string;
+      payment_method?: Record<string, unknown>;
+    }>;
+
+    const successfulPayment = Array.isArray(paymentsList)
+      ? paymentsList.find((p) => String(p.payment_status || '').toUpperCase() === 'SUCCESS')
+      : undefined;
+
+    const orderStatus = String(orderJson.order_status || '').toUpperCase();
+    const paidAmountPaise = Math.round(
+      Number(successfulPayment?.payment_amount || orderJson.order_amount || 0) * 100
+    );
+
+    if (
+      (orderStatus === 'PAID' || Boolean(successfulPayment)) &&
+      paidAmountPaise >= params.expectedAmountPaise
+    ) {
+      const detectedGroup = String(
+        successfulPayment?.payment_group || params.paymentMode || 'UPI'
+      ).toUpperCase();
+      return {
+        verified: true,
+        details: {
+          orderId: params.orderId,
+          cfOrderId: orderJson.cf_order_id ? String(orderJson.cf_order_id) : undefined,
+          paymentSessionId: orderJson.payment_session_id,
+          txnId: successfulPayment?.cf_payment_id
+            ? String(successfulPayment.cf_payment_id)
+            : `CF_${String(orderJson.cf_order_id || params.orderId)}`,
+          bankTxnId: String(successfulPayment?.bank_reference || ''),
+          paymentMode: detectedGroup,
+          gatewayName: `CASHFREE_${detectedGroup}`,
+          respCode: 'PAID',
+          respMsg:
+            successfulPayment?.payment_message || 'Payment captured and verified via Cashfree PG',
+          txnAmountPaise: paidAmountPaise || params.expectedAmountPaise,
+          txnDate: successfulPayment?.payment_time || nowIso,
+          mid: maskedAppId,
+          checksumVerified: true,
+          mode: cfg.environment,
+          payerInfo: params.payerInfo || '',
+        },
+      };
+    }
+
+    // Also check Cashfree Hosted Payment Link status (`link_id === params.orderId`) if paid via link
+    try {
+      const linkRes = await fetch(
+        `${cfg.baseUrl}/links/${encodeURIComponent(params.orderId)}`,
+        { method: 'GET', headers }
+      );
+      if (linkRes.ok) {
+        const linkJson = (await linkRes.json().catch(() => ({}))) as {
+          cf_link_id?: string | number;
+          link_status?: string;
+          link_amount_paid?: number;
+        };
+        const linkPaidPaise = Math.round(Number(linkJson.link_amount_paid || 0) * 100);
+        if (
+          String(linkJson.link_status || '').toUpperCase() === 'PAID' &&
+          linkPaidPaise >= params.expectedAmountPaise
+        ) {
+          let linkedTxnId = `CF_LINK_${String(linkJson.cf_link_id || params.orderId)}`;
+          let linkedBankRef = '';
+          let linkedMode = params.paymentMode || 'UPI';
+          try {
+            const linkOrdersRes = await fetch(
+              `${cfg.baseUrl}/links/${encodeURIComponent(params.orderId)}/orders`,
+              { method: 'GET', headers }
+            );
+            const linkOrders = (await linkOrdersRes.json().catch(() => [])) as Array<{
+              order_id?: string;
+              cf_order_id?: string | number;
+              order_status?: string;
+            }>;
+            const paidLinkedOrder = Array.isArray(linkOrders)
+              ? linkOrders.find((o) => String(o.order_status || '').toUpperCase() === 'PAID')
+              : undefined;
+            if (paidLinkedOrder?.order_id) {
+              const lpRes = await fetch(
+                `${cfg.baseUrl}/orders/${encodeURIComponent(paidLinkedOrder.order_id)}/payments`,
+                { method: 'GET', headers }
+              );
+              const lpList = (await lpRes.json().catch(() => [])) as Array<{
+                cf_payment_id?: string | number;
+                payment_status?: string;
+                payment_group?: string;
+                bank_reference?: string;
+              }>;
+              const lpSuccess = Array.isArray(lpList)
+                ? lpList.find((p) => String(p.payment_status || '').toUpperCase() === 'SUCCESS')
+                : undefined;
+              if (lpSuccess?.cf_payment_id) linkedTxnId = String(lpSuccess.cf_payment_id);
+              if (lpSuccess?.bank_reference) linkedBankRef = String(lpSuccess.bank_reference);
+              if (lpSuccess?.payment_group) linkedMode = String(lpSuccess.payment_group).toUpperCase();
+            }
+          } catch {
+            // Non-fatal: link status is already confirmed PAID
+          }
+
+          return {
+            verified: true,
+            details: {
+              orderId: params.orderId,
+              cfOrderId: linkJson.cf_link_id ? String(linkJson.cf_link_id) : undefined,
+              paymentSessionId: orderJson.payment_session_id,
+              txnId: linkedTxnId,
+              bankTxnId: linkedBankRef,
+              paymentMode: linkedMode,
+              gatewayName: `CASHFREE_${linkedMode}`,
+              respCode: 'PAID',
+              respMsg: 'Payment captured and verified via Cashfree Hosted Link',
+              txnAmountPaise: linkPaidPaise || params.expectedAmountPaise,
+              txnDate: nowIso,
+              mid: maskedAppId,
+              checksumVerified: true,
+              mode: cfg.environment,
+              payerInfo: params.payerInfo || '',
+            },
+          };
+        }
+      }
+    } catch {
+      // Ignore link lookup error if order lookup already ran
+    }
+
+    const latestAttempt = Array.isArray(paymentsList) ? paymentsList[0] : undefined;
+    return {
+      verified: false,
+      details: {
+        orderId: params.orderId,
+        cfOrderId: orderJson.cf_order_id ? String(orderJson.cf_order_id) : undefined,
+        paymentSessionId: orderJson.payment_session_id,
+        txnId: latestAttempt?.cf_payment_id ? String(latestAttempt.cf_payment_id) : '',
+        bankTxnId: String(latestAttempt?.bank_reference || ''),
+        paymentMode: String(latestAttempt?.payment_group || params.paymentMode || 'UPI'),
+        gatewayName: 'CASHFREE_PG',
+        respCode: orderStatus || String(latestAttempt?.payment_status || 'ACTIVE'),
+        respMsg:
+          latestAttempt?.payment_message ||
+          `Cashfree order status is ${orderStatus || 'ACTIVE'}. Complete payment in Cashfree checkout to confirm.`,
+        txnAmountPaise: params.expectedAmountPaise,
+        txnDate: nowIso,
+        mid: maskedAppId,
+        checksumVerified: true,
+        mode: cfg.environment,
+      },
+    };
+  } catch (err) {
+    return {
+      verified: false,
+      details: {
+        orderId: params.orderId,
+        txnId: '',
+        bankTxnId: '',
+        paymentMode: params.paymentMode || 'UPI',
+        gatewayName: 'CASHFREE_PG',
+        respCode: 'NETWORK_ERROR',
+        respMsg:
+          err instanceof Error
+            ? `Cashfree verification error: ${err.message}`
+            : 'Unable to contact Cashfree verification API.',
+        txnAmountPaise: params.expectedAmountPaise,
+        txnDate: nowIso,
+        mid: maskedAppId,
+        checksumVerified: false,
+        mode: cfg.environment,
+      },
+    };
+  }
+}
+
+export function createCashfreeDigitalReceiptSvg(params: {
+  orderId: string;
+  txnId: string;
+  bankTxnId: string;
+  amountInr: number;
+  payerName: string;
+  paymentMode: string;
+}): string {
+  const safeName = params.payerName.replace(/[<>&"']/g, '');
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="520" height="340" viewBox="0 0 520 340">
+    <rect width="520" height="340" rx="16" fill="#F8FAFC"/>
+    <rect x="20" y="20" width="480" height="300" rx="14" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="2"/>
+    <rect x="20" y="20" width="480" height="64" rx="14" fill="#14213D"/>
+    <text x="40" y="58" font-family="Arial, sans-serif" font-size="18" font-weight="bold" fill="#FFFFFF">Cashfree Payment Gateway · Verified Receipt</text>
+    <text x="40" y="114" font-family="Arial, sans-serif" font-size="13" fill="#64748B">Merchant: RideMitra Mobility India</text>
+    <text x="40" y="138" font-family="Arial, sans-serif" font-size="13" fill="#64748B">Payer: ${safeName}</text>
+    <text x="40" y="182" font-family="Arial, sans-serif" font-size="30" font-weight="bold" fill="#20A66A">INR ${params.amountInr.toFixed(2)}</text>
+    <text x="40" y="216" font-family="Arial, sans-serif" font-size="12" fill="#172033">Cashfree Order ID: ${params.orderId}</text>
+    <text x="40" y="238" font-family="Arial, sans-serif" font-size="12" fill="#172033">Cashfree Payment ID: ${params.txnId}</text>
+    <text x="40" y="260" font-family="Arial, sans-serif" font-size="12" fill="#172033">Bank UTR: ${params.bankTxnId || 'N/A'} (${params.paymentMode})</text>
+    <text x="40" y="294" font-family="Arial, sans-serif" font-size="12" font-weight="bold" fill="#20A66A">CAPTURED · Server-Side Cashfree PG Verified</text>
+  </svg>`;
+  return `data:image/svg+xml;base64,${Buffer.from(svg, 'utf8').toString('base64')}`;
+}

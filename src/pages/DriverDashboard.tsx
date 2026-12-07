@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  Building2,
   Check,
   CheckCircle2,
   Clock,
@@ -21,9 +22,20 @@ import {
   DRIVER_WARNING_MESSAGE,
   formatINR,
 } from '../lib/commission';
-import { AppPage, DriverAccountStatus, TripwisePaymentsResponse } from '../types/ridemitra';
-import { PayUCheckoutModal, PayUInitPayload } from '../components/PaytmCheckoutModal';
-import { formatPayuStatusLabel, TripwisePaymentsView } from '../components/TripwisePaymentsView';
+import {
+  AppPage,
+  DriverAccountStatus,
+  DriverPayoutItem,
+  TripwisePaymentsResponse,
+} from '../types/ridemitra';
+import {
+  CashfreeCheckoutModal,
+  CashfreeInitPayload,
+} from '../components/CashfreeCheckoutModal';
+import {
+  formatCashfreeStatusLabel,
+  TripwisePaymentsView,
+} from '../components/TripwisePaymentsView';
 
 interface DriverDashboardData {
   registered: boolean;
@@ -39,6 +51,12 @@ interface DriverDashboardData {
     paidCommissionPaise: number;
     restrictionReason?: string | null;
     lastPaymentVerifiedAt?: string | null;
+    bankAccountHolderName?: string;
+    bankAccountNumberMasked?: string;
+    bankIfscCode?: string;
+    bankName?: string;
+    upiId?: string;
+    bankDetailsVerified?: boolean;
   } | null;
   vehicles: Array<{
     id: string;
@@ -75,8 +93,10 @@ interface DriverDashboardData {
       originCity: string;
       destinationCity: string;
       departureTime: string;
+      status?: string;
     };
   }>;
+  payouts?: DriverPayoutItem[];
   summary: {
     totalEarnedPaise: number;
     totalCommissionPaise: number;
@@ -147,6 +167,23 @@ function getAccountStatusLabel(
   return 'Active';
 }
 
+function formatPayoutStatusLabel(status: string): string {
+  switch (status) {
+    case 'released':
+      return 'Released to Bank';
+    case 'scheduled_eod':
+      return 'EOD Scheduled (11:59 PM IST)';
+    case 'ready_for_release':
+      return 'Ready for Release';
+    case 'bank_details_required':
+      return 'Bank Details Required';
+    case 'awaiting_rider_payment':
+      return 'Awaiting Rider Payment';
+    default:
+      return status.replace(/_/g, ' ');
+  }
+}
+
 export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) => void }) {
   const { profile, authFetch, refreshProfile, showToast } = useAuth();
   const [data, setData] = useState<DriverDashboardData | null>(null);
@@ -160,9 +197,19 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
     'all' | 'pending' | 'payment_verification' | 'paid' | 'reversed'
   >('all');
 
-  // PayU PG Commission Settlement Modal State
-  const [payuCommInit, setPayuCommInit] = useState<PayUInitPayload | null>(null);
-  const [initiatingPayu, setInitiatingPayu] = useState(false);
+  // Driver Bank Account State
+  const [bankHolderName, setBankHolderName] = useState('');
+  const [bankAccountNumber, setBankAccountNumber] = useState('');
+  const [bankAccountMasked, setBankAccountMasked] = useState('');
+  const [bankIfscCode, setBankIfscCode] = useState('');
+  const [bankName, setBankName] = useState('');
+  const [driverUpiId, setDriverUpiId] = useState('');
+  const [bankVerified, setBankVerified] = useState(false);
+  const [savingBank, setSavingBank] = useState(false);
+
+  // Cashfree PG Commission Settlement Modal State
+  const [cashfreeCommInit, setCashfreeCommInit] = useState<CashfreeInitPayload | null>(null);
+  const [initiatingCashfree, setInitiatingCashfree] = useState(false);
   const [receiptPreview, setReceiptPreview] = useState<{
     utrNumber: string;
     amountPaise: number;
@@ -181,10 +228,11 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
         q: tripwiseSearch.trim(),
       }).toString();
 
-      const [dashRes, walletRes, twRes] = await Promise.all([
+      const [dashRes, walletRes, twRes, bankRes] = await Promise.all([
         authFetch('/api/driver/dashboard'),
         authFetch('/api/driver/wallet'),
         authFetch(`/api/payments/tripwise?${qs}`),
+        authFetch('/api/driver/bank-account'),
       ]);
       if (dashRes.ok) {
         const dashJson: DriverDashboardData = await dashRes.json();
@@ -197,6 +245,18 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
       }
       if (twRes.ok) {
         setTripwiseData(await twRes.json());
+      }
+      if (bankRes.ok) {
+        const bankJson = await bankRes.json();
+        const ba = bankJson.bankAccount;
+        if (ba) {
+          setBankHolderName(ba.bankAccountHolderName || '');
+          setBankAccountMasked(ba.bankAccountNumberMasked || '');
+          setBankIfscCode(ba.bankIfscCode || '');
+          setBankName(ba.bankName || '');
+          setDriverUpiId(ba.upiId || '');
+          setBankVerified(Boolean(ba.bankDetailsVerified));
+        }
       }
     } catch (err) {
       console.error('Failed to load driver dashboard:', err);
@@ -215,7 +275,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
         <div className="bg-white rounded-2xl border border-slate-200 p-8 space-y-4">
           <h1 className="text-xl font-bold text-[#14213D]">Sign In Required</h1>
           <p className="text-sm text-slate-600">
-            Sign in to manage your published rides, tripwise PayU payments, and 10% Commission Wallet.
+            Sign in to manage your published rides, tripwise Cashfree PG payments, bank payouts, and 10% Commission Wallet.
           </p>
           <button
             type="button"
@@ -269,37 +329,75 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
   const hasPendingSettlementSubmission = (walletData?.settlements || []).some(
     (s) => s.status === 'payment_verification'
   );
+  const payouts = data.payouts || [];
 
-  const handlePayCommissionViaPayu = async () => {
-    setInitiatingPayu(true);
+  const handleSaveBankAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingBank(true);
     try {
-      const res = await authFetch('/api/payments/payu/initiate', {
+      const res = await authFetch('/api/driver/bank-account', {
+        method: 'PUT',
+        body: JSON.stringify({
+          bankAccountHolderName: bankHolderName,
+          bankAccountNumber: bankAccountNumber.trim() || undefined,
+          bankIfscCode: bankIfscCode.trim().toUpperCase(),
+          bankName,
+          upiId: driverUpiId,
+        }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(d.error || 'Could not save bank account details.', 'error');
+        return;
+      }
+      setBankAccountNumber('');
+      if (d.bankAccount) {
+        setBankAccountMasked(d.bankAccount.bankAccountNumberMasked || '');
+        setBankVerified(Boolean(d.bankAccount.bankDetailsVerified));
+      }
+      showToast(
+        d.releasedPendingPayouts > 0
+          ? `Bank account saved & ${d.releasedPendingPayouts} completed trip payout(s) released!`
+          : 'Driver bank account saved for post-trip & End-of-Day payouts.',
+        'success'
+      );
+      await loadDashboard();
+    } catch {
+      showToast('Network error saving bank account details.', 'error');
+    } finally {
+      setSavingBank(false);
+    }
+  };
+
+  const handlePayCommissionViaCashfree = async () => {
+    setInitiatingCashfree(true);
+    try {
+      const res = await authFetch('/api/payments/cashfree/initiate', {
         method: 'POST',
         body: JSON.stringify({ purpose: 'driver_commission' }),
       });
-      const d = await res.json();
+      const d = await res.json().catch(() => ({}));
       if (!res.ok) {
-        showToast(d.error || 'Could not initiate PayU commission payment.', 'error');
+        showToast(d.error || 'Could not initiate Cashfree commission payment.', 'error');
         return;
       }
-      setPayuCommInit({
+      setCashfreeCommInit({
         purpose: 'driver_commission',
         orderId: d.orderId,
+        cfOrderId: d.cfOrderId,
+        paymentSessionId: d.paymentSessionId,
         txnToken: d.txnToken,
         mid: d.mid,
         env: d.env,
-        host: d.host,
         mode: d.mode,
         amountPaise: d.amountPaise,
         amountInr: d.amountInr,
         rideCount: d.rideCount,
-        paymentUrl: d.paymentUrl,
-        oauthVerified: d.oauthVerified,
       });
     } catch {
-      showToast('Network error connecting to PayU PG.', 'error');
+      showToast('Network error connecting to Cashfree PG.', 'error');
     } finally {
-      setInitiatingPayu(false);
+      setInitiatingCashfree(false);
     }
   };
 
@@ -314,7 +412,12 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
         showToast(d.error || 'Action failed.', 'error');
         return;
       }
-      showToast(`Booking ${decision}ed.`, 'success');
+      showToast(
+        decision === 'accept'
+          ? 'Booking accepted. Your mobile number has been shared with the rider.'
+          : 'Booking rejected.',
+        'success'
+      );
       await loadDashboard();
     } catch {
       showToast('Network error updating booking.', 'error');
@@ -334,10 +437,10 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
       }
       showToast(
         status === 'completed'
-          ? 'Ride completed. 10% platform commission updated in your Driver Wallet.'
+          ? 'Trip completed! 10% commission recorded & 90% driver bank payouts queued/released.'
           : status === 'cancelled'
           ? 'Ride cancelled cleanly with ₹0 commission.'
-          : 'Ride marked as active.',
+          : 'Trip started! Riders can now pay full fare via Cashfree PG.',
         'success'
       );
       await Promise.all([loadDashboard(), refreshProfile()]);
@@ -416,14 +519,14 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
           {pendingPaise > 0 && !hasPendingSettlementSubmission && (
             <button
               type="button"
-              disabled={initiatingPayu}
-              onClick={handlePayCommissionViaPayu}
+              disabled={initiatingCashfree}
+              onClick={handlePayCommissionViaCashfree}
               className="px-4 py-2 rounded-xl bg-[#0B7A53] hover:bg-[#096444] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
             >
               <IndianRupee className="w-3.5 h-3.5 text-emerald-200" />
-              {initiatingPayu
-                ? 'Connecting PayU...'
-                : `Pay Commission via PayU PG (${formatINR(pendingPaise)})`}
+              {initiatingCashfree
+                ? 'Connecting Cashfree...'
+                : `Pay Commission via Cashfree PG (${formatINR(pendingPaise)})`}
             </button>
           )}
           <button
@@ -463,7 +566,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
           }`}
         >
           <Wallet className="w-3.5 h-3.5 text-[#20A66A]" />
-          <span>Wallet</span>
+          <span>Wallet &amp; Bank Payouts</span>
           {pendingPaise > 0 && (
             <span className="font-mono tabular-nums text-[11px] font-bold text-amber-700">
               ({formatINR(pendingPaise)} due)
@@ -482,7 +585,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
           }`}
         >
           <CreditCard className="w-3.5 h-3.5 text-[#20A66A]" />
-          <span>Tripwise PayU Payments ({tripwiseData?.summary.totalTrips ?? 0})</span>
+          <span>Tripwise Cashfree Payments ({tripwiseData?.summary.totalTrips ?? 0})</span>
         </button>
         <button
           type="button"
@@ -512,18 +615,18 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
                 {wallet?.restrictionReason || DRIVER_RESTRICTION_MESSAGE}
               </p>
               <p className="text-xs text-red-700">
-                Your profile, trip history, and earnings are completely safe. Settle your pending balance via PayU PG to restore instant ride eligibility.
+                Your profile, trip history, and earnings are completely safe. Settle your pending balance via Cashfree PG to restore instant ride eligibility.
               </p>
             </div>
           </div>
           {pendingPaise > 0 && !hasPendingSettlementSubmission && (
             <button
               type="button"
-              disabled={initiatingPayu}
-              onClick={handlePayCommissionViaPayu}
+              disabled={initiatingCashfree}
+              onClick={handlePayCommissionViaCashfree}
               className="px-5 py-2.5 rounded-xl bg-red-700 hover:bg-red-800 text-white text-xs font-bold shrink-0 cursor-pointer"
             >
-              Pay {formatINR(pendingPaise)} via PayU PG
+              Pay {formatINR(pendingPaise)} via Cashfree PG
             </button>
           )}
         </div>
@@ -555,11 +658,11 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
           {!hasPendingSettlementSubmission && (
             <button
               type="button"
-              disabled={initiatingPayu}
-              onClick={handlePayCommissionViaPayu}
+              disabled={initiatingCashfree}
+              onClick={handlePayCommissionViaCashfree}
               className="px-4 py-2 rounded-xl bg-[#0B7A53] text-white text-xs font-semibold shrink-0 cursor-pointer"
             >
-              Pay {formatINR(pendingPaise)} via PayU PG
+              Pay {formatINR(pendingPaise)} via Cashfree PG
             </button>
           )}
         </div>
@@ -578,306 +681,491 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
         />
       )}
 
-      {/* TAB: WALLET */}
+      {/* TAB: WALLET & BANK PAYOUTS */}
       {activeTab === 'wallet' && (
-        <section className="bg-white rounded-2xl border border-slate-200 p-5 sm:p-6 space-y-6">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5">
-              <div className="w-9 h-9 rounded-xl bg-[#14213D] text-white flex items-center justify-center">
-                <Wallet className="w-4 h-4 text-[#20A66A]" />
+        <div className="space-y-6">
+          {/* Driver Bank Account Setup for Auto-Release / EOD Settlement */}
+          <section className="bg-white rounded-2xl border border-slate-200 p-5 sm:p-6 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-emerald-50 border border-emerald-200 text-[#0B7A53] flex items-center justify-center">
+                  <Building2 className="w-4 h-4" />
+                </div>
+                <div>
+                  <h2 className="text-base font-bold text-[#14213D]">
+                    Driver Bank Account for Trip Payouts (90% Net)
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    When an entire trip is completed and rider payment is settled via Cashfree, 90% net fare is released here (or automatically by 11:59 PM IST End of Day).
+                  </p>
+                </div>
+              </div>
+              <span
+                className={`text-xs font-bold px-3 py-1 rounded-lg border ${
+                  bankVerified
+                    ? 'bg-emerald-50 border-emerald-200 text-[#0B7A53]'
+                    : 'bg-amber-50 border-amber-200 text-amber-800'
+                }`}
+              >
+                {bankVerified
+                  ? `Verified · ${bankAccountMasked || 'Account Linked'}`
+                  : 'Bank Details Needed'}
+              </span>
+            </div>
+
+            <form onSubmit={handleSaveBankAccount} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  Account Holder Name *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={bankHolderName}
+                  onChange={(e) => setBankHolderName(e.target.value)}
+                  placeholder="Full name as per bank"
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs"
+                />
               </div>
               <div>
-                <h2 className="text-base font-bold text-[#14213D]">Driver Commission Wallet (90% / 10% Split)</h2>
-                <p className="text-xs text-slate-500">
-                  Track completed rides, PayU PG collections, driver earnings, and instant PayU PG commission settlements.
-                </p>
+                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  Account Number {bankAccountMasked ? `(${bankAccountMasked})` : '*'}
+                </label>
+                <input
+                  type="text"
+                  required={!bankAccountMasked}
+                  value={bankAccountNumber}
+                  onChange={(e) => setBankAccountNumber(e.target.value.replace(/\D/g, ''))}
+                  placeholder={bankAccountMasked ? 'Enter new to update' : '8–20 digit account no.'}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 font-mono text-xs"
+                />
               </div>
-            </div>
-            <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
-                disabled={downloadingCsv}
-                onClick={handleDownloadCsv}
-                className="px-3.5 py-2 rounded-xl border border-slate-200 text-[#14213D] hover:bg-slate-50 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-              >
-                <Download className="w-3.5 h-3.5" />
-                {downloadingCsv ? 'Preparing CSV...' : 'Download Statement CSV'}
-              </button>
-              {pendingPaise > 0 && !hasPendingSettlementSubmission && (
-                <button
-                  type="button"
-                  disabled={initiatingPayu}
-                  onClick={handlePayCommissionViaPayu}
-                  className="px-3.5 py-2 rounded-xl bg-[#0B7A53] hover:bg-[#096444] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  <CreditCard className="w-3.5 h-3.5 text-emerald-200" />
-                  {initiatingPayu ? 'Opening PayU...' : 'Pay Commission via PayU PG'}
-                </button>
-              )}
-            </div>
-          </div>
-
-          {pendingPaise > 0 && !hasPendingSettlementSubmission && (
-            <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="space-y-0.5">
-                <div className="text-xs font-bold text-[#0B7A53]">
-                  Outstanding Platform Commission:{' '}
-                  <span className="font-mono tabular-nums">{formatINR(pendingPaise)}</span> ({unpaidCount} unpaid ride
-                  {unpaidCount === 1 ? '' : 's'})
-                </div>
-                <p className="text-xs text-slate-600">
-                  Settle directly using PayU Payment Gateway (UPI, Wallets, Cards, NetBanking) for instant server-side verification and automatic eligibility restoration.
-                </p>
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  IFSC Code *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={bankIfscCode}
+                  onChange={(e) => setBankIfscCode(e.target.value.toUpperCase())}
+                  placeholder="HDFC0000512"
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 font-mono text-xs uppercase"
+                />
               </div>
-              <button
-                type="button"
-                disabled={initiatingPayu}
-                onClick={handlePayCommissionViaPayu}
-                className="px-4 py-2 rounded-xl bg-[#0B7A53] hover:bg-[#096444] text-white text-xs font-bold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
-              >
-                <CreditCard className="w-3.5 h-3.5 text-emerald-200" />
-                {initiatingPayu ? 'Starting...' : `Pay ${formatINR(pendingPaise)} via PayU PG`}
-              </button>
-            </div>
-          )}
-
-          {/* 7 Wallet Metrics */}
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-3">
-            <div className="rounded-xl border border-slate-200 bg-[#F8FAFC] p-4">
-              <div className="text-[11px] font-semibold text-slate-500">Total Completed Rides</div>
-              <div className="text-xl font-extrabold font-mono tabular-nums text-[#14213D] mt-1">
-                {wallet?.totalCompletedRides ?? data.summary.completedTrips}
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  Bank Name *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={bankName}
+                  onChange={(e) => setBankName(e.target.value)}
+                  placeholder="HDFC / SBI / ICICI"
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs"
+                />
               </div>
-            </div>
-            <div className="rounded-xl border border-slate-200 bg-[#F8FAFC] p-4">
-              <div className="text-[11px] font-semibold text-slate-500">Total Trip Value</div>
-              <div className="text-xl font-extrabold font-mono tabular-nums text-[#14213D] mt-1">
-                {formatINR(wallet?.totalTripValuePaise ?? 0)}
-              </div>
-            </div>
-            <div className="rounded-xl border border-slate-200 bg-[#F8FAFC] p-4">
-              <div className="text-[11px] font-semibold text-slate-500">Driver Earnings (90%)</div>
-              <div className="text-xl font-extrabold font-mono tabular-nums text-[#20A66A] mt-1">
-                {formatINR(wallet?.totalDriverEarningsPaise ?? data.summary.totalEarnedPaise)}
-              </div>
-            </div>
-            <div className="rounded-xl border border-slate-200 bg-[#F8FAFC] p-4">
-              <div className="text-[11px] font-semibold text-slate-500">Earned Commission (10%)</div>
-              <div className="text-xl font-extrabold font-mono tabular-nums text-[#14213D] mt-1">
-                {formatINR(wallet?.totalCommissionGeneratedPaise ?? data.summary.totalCommissionPaise)}
-              </div>
-            </div>
-            <div className="rounded-xl border border-slate-200 bg-[#F8FAFC] p-4">
-              <div className="text-[11px] font-semibold text-slate-500">Commission Paid</div>
-              <div className="text-xl font-extrabold font-mono tabular-nums text-[#20A66A] mt-1">
-                {formatINR(wallet?.commissionAlreadyPaidPaise ?? data.summary.paidCommissionPaise)}
-              </div>
-            </div>
-            <div className="rounded-xl border border-slate-200 bg-[#F8FAFC] p-4">
-              <div className="text-[11px] font-semibold text-slate-500">Pending Commission</div>
-              <div
-                className={`text-xl font-extrabold font-mono tabular-nums mt-1 ${
-                  pendingPaise > 0 ? 'text-amber-700' : 'text-[#20A66A]'
-                }`}
-              >
-                {formatINR(pendingPaise)}
-              </div>
-            </div>
-            <div className="rounded-xl border border-slate-200 bg-[#F8FAFC] p-4">
-              <div className="text-[11px] font-semibold text-slate-500">Unpaid Rides</div>
-              <div
-                className={`text-xl font-extrabold font-mono tabular-nums mt-1 ${
-                  unpaidCount >= 2 ? 'text-red-700' : unpaidCount === 1 ? 'text-amber-700' : 'text-[#14213D]'
-                }`}
-              >
-                {unpaidCount} / {wallet?.maxAllowedUnpaidRides ?? 2}
-              </div>
-              <div className="text-[11px] font-semibold text-slate-600 mt-0.5 truncate">{statusLabel}</div>
-            </div>
-          </div>
-
-          {/* Per-Ride Commission Status Breakdown */}
-          <div className="space-y-3 pt-2">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-              <h3 className="text-sm font-bold text-[#14213D]">
-                Commission Status Breakdown per Ride ({walletData?.transactions.length ?? 0})
-              </h3>
-              <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg text-[11px]">
-                {[
-                  { id: 'all', label: 'All' },
-                  { id: 'pending', label: 'Pending' },
-                  { id: 'payment_verification', label: 'In Verification' },
-                  { id: 'paid', label: 'Paid' },
-                  { id: 'reversed', label: 'Reversed' },
-                ].map((f) => (
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  UPI ID (Optional)
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={driverUpiId}
+                    onChange={(e) => setDriverUpiId(e.target.value)}
+                    placeholder="driver@upi"
+                    className="w-full h-10 px-3 rounded-xl border border-slate-200 font-mono text-xs"
+                  />
                   <button
-                    key={f.id}
-                    type="button"
-                    onClick={() => setWalletStatusFilter(f.id as typeof walletStatusFilter)}
-                    className={`px-2.5 py-1 rounded-md font-semibold cursor-pointer ${
-                      walletStatusFilter === f.id
-                        ? 'bg-white text-[#14213D] shadow-sm'
-                        : 'text-slate-600 hover:text-[#14213D]'
-                    }`}
+                    type="submit"
+                    disabled={savingBank}
+                    className="h-10 px-4 rounded-xl bg-[#14213D] hover:bg-[#1e2f54] disabled:opacity-60 text-white text-xs font-semibold shrink-0 cursor-pointer"
                   >
-                    {f.label}
+                    {savingBank ? 'Saving...' : 'Save'}
                   </button>
-                ))}
+                </div>
               </div>
-            </div>
+            </form>
 
-            {!walletData?.transactions.length ? (
-              <p className="text-xs text-slate-500">
-                No completed ride commissions yet. Complete a ride to record your 90% earnings and 10% platform commission.
-              </p>
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-xs text-left">
-                  <thead>
-                    <tr className="border-b border-slate-200 text-slate-500">
-                      <th className="py-2 pr-4">Ride / Corridor</th>
-                      <th className="py-2 pr-4">Passenger &amp; PayU Status</th>
-                      <th className="py-2 pr-4 text-right">Trip Fare</th>
-                      <th className="py-2 pr-4 text-right">Driver (90%)</th>
-                      <th className="py-2 pr-4 text-right">Commission (10%)</th>
-                      <th className="py-2 pr-4">Commission Status</th>
-                      <th className="py-2">PayU Txn / Date</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {walletData.transactions
-                      .filter((t) => walletStatusFilter === 'all' || t.status === walletStatusFilter)
-                      .map((t) => (
-                        <tr key={t.id}>
-                          <td className="py-2.5 pr-4">
-                            <div className="font-semibold text-[#14213D]">
-                              {t.originCity} → {t.destinationCity}
-                            </div>
-                            <div className="text-[11px] font-mono text-slate-400">{t.rideId.slice(0, 8)}</div>
-                          </td>
-                          <td className="py-2.5 pr-4">
-                            <div className="font-medium text-[#14213D]">{t.passengerName}</div>
-                            <div className="text-[11px] text-slate-500">
-                              {formatPayuStatusLabel(t.bookingPaymentStatus)}
-                            </div>
+            {/* Bank Payouts Ledger */}
+            <div className="pt-2 border-t border-slate-100 space-y-2.5">
+              <h3 className="text-sm font-bold text-[#14213D]">
+                Completed Trip Bank Payouts ({payouts.length})
+              </h3>
+              {payouts.length === 0 ? (
+                <p className="text-xs text-slate-500">
+                  No completed trip bank payouts yet. Complete a trip with Cashfree-paid riders to view payout releases and End-of-Day settlements here.
+                </p>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs text-left">
+                    <thead>
+                      <tr className="border-b border-slate-200 text-slate-500">
+                        <th className="py-2 pr-4">Booking / Trip</th>
+                        <th className="py-2 pr-4 text-right">Gross Bill</th>
+                        <th className="py-2 pr-4 text-right">10% Fee</th>
+                        <th className="py-2 pr-4 text-right">90% Bank Payout</th>
+                        <th className="py-2 pr-4">Payout Status</th>
+                        <th className="py-2 pr-4">Due / EOD Cutoff</th>
+                        <th className="py-2">Bank Ref / Account</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {payouts.map((p) => (
+                        <tr key={p.id}>
+                          <td className="py-2.5 pr-4 font-mono text-[11px] text-[#14213D]">
+                            Ride #{p.rideId.slice(0, 8)} · Booking #{p.bookingId.slice(0, 8)}
                           </td>
                           <td className="py-2.5 pr-4 text-right font-mono tabular-nums">
-                            {formatINR(t.commissionableAmountPaise)}
+                            {formatINR(p.grossPaise)}
                           </td>
-                          <td className="py-2.5 pr-4 text-right font-mono tabular-nums text-[#20A66A] font-semibold">
-                            {formatINR(t.driverNetPaise)}
+                          <td className="py-2.5 pr-4 text-right font-mono tabular-nums text-slate-600">
+                            {formatINR(p.commissionDeductedPaise)}
                           </td>
-                          <td className="py-2.5 pr-4 text-right font-mono tabular-nums font-bold text-[#14213D]">
-                            {formatINR(t.adminCommissionPaise)}
+                          <td className="py-2.5 pr-4 text-right font-mono tabular-nums font-bold text-[#20A66A]">
+                            {formatINR(p.netPayoutPaise)}
                           </td>
-                          <td className="py-2.5 pr-4 font-semibold capitalize">
+                          <td className="py-2.5 pr-4 font-semibold">
                             <span
                               className={
-                                t.status === 'paid'
+                                p.payoutStatus === 'released'
                                   ? 'text-[#20A66A]'
-                                  : t.status === 'payment_verification'
-                                  ? 'text-sky-700'
-                                  : t.status === 'rejected'
+                                  : p.payoutStatus === 'bank_details_required'
                                   ? 'text-red-700'
-                                  : t.status === 'reversed'
-                                  ? 'text-slate-400'
                                   : 'text-amber-700'
                               }
                             >
-                              {t.status.replace('_', ' ')}
+                              {formatPayoutStatusLabel(p.payoutStatus)}
                             </span>
                           </td>
-                          <td className="py-2.5 text-slate-500 font-mono">
-                            <div>{t.paymentReference || '—'}</div>
-                            <div className="text-[10px]">
-                              {new Date(t.createdAt).toLocaleDateString('en-IN', {
-                                day: 'numeric',
-                                month: 'short',
-                                year: 'numeric',
-                              })}
-                            </div>
+                          <td className="py-2.5 pr-4 text-slate-500 tabular-nums">
+                            {p.settledAt
+                              ? `Settled ${new Date(p.settledAt).toLocaleString('en-IN', {
+                                  dateStyle: 'short',
+                                  timeStyle: 'short',
+                                })}`
+                              : p.payoutDueAt
+                              ? `EOD ${new Date(p.payoutDueAt).toLocaleString('en-IN', {
+                                  dateStyle: 'short',
+                                  timeStyle: 'short',
+                                })}`
+                              : '—'}
+                          </td>
+                          <td className="py-2.5 font-mono text-[11px] text-slate-600">
+                            {p.upiOrBankRef || p.bankAccountMasked || '—'}
                           </td>
                         </tr>
                       ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </section>
 
-          {/* Settlement History */}
-          {(walletData?.settlements.length ?? 0) > 0 && (
-            <div className="space-y-2.5 pt-3 border-t border-slate-100">
-              <h3 className="text-sm font-bold text-[#14213D]">
-                PayU PG Commission Settlements ({walletData?.settlements.length})
-              </h3>
-              <div className="overflow-x-auto">
-                <table className="w-full text-xs text-left">
-                  <thead>
-                    <tr className="border-b border-slate-200 text-slate-500">
-                      <th className="py-2 pr-4">UTR / PayU Txn</th>
-                      <th className="py-2 pr-4 text-right">Amount</th>
-                      <th className="py-2 pr-4">Rides</th>
-                      <th className="py-2 pr-4">Status</th>
-                      <th className="py-2 pr-4">Gateway Remarks</th>
-                      <th className="py-2 pr-4">Submitted</th>
-                      <th className="py-2 text-right">Receipt</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {walletData!.settlements.map((s) => (
-                      <tr key={s.id}>
-                        <td className="py-2.5 pr-4 font-mono font-semibold text-[#14213D]">{s.utrNumber}</td>
-                        <td className="py-2.5 pr-4 text-right font-mono tabular-nums font-bold">
-                          {formatINR(s.amountPaise)}
-                        </td>
-                        <td className="py-2.5 pr-4 font-mono tabular-nums">{s.rideCount}</td>
-                        <td className="py-2.5 pr-4 font-semibold capitalize">
-                          <span
-                            className={
-                              s.status === 'approved'
-                                ? 'text-[#20A66A]'
-                                : s.status === 'rejected'
-                                ? 'text-red-700'
-                                : 'text-sky-700'
-                            }
-                          >
-                            {s.status.replace('_', ' ')}
-                          </span>
-                        </td>
-                        <td className="py-2.5 pr-4 text-slate-600">{s.adminNotes || 'Verified'}</td>
-                        <td className="py-2.5 pr-4 text-slate-500 tabular-nums">
-                          {new Date(s.createdAt).toLocaleString('en-IN', {
-                            dateStyle: 'medium',
-                            timeStyle: 'short',
-                          })}
-                        </td>
-                        <td className="py-2.5 text-right">
-                          {s.screenshotDataUrl && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setReceiptPreview({
-                                  utrNumber: s.utrNumber,
-                                  amountPaise: s.amountPaise,
-                                  screenshotDataUrl: s.screenshotDataUrl!,
-                                  adminNotes: s.adminNotes,
-                                })
-                              }
-                              className="px-2.5 py-1 rounded-lg border border-slate-200 text-[#14213D] font-semibold inline-flex items-center gap-1 cursor-pointer"
-                            >
-                              <Eye className="w-3 h-3 text-[#20A66A]" /> Receipt
-                            </button>
-                          )}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+          <section className="bg-white rounded-2xl border border-slate-200 p-5 sm:p-6 space-y-6">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-[#14213D] text-white flex items-center justify-center">
+                  <Wallet className="w-4 h-4 text-[#20A66A]" />
+                </div>
+                <div>
+                  <h2 className="text-base font-bold text-[#14213D]">
+                    Driver Commission Wallet (90% / 10% Per-Person Split)
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    Track completed rides, Cashfree PG collections, driver earnings, and instant Cashfree PG commission settlements.
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  disabled={downloadingCsv}
+                  onClick={handleDownloadCsv}
+                  className="px-3.5 py-2 rounded-xl border border-slate-200 text-[#14213D] hover:bg-slate-50 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  {downloadingCsv ? 'Preparing CSV...' : 'Download Statement CSV'}
+                </button>
+                {pendingPaise > 0 && !hasPendingSettlementSubmission && (
+                  <button
+                    type="button"
+                    disabled={initiatingCashfree}
+                    onClick={handlePayCommissionViaCashfree}
+                    className="px-3.5 py-2 rounded-xl bg-[#0B7A53] hover:bg-[#096444] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <CreditCard className="w-3.5 h-3.5 text-emerald-200" />
+                    {initiatingCashfree ? 'Opening Cashfree...' : 'Pay Commission via Cashfree PG'}
+                  </button>
+                )}
               </div>
             </div>
-          )}
-        </section>
+
+            {pendingPaise > 0 && !hasPendingSettlementSubmission && (
+              <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="space-y-0.5">
+                  <div className="text-xs font-bold text-[#0B7A53]">
+                    Outstanding Platform Commission:{' '}
+                    <span className="font-mono tabular-nums">{formatINR(pendingPaise)}</span> ({unpaidCount} unpaid ride
+                    {unpaidCount === 1 ? '' : 's'})
+                  </div>
+                  <p className="text-xs text-slate-600">
+                    Settle directly using Cashfree Payment Gateway (UPI, Wallets, Cards, NetBanking) for instant server-side verification and automatic eligibility restoration.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={initiatingCashfree}
+                  onClick={handlePayCommissionViaCashfree}
+                  className="px-4 py-2 rounded-xl bg-[#0B7A53] hover:bg-[#096444] text-white text-xs font-bold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+                >
+                  <CreditCard className="w-3.5 h-3.5 text-emerald-200" />
+                  {initiatingCashfree ? 'Starting...' : `Pay ${formatINR(pendingPaise)} via Cashfree PG`}
+                </button>
+              </div>
+            )}
+
+            {/* 7 Wallet Metrics */}
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-3">
+              <div className="rounded-xl border border-slate-200 bg-[#F8FAFC] p-4">
+                <div className="text-[11px] font-semibold text-slate-500">Total Completed Rides</div>
+                <div className="text-xl font-extrabold font-mono tabular-nums text-[#14213D] mt-1">
+                  {wallet?.totalCompletedRides ?? data.summary.completedTrips}
+                </div>
+              </div>
+              <div className="rounded-xl border border-slate-200 bg-[#F8FAFC] p-4">
+                <div className="text-[11px] font-semibold text-slate-500">Total Trip Value</div>
+                <div className="text-xl font-extrabold font-mono tabular-nums text-[#14213D] mt-1">
+                  {formatINR(wallet?.totalTripValuePaise ?? 0)}
+                </div>
+              </div>
+              <div className="rounded-xl border border-slate-200 bg-[#F8FAFC] p-4">
+                <div className="text-[11px] font-semibold text-slate-500">Driver Earnings (90%)</div>
+                <div className="text-xl font-extrabold font-mono tabular-nums text-[#20A66A] mt-1">
+                  {formatINR(wallet?.totalDriverEarningsPaise ?? data.summary.totalEarnedPaise)}
+                </div>
+              </div>
+              <div className="rounded-xl border border-slate-200 bg-[#F8FAFC] p-4">
+                <div className="text-[11px] font-semibold text-slate-500">Earned Commission (10%)</div>
+                <div className="text-xl font-extrabold font-mono tabular-nums text-[#14213D] mt-1">
+                  {formatINR(wallet?.totalCommissionGeneratedPaise ?? data.summary.totalCommissionPaise)}
+                </div>
+              </div>
+              <div className="rounded-xl border border-slate-200 bg-[#F8FAFC] p-4">
+                <div className="text-[11px] font-semibold text-slate-500">Commission Paid</div>
+                <div className="text-xl font-extrabold font-mono tabular-nums text-[#20A66A] mt-1">
+                  {formatINR(wallet?.commissionAlreadyPaidPaise ?? data.summary.paidCommissionPaise)}
+                </div>
+              </div>
+              <div className="rounded-xl border border-slate-200 bg-[#F8FAFC] p-4">
+                <div className="text-[11px] font-semibold text-slate-500">Pending Commission</div>
+                <div
+                  className={`text-xl font-extrabold font-mono tabular-nums mt-1 ${
+                    pendingPaise > 0 ? 'text-amber-700' : 'text-[#20A66A]'
+                  }`}
+                >
+                  {formatINR(pendingPaise)}
+                </div>
+              </div>
+              <div className="rounded-xl border border-slate-200 bg-[#F8FAFC] p-4">
+                <div className="text-[11px] font-semibold text-slate-500">Unpaid Rides</div>
+                <div
+                  className={`text-xl font-extrabold font-mono tabular-nums mt-1 ${
+                    unpaidCount >= 2 ? 'text-red-700' : unpaidCount === 1 ? 'text-amber-700' : 'text-[#14213D]'
+                  }`}
+                >
+                  {unpaidCount} / {wallet?.maxAllowedUnpaidRides ?? 2}
+                </div>
+                <div className="text-[11px] font-semibold text-slate-600 mt-0.5 truncate">{statusLabel}</div>
+              </div>
+            </div>
+
+            {/* Per-Ride Commission Status Breakdown */}
+            <div className="space-y-3 pt-2">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <h3 className="text-sm font-bold text-[#14213D]">
+                  Commission Status Breakdown per Ride ({walletData?.transactions.length ?? 0})
+                </h3>
+                <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg text-[11px]">
+                  {[
+                    { id: 'all', label: 'All' },
+                    { id: 'pending', label: 'Pending' },
+                    { id: 'payment_verification', label: 'In Verification' },
+                    { id: 'paid', label: 'Paid' },
+                    { id: 'reversed', label: 'Reversed' },
+                  ].map((f) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => setWalletStatusFilter(f.id as typeof walletStatusFilter)}
+                      className={`px-2.5 py-1 rounded-md font-semibold cursor-pointer ${
+                        walletStatusFilter === f.id
+                          ? 'bg-white text-[#14213D] shadow-sm'
+                          : 'text-slate-600 hover:text-[#14213D]'
+                      }`}
+                    >
+                      {f.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {!walletData?.transactions.length ? (
+                <p className="text-xs text-slate-500">
+                  No completed ride commissions yet. Complete a ride to record your 90% earnings and 10% platform commission.
+                </p>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs text-left">
+                    <thead>
+                      <tr className="border-b border-slate-200 text-slate-500">
+                        <th className="py-2 pr-4">Ride / Corridor</th>
+                        <th className="py-2 pr-4">Passenger &amp; Cashfree Status</th>
+                        <th className="py-2 pr-4 text-right">Trip Fare</th>
+                        <th className="py-2 pr-4 text-right">Driver (90%)</th>
+                        <th className="py-2 pr-4 text-right">Commission (10%)</th>
+                        <th className="py-2 pr-4">Commission Status</th>
+                        <th className="py-2">Cashfree Ref / Date</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {walletData.transactions
+                        .filter((t) => walletStatusFilter === 'all' || t.status === walletStatusFilter)
+                        .map((t) => (
+                          <tr key={t.id}>
+                            <td className="py-2.5 pr-4">
+                              <div className="font-semibold text-[#14213D]">
+                                {t.originCity} → {t.destinationCity}
+                              </div>
+                              <div className="text-[11px] font-mono text-slate-400">{t.rideId.slice(0, 8)}</div>
+                            </td>
+                            <td className="py-2.5 pr-4">
+                              <div className="font-medium text-[#14213D]">{t.passengerName}</div>
+                              <div className="text-[11px] text-slate-500">
+                                {formatCashfreeStatusLabel(t.bookingPaymentStatus)}
+                              </div>
+                            </td>
+                            <td className="py-2.5 pr-4 text-right font-mono tabular-nums">
+                              {formatINR(t.commissionableAmountPaise)}
+                            </td>
+                            <td className="py-2.5 pr-4 text-right font-mono tabular-nums text-[#20A66A] font-semibold">
+                              {formatINR(t.driverNetPaise)}
+                            </td>
+                            <td className="py-2.5 pr-4 text-right font-mono tabular-nums font-bold text-[#14213D]">
+                              {formatINR(t.adminCommissionPaise)}
+                            </td>
+                            <td className="py-2.5 pr-4 font-semibold capitalize">
+                              <span
+                                className={
+                                  t.status === 'paid'
+                                    ? 'text-[#20A66A]'
+                                    : t.status === 'payment_verification'
+                                    ? 'text-sky-700'
+                                    : t.status === 'rejected'
+                                    ? 'text-red-700'
+                                    : t.status === 'reversed'
+                                    ? 'text-slate-400'
+                                    : 'text-amber-700'
+                                }
+                              >
+                                {t.status.replace('_', ' ')}
+                              </span>
+                            </td>
+                            <td className="py-2.5 text-slate-500 font-mono">
+                              <div>{t.paymentReference || '—'}</div>
+                              <div className="text-[10px]">
+                                {new Date(t.createdAt).toLocaleDateString('en-IN', {
+                                  day: 'numeric',
+                                  month: 'short',
+                                  year: 'numeric',
+                                })}
+                              </div>
+                            </td>
+                          </tr>
+                        ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+
+            {/* Settlement History */}
+            {(walletData?.settlements.length ?? 0) > 0 && (
+              <div className="space-y-2.5 pt-3 border-t border-slate-100">
+                <h3 className="text-sm font-bold text-[#14213D]">
+                  Cashfree PG Commission Settlements ({walletData?.settlements.length})
+                </h3>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs text-left">
+                    <thead>
+                      <tr className="border-b border-slate-200 text-slate-500">
+                        <th className="py-2 pr-4">UTR / Cashfree Ref</th>
+                        <th className="py-2 pr-4 text-right">Amount</th>
+                        <th className="py-2 pr-4">Rides</th>
+                        <th className="py-2 pr-4">Status</th>
+                        <th className="py-2 pr-4">Gateway Remarks</th>
+                        <th className="py-2 pr-4">Submitted</th>
+                        <th className="py-2 text-right">Receipt</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {walletData!.settlements.map((s) => (
+                        <tr key={s.id}>
+                          <td className="py-2.5 pr-4 font-mono font-semibold text-[#14213D]">{s.utrNumber}</td>
+                          <td className="py-2.5 pr-4 text-right font-mono tabular-nums font-bold">
+                            {formatINR(s.amountPaise)}
+                          </td>
+                          <td className="py-2.5 pr-4 font-mono tabular-nums">{s.rideCount}</td>
+                          <td className="py-2.5 pr-4 font-semibold capitalize">
+                            <span
+                              className={
+                                s.status === 'approved'
+                                  ? 'text-[#20A66A]'
+                                  : s.status === 'rejected'
+                                  ? 'text-red-700'
+                                  : 'text-sky-700'
+                              }
+                            >
+                              {s.status.replace('_', ' ')}
+                            </span>
+                          </td>
+                          <td className="py-2.5 pr-4 text-slate-600">{s.adminNotes || 'Verified'}</td>
+                          <td className="py-2.5 pr-4 text-slate-500 tabular-nums">
+                            {new Date(s.createdAt).toLocaleString('en-IN', {
+                              dateStyle: 'medium',
+                              timeStyle: 'short',
+                            })}
+                          </td>
+                          <td className="py-2.5 text-right">
+                            {s.screenshotDataUrl && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setReceiptPreview({
+                                    utrNumber: s.utrNumber,
+                                    amountPaise: s.amountPaise,
+                                    screenshotDataUrl: s.screenshotDataUrl!,
+                                    adminNotes: s.adminNotes,
+                                  })
+                                }
+                                className="px-2.5 py-1 rounded-lg border border-slate-200 text-[#14213D] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <Eye className="w-3 h-3 text-[#20A66A]" /> Receipt
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+          </section>
+        </div>
       )}
 
       {/* TAB: RIDES & BOOKING REQUESTS */}
@@ -905,7 +1193,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
                           month: 'short',
                         })}{' '}
                         · Booking: <span className="font-semibold capitalize">{br.bookingStatus}</span> ·{' '}
-                        <span className="font-semibold">{formatPayuStatusLabel(br.paymentStatus)}</span> · Gross{' '}
+                        <span className="font-semibold">{formatCashfreeStatusLabel(br.paymentStatus)}</span> · Gross{' '}
                         <span className="font-mono font-semibold text-[#14213D]">
                           {formatINR(br.totalPayablePaise)}
                         </span>{' '}
@@ -1012,22 +1300,22 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
         </div>
       )}
 
-      {/* PayU PG Commission Settlement Checkout Modal */}
-      {payuCommInit && (
-        <PayUCheckoutModal
-          initData={payuCommInit}
+      {/* Cashfree PG Commission Settlement Checkout Modal */}
+      {cashfreeCommInit && (
+        <CashfreeCheckoutModal
+          initData={cashfreeCommInit}
           title="Settle Pending Platform Commission"
-          subtitle={`Covers ${payuCommInit.rideCount || unpaidCount} unpaid completed ride(s)`}
-          onSuccess={async ({ payuDetails }) => {
-            setPayuCommInit(null);
+          subtitle={`Covers ${cashfreeCommInit.rideCount || unpaidCount} unpaid completed ride(s)`}
+          onSuccess={async ({ cashfreeDetails }) => {
+            setCashfreeCommInit(null);
             showToast(
-              `Commission settled via PayU PG (Txn ${payuDetails.txnId}). Driver account active!`,
+              `Commission settled via Cashfree PG (Payment ${cashfreeDetails.txnId}). Driver account active!`,
               'success'
             );
             await Promise.all([loadDashboard(), refreshProfile()]);
           }}
           onClose={() => {
-            setPayuCommInit(null);
+            setCashfreeCommInit(null);
           }}
         />
       )}
@@ -1038,9 +1326,9 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
           <div className="bg-white rounded-2xl border border-slate-200 w-full max-w-lg p-5 space-y-4">
             <div className="flex items-start justify-between">
               <div>
-                <h3 className="text-base font-bold text-[#14213D]">PayU PG Settlement Receipt</h3>
+                <h3 className="text-base font-bold text-[#14213D]">Cashfree PG Settlement Receipt</h3>
                 <p className="text-xs font-mono text-slate-500">
-                  UTR / Txn: {receiptPreview.utrNumber} · {formatINR(receiptPreview.amountPaise)}
+                  Ref: {receiptPreview.utrNumber} · {formatINR(receiptPreview.amountPaise)}
                 </p>
               </div>
               <button
@@ -1053,7 +1341,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
             </div>
             <img
               src={receiptPreview.screenshotDataUrl}
-              alt={`PayU receipt ${receiptPreview.utrNumber}`}
+              alt={`Cashfree receipt ${receiptPreview.utrNumber}`}
               className="w-full rounded-xl border border-slate-200"
             />
             {receiptPreview.adminNotes && (
@@ -1065,4 +1353,3 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
     </div>
   );
 }
-

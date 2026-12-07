@@ -8,10 +8,10 @@ declare global {
 
 function pickPostgresConnectionUrl(): string {
   const candidates = [
-    { name: 'DATABASE_URL', value: process.env.DATABASE_URL },
-    { name: 'POSTGRES_URL_NON_POOLING', value: process.env.POSTGRES_URL_NON_POOLING },
     { name: 'POSTGRES_URL', value: process.env.POSTGRES_URL },
     { name: 'POSTGRES_PRISMA_URL', value: process.env.POSTGRES_PRISMA_URL },
+    { name: 'DATABASE_URL', value: process.env.DATABASE_URL },
+    { name: 'POSTGRES_URL_NON_POOLING', value: process.env.POSTGRES_URL_NON_POOLING },
     { name: 'SUPABASE_DB_URL', value: process.env.SUPABASE_DB_URL },
   ];
   for (const candidate of candidates) {
@@ -48,9 +48,9 @@ function buildPoolConfig(): ConstructorParameters<typeof Pool>[0] {
     return {
       connectionString: cleanConn,
       ssl: isLocal ? undefined : { rejectUnauthorized: false },
-      max: process.env.VERCEL ? 3 : 10,
+      max: process.env.VERCEL ? 2 : 5,
       connectionTimeoutMillis: 15000,
-      idleTimeoutMillis: 30000,
+      idleTimeoutMillis: 15000,
       keepAlive: true,
       keepAliveInitialDelayMillis: 10000,
     };

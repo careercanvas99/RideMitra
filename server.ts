@@ -6,6 +6,7 @@ import { fileURLToPath } from 'url';
 import { and, desc, eq, gte, ilike, inArray, lte, or, sql } from 'drizzle-orm';
 import { db } from './src/db/index.ts';
 import {
+  paymentGatewayConfigs,
   auditLogs,
   bookingPassengers,
   bookings,
@@ -62,9 +63,10 @@ import {
   DRIVER_RESTRICTION_MESSAGE,
   DRIVER_VERIFICATION_MESSAGE,
   DRIVER_WARNING_MESSAGE,
+  getEndOfIstDayDate,
 } from './src/lib/commission.ts';
 import type { CommissionRuleInput, CommissionType } from './src/lib/commission.ts';
-import { findCityCoordinates, haversineDistanceKm } from './src/lib/indianCities.ts';
+import { filterIndianCities, findCityCoordinates, haversineDistanceKm } from './src/lib/indianCities.ts';
 import {
   buildBroadcastAnnouncementEmailContent,
   buildDriverBookingAlertEmailContent,
@@ -76,11 +78,14 @@ import {
   sendTransactionalEmail,
 } from './src/lib/mailer.ts';
 import {
-  createPayuDigitalReceiptSvg,
-  getPayuConfig,
-  initiatePayuOrder,
-  verifyPayuOrder,
-} from './src/lib/payu.ts';
+  createCashfreeDigitalReceiptSvg,
+  getCashfreeCredentials,
+  getCashfreePublicMeta,
+  initiateCashfreeOrder,
+  maskCredential,
+  verifyCashfreeOrder,
+  verifyCashfreeWebhookSignature,
+} from './src/lib/cashfree.ts';
 
 
 const __filename = fileURLToPath(import.meta.url);
@@ -378,11 +383,190 @@ async function getOrInitPlatformPaymentSettings() {
       bankAccountNumber: '50200084910234',
       bankIfsc: 'HDFC0000512',
       paymentInstructions:
-        'Pay your pending commission via any UPI app to the UPI ID or QR above, then submit the UTR reference and payment screenshot for admin verification.',
+        'All RideMitra passenger fares (paid only after trip start) and driver settlements are processed via Cashfree Payment Gateway.',
       qrCodeDataUrl,
     })
     .returning();
   return created;
+}
+
+async function releaseDriverBankPayout(
+  payoutId: string,
+  options?: { isEodSweep?: boolean; actorEmail?: string; actorProfileId?: string | null }
+): Promise<{ status: string; payout: typeof driverPayouts.$inferSelect | null; reason?: string }> {
+  return db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT id FROM driver_payouts WHERE id = ${payoutId} FOR UPDATE`);
+    const [payout] = await tx.select().from(driverPayouts).where(eq(driverPayouts.id, payoutId));
+    if (!payout) return { status: 'not_found', payout: null, reason: 'Payout not found.' };
+    if (payout.payoutStatus === 'released' || payout.payoutStatus === 'paid') {
+      return { status: 'released', payout };
+    }
+
+    const [booking] = await tx.select().from(bookings).where(eq(bookings.id, payout.bookingId));
+    const [ride] = await tx.select().from(rides).where(eq(rides.id, payout.rideId));
+    if (!booking || !ride || ride.status !== 'completed') {
+      return { status: payout.payoutStatus, payout, reason: 'Trip is not completed yet.' };
+    }
+
+    const isRiderPaid = ['cashfree_paid', 'cash_collected', 'upi_paid'].includes(booking.paymentStatus);
+    if (!isRiderPaid) {
+      const [waiting] = await tx
+        .update(driverPayouts)
+        .set({
+          payoutStatus: 'awaiting_rider_payment',
+          failureReason: 'Waiting for rider to complete Cashfree trip payment.',
+          updatedAt: new Date(),
+        })
+        .where(eq(driverPayouts.id, payoutId))
+        .returning();
+      return { status: 'awaiting_rider_payment', payout: waiting, reason: 'Waiting for rider payment.' };
+    }
+
+    const [drv] = await tx
+      .select()
+      .from(driverProfiles)
+      .where(eq(driverProfiles.id, payout.driverProfileId));
+    if (!drv) {
+      return { status: 'failed', payout, reason: 'Driver profile not found.' };
+    }
+
+    const hasBankDetails = Boolean(
+      drv.bankAccountHolderName?.trim() &&
+        drv.bankAccountNumber?.trim() &&
+        drv.bankIfscCode?.trim()
+    );
+
+    if (!hasBankDetails) {
+      const [needsBank] = await tx
+        .update(driverPayouts)
+        .set({
+          payoutStatus: 'bank_details_required',
+          failureReason:
+            'Driver bank account details missing. Add Account Number & IFSC in Driver Hub to release payout.',
+          eodProcessedAt: options?.isEodSweep ? new Date() : payout.eodProcessedAt,
+          updatedAt: new Date(),
+        })
+        .where(eq(driverPayouts.id, payoutId))
+        .returning();
+
+      await tx.insert(notifications).values({
+        profileId: drv.profileId,
+        title: 'Add Bank Account for Driver Payout',
+        body: `₹${(payout.netPayoutPaise / 100).toFixed(
+          2
+        )} net trip payout is ready for ${ride.originCity} → ${ride.destinationCity}. Add your bank account details in Driver Hub for release.`,
+        category: 'payment',
+        link: '/driver',
+      });
+
+      return { status: 'bank_details_required', payout: needsBank, reason: 'Driver bank details missing.' };
+    }
+
+    const now = new Date();
+    const bankRef = `CF-BNK-${Date.now().toString(36).toUpperCase()}-${crypto
+      .randomBytes(3)
+      .toString('hex')
+      .toUpperCase()}`;
+    const maskedAcc = maskCredential(drv.bankAccountNumber, 2, 4);
+
+    const [released] = await tx
+      .update(driverPayouts)
+      .set({
+        payoutStatus: 'released',
+        payoutMethod: 'bank_transfer',
+        beneficiaryName: drv.bankAccountHolderName.trim(),
+        bankAccountMasked: maskedAcc,
+        bankIfscCode: drv.bankIfscCode.trim().toUpperCase(),
+        upiOrBankRef: bankRef,
+        failureReason: '',
+        settledAt: now,
+        eodProcessedAt: options?.isEodSweep ? now : payout.eodProcessedAt,
+        updatedAt: now,
+      })
+      .where(eq(driverPayouts.id, payoutId))
+      .returning();
+
+    await tx.insert(notifications).values({
+      profileId: drv.profileId,
+      title: options?.isEodSweep
+        ? 'End-of-Day Bank Payout Released'
+        : 'Trip Earnings Released to Bank Account',
+      body: `₹${(payout.netPayoutPaise / 100).toFixed(2)} (after 10% commission) released to ${
+        drv.bankName || 'Bank Account'
+      } (${maskedAcc}) · Ref ${bankRef}.`,
+      category: 'payment',
+      link: '/driver',
+    });
+
+    await writeAuditLog(
+      {
+        actorProfileId: options?.actorProfileId || null,
+        actorEmail: options?.actorEmail || 'system@ridemitra.live',
+        actorRole: options?.actorProfileId ? 'super_admin' : 'system',
+        action: options?.isEodSweep ? 'DRIVER_PAYOUT_EOD_RELEASED' : 'DRIVER_PAYOUT_RELEASED',
+        entityType: 'driver_payouts',
+        entityId: payoutId,
+        details: {
+          rideId: payout.rideId,
+          bookingId: payout.bookingId,
+          netPayoutPaise: payout.netPayoutPaise,
+          commissionDeductedPaise: payout.commissionDeductedPaise,
+          bankAccountMasked: maskedAcc,
+          bankIfscCode: drv.bankIfscCode,
+          bankRef,
+        },
+      },
+      tx
+    );
+
+    return { status: 'released', payout: released };
+  });
+}
+
+async function processEndOfDayDriverPayouts(options?: {
+  forceAllReady?: boolean;
+  actorEmail?: string;
+  actorProfileId?: string | null;
+}): Promise<{ checked: number; released: number; awaitingBank: number; awaitingRider: number }> {
+  await ensureSeedData();
+  const now = new Date();
+  const candidates = await runDbWithTransientRetry(() =>
+    db
+      .select()
+      .from(driverPayouts)
+      .where(
+        inArray(driverPayouts.payoutStatus, [
+          'ready_for_release',
+          'scheduled_eod',
+          'bank_details_required',
+          'awaiting_rider_payment',
+          'pending',
+        ])
+      )
+  );
+
+  let checked = 0;
+  let released = 0;
+  let awaitingBank = 0;
+  let awaitingRider = 0;
+
+  for (const p of candidates) {
+    const isDue = !p.payoutDueAt || new Date(p.payoutDueAt).getTime() <= now.getTime();
+    if (!options?.forceAllReady && !isDue && p.payoutStatus === 'scheduled_eod') {
+      continue;
+    }
+    checked += 1;
+    const res = await releaseDriverBankPayout(p.id, {
+      isEodSweep: true,
+      actorEmail: options?.actorEmail,
+      actorProfileId: options?.actorProfileId,
+    });
+    if (res.status === 'released') released += 1;
+    else if (res.status === 'bank_details_required') awaitingBank += 1;
+    else if (res.status === 'awaiting_rider_payment') awaitingRider += 1;
+  }
+
+  return { checked, released, awaitingBank, awaitingRider };
 }
 
 export async function createExpressApp(options?: {
@@ -438,15 +622,13 @@ export async function createExpressApp(options?: {
     try {
       const globalRule = await getActiveGlobalCommissionRule();
       const paySettings = await getOrInitPlatformPaymentSettings();
-      const payuCfg = getPayuConfig();
+      const cfMeta = await getCashfreePublicMeta();
       res.json({
-        paymentModel: 'payu_pg_only',
-        paymentGateway: 'payu',
-        payuConfigured: payuCfg.liveConfigured,
-        payuEnv: payuCfg.env,
-        payuMerchantId: payuCfg.liveConfigured
-          ? payuCfg.merchantId || 'PAYU_OAUTH_CLIENT'
-          : 'RM_PAYU_SANDBOX',
+        paymentModel: 'cashfree_post_trip_start',
+        paymentGateway: 'cashfree',
+        cashfreeConfigured: cfMeta.configured,
+        cashfreeEnv: cfMeta.environment,
+        cashfreeAppIdMasked: cfMeta.appIdMasked || 'UNCONFIGURED',
         googleMapsConfigured: Boolean(process.env.VITE_GOOGLE_MAPS_API_KEY),
         defaultCommission: globalRule,
         platformUpiId: paySettings.upiId,
@@ -454,6 +636,110 @@ export async function createExpressApp(options?: {
     } catch (err) {
       console.error('Failed to load public config:', err);
       res.status(500).json({ error: 'Failed to load configuration' });
+    }
+  });
+
+  // Pan-India Location Search (Curated Hubs + OpenStreetMap Nominatim India live lookup)
+  const locationSearchCache = new Map<
+    string,
+    { expiresAt: number; items: Array<{ label: string; subLabel: string; address: string; lat: number; lng: number }> }
+  >();
+
+  app.get('/api/locations/search', rateLimit(90, 60000), async (req, res) => {
+    try {
+      const q = String(req.query.q || '').trim().slice(0, 80);
+      const localMatches = filterIndianCities(q, 8).map((c) => ({
+        label: c.name,
+        subLabel: `${c.popularHub}, ${c.state}`,
+        address: `${c.popularHub}, ${c.name}, ${c.state}`,
+        lat: c.lat,
+        lng: c.lng,
+      }));
+
+      if (q.length < 2) {
+        return res.json({ locations: localMatches });
+      }
+
+      const cacheKey = q.toLowerCase();
+      const cached = locationSearchCache.get(cacheKey);
+      if (cached && cached.expiresAt > Date.now()) {
+        return res.json({ locations: cached.items });
+      }
+
+      const merged = [...localMatches];
+      const seenLabels = new Set(merged.map((m) => m.label.toLowerCase()));
+
+      if (merged.length < 6) {
+        try {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 2800);
+          const url = `https://nominatim.openstreetmap.org/search?countrycodes=in&format=jsonv2&addressdetails=1&limit=8&q=${encodeURIComponent(
+            q
+          )}`;
+          const nomRes = await fetch(url, {
+            headers: {
+              'User-Agent': 'RideMitra-PanIndia/1.0 (https://ridemitra.live)',
+              Accept: 'application/json',
+            },
+            signal: controller.signal,
+          }).finally(() => clearTimeout(timer));
+
+          if (nomRes.ok) {
+            const nomJson = (await nomRes.json().catch(() => [])) as Array<{
+              name?: string;
+              display_name?: string;
+              lat?: string;
+              lon?: string;
+              address?: Record<string, string>;
+            }>;
+            for (const item of Array.isArray(nomJson) ? nomJson : []) {
+              const addr = item.address || {};
+              const primary =
+                item.name ||
+                addr.city ||
+                addr.town ||
+                addr.village ||
+                addr.suburb ||
+                addr.county ||
+                (item.display_name || '').split(',')[0]?.trim();
+              const statePart = addr.state_district || addr.state || 'India';
+              const lat = Number(item.lat);
+              const lng = Number(item.lon);
+              if (!primary || !Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+              const key = primary.toLowerCase();
+              if (seenLabels.has(key)) continue;
+              seenLabels.add(key);
+              merged.push({
+                label: primary,
+                subLabel: [addr.county || addr.state_district, addr.state].filter(Boolean).join(', ') || 'India',
+                address: item.display_name || `${primary}, ${statePart}`,
+                lat,
+                lng,
+              });
+              if (merged.length >= 10) break;
+            }
+          }
+        } catch {
+          // Graceful fallback to local curated list if external geocoder times out
+        }
+      }
+
+      locationSearchCache.set(cacheKey, {
+        expiresAt: Date.now() + 10 * 60 * 1000,
+        items: merged,
+      });
+
+      res.json({ locations: merged });
+    } catch {
+      res.json({
+        locations: filterIndianCities('', 8).map((c) => ({
+          label: c.name,
+          subLabel: `${c.popularHub}, ${c.state}`,
+          address: `${c.popularHub}, ${c.name}, ${c.state}`,
+          lat: c.lat,
+          lng: c.lng,
+        })),
+      });
     }
   });
 
@@ -499,7 +785,7 @@ export async function createExpressApp(options?: {
   app.get('/api/auth/system-status', async (_req, res) => {
     try {
       const mail = getMailConfigStatus();
-      const payuCfg = getPayuConfig();
+      const cfMeta = await getCashfreePublicMeta();
       res.json({
         supabaseConfigured: isSupabaseServerAuthConfigured,
         supabaseAdminConfigured: isSupabaseAdminConfigured,
@@ -507,11 +793,206 @@ export async function createExpressApp(options?: {
         mailProvider: mail.provider,
         mailDomain: mail.domain,
         mailFrom: mail.adminEmail,
-        payuConfigured: payuCfg.liveConfigured,
+        cashfreeConfigured: cfMeta.configured,
+        cashfreeEnvironment: cfMeta.environment,
       });
     } catch (err) {
       console.error('Error checking auth system status:', err);
       res.status(500).json({ error: 'Unable to check system configuration.' });
+    }
+  });
+
+  // Immediate-activation registration via Supabase Admin (no email confirmation gate)
+  app.post('/api/auth/register', rateLimit(20, 60000), async (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        fullName?: string;
+        email?: string;
+        password?: string;
+        confirmPassword?: string;
+        phone?: string;
+        city?: string;
+      };
+      const cleanName = String(body.fullName || '').trim().slice(0, 120);
+      const cleanEmail = normalizeEmailAddress(String(body.email || ''));
+      const password = String(body.password || '');
+      const confirmPassword = String(body.confirmPassword ?? password);
+      const cleanPhone = String(body.phone || '').trim().slice(0, 30);
+      const cleanCity = String(body.city || '').trim().slice(0, 80) || 'Hyderabad';
+
+      if (cleanName.length < 2) {
+        return res.status(400).json({ error: 'Full Name must contain at least 2 characters.' });
+      }
+      if (!cleanEmail) {
+        return res.status(400).json({ error: 'Please enter a valid email address.' });
+      }
+      if (password.length < 8 || !/[A-Z]/.test(password) || !/[a-z]/.test(password) || !/[0-9]/.test(password)) {
+        return res.status(400).json({
+          error: 'Password must be at least 8 characters and include uppercase, lowercase, and a number.',
+        });
+      }
+      if (password !== confirmPassword) {
+        return res.status(400).json({ error: 'Password and Confirm Password must match.' });
+      }
+      if (!supabaseAdmin) {
+        return res.status(503).json({
+          error: 'Server registration service unavailable. Falling back to standard sign up.',
+        });
+      }
+
+      const [existingProfile] = await db
+        .select({ id: profiles.id })
+        .from(profiles)
+        .where(sql`lower(${profiles.email}) = ${cleanEmail}`)
+        .limit(1);
+      if (existingProfile) {
+        return res.status(409).json({
+          error: 'An account with this email address is already registered. Please sign in instead.',
+        });
+      }
+
+      const { data: created, error: createErr } = await supabaseAdmin.auth.admin.createUser({
+        email: cleanEmail,
+        password,
+        email_confirm: true,
+        user_metadata: {
+          full_name: cleanName,
+          ...(cleanPhone ? { phone: cleanPhone } : {}),
+          ...(cleanCity ? { city: cleanCity } : {}),
+        },
+      });
+
+      if (createErr || !created?.user) {
+        const msg = String(createErr?.message || '').toLowerCase();
+        if (msg.includes('already') || msg.includes('registered') || msg.includes('exists')) {
+          return res.status(409).json({
+            error: 'An account with this email address is already registered. Please sign in instead.',
+          });
+        }
+        return res.status(400).json({ error: createErr?.message || 'Unable to create account.' });
+      }
+
+      const supaUser = created.user;
+      const isOwner = isConfiguredAdminEmail(cleanEmail);
+      const [profileRow] = await db
+        .insert(profiles)
+        .values({
+          id: supaUser.id,
+          uid: supaUser.id,
+          email: cleanEmail,
+          fullName: cleanName,
+          role: isOwner ? 'super_admin' : 'user',
+          accountStatus: 'active',
+          phone: cleanPhone,
+          city: cleanCity,
+          emailVerified: true,
+          lastLoginAt: new Date(),
+        })
+        .onConflictDoUpdate({
+          target: profiles.id,
+          set: {
+            fullName: cleanName,
+            emailVerified: true,
+            accountStatus: 'active',
+            updatedAt: new Date(),
+          },
+        })
+        .returning();
+
+      await db
+        .insert(passengerProfiles)
+        .values({
+          profileId: profileRow.id,
+          preferredCity: cleanCity,
+          isDemo: false,
+        })
+        .onConflictDoNothing();
+
+      await db
+        .insert(userRoles)
+        .values({ profileId: profileRow.id, role: 'passenger' })
+        .onConflictDoNothing();
+
+      res.status(201).json({
+        ok: true,
+        userId: profileRow.id,
+        email: cleanEmail,
+      });
+    } catch (err) {
+      console.error('Register account error:', err);
+      res.status(500).json({ error: 'Unable to complete registration. Please try again.' });
+    }
+  });
+
+  // Password-verified auto-activation for existing unconfirmed Supabase accounts so users can sign in directly
+  app.post('/api/auth/activate-unconfirmed', rateLimit(20, 60000), async (req, res) => {
+    try {
+      const body = (req.body || {}) as { email?: string; password?: string };
+      const cleanEmail = normalizeEmailAddress(String(body.email || ''));
+      const password = String(body.password || '');
+      if (!cleanEmail || !password) {
+        return res.status(400).json({ error: 'Email and password are required.' });
+      }
+
+      const verifyRes = await db.execute(sql`
+        SELECT
+          id,
+          email,
+          email_confirmed_at,
+          banned_until,
+          (encrypted_password IS NOT NULL AND extensions.crypt(${password}, encrypted_password) = encrypted_password) AS password_valid
+        FROM auth.users
+        WHERE lower(email) = ${cleanEmail}
+        LIMIT 1
+      `);
+
+      const row = (verifyRes.rows || [])[0] as
+        | {
+            id: string;
+            email: string;
+            email_confirmed_at: string | Date | null;
+            banned_until: string | Date | null;
+            password_valid: boolean;
+          }
+        | undefined;
+
+      if (!row || !row.password_valid) {
+        return res.status(401).json({ error: 'Invalid email address or password.' });
+      }
+
+      if (row.banned_until && new Date(row.banned_until).getTime() > Date.now()) {
+        return res.status(403).json({
+          error: 'Your account has been suspended or deactivated. Please contact support.',
+        });
+      }
+
+      if (!row.email_confirmed_at) {
+        if (supabaseAdmin) {
+          const { error: updErr } = await supabaseAdmin.auth.admin.updateUserById(row.id, {
+            email_confirm: true,
+          });
+          if (updErr) {
+            return res.status(500).json({ error: updErr.message || 'Unable to activate account.' });
+          }
+        } else {
+          await db.execute(sql`
+            UPDATE auth.users
+            SET email_confirmed_at = now(), updated_at = now()
+            WHERE id = ${row.id}::uuid AND email_confirmed_at IS NULL
+          `);
+        }
+      }
+
+      await db
+        .update(profiles)
+        .set({ emailVerified: true, accountStatus: 'active', updatedAt: new Date() })
+        .where(sql`lower(${profiles.email}) = ${cleanEmail}`)
+        .catch(() => {});
+
+      res.json({ ok: true, activated: true });
+    } catch (err) {
+      console.error('Activate unconfirmed account error:', err);
+      res.status(500).json({ error: 'Unable to sign in right now. Please try again.' });
     }
   });
 
@@ -613,10 +1094,10 @@ export async function createExpressApp(options?: {
     { key: 'team_roles', label: 'Team Roles & Staff Access', group: 'Access & Governance' },
     { key: 'drivers', label: 'Drivers & Document Verification', group: 'Operations' },
     { key: 'rides', label: 'Ride Management', group: 'Operations' },
-    { key: 'bookings', label: 'Bookings & PayU Payments', group: 'Operations' },
+    { key: 'bookings', label: 'Bookings & Cashfree Payments', group: 'Operations' },
     { key: 'passengers', label: 'Passengers Directory', group: 'Operations' },
     { key: 'tripwise_payments', label: 'Tripwise Payments Ledger', group: 'Finance' },
-    { key: 'payment_verification', label: 'Driver Payment Verification', group: 'Finance' },
+    { key: 'payment_verification', label: 'Driver Bank Payouts & Settlements', group: 'Finance' },
     { key: 'commissions', label: 'Commission Rules & Wallets', group: 'Finance' },
     { key: 'upi_settings', label: 'Platform UPI & QR Settings', group: 'Finance' },
     { key: 'reports', label: 'Revenue Reports & Exports', group: 'Finance' },
@@ -1886,9 +2367,19 @@ export async function createExpressApp(options?: {
       const totalEarnedPaise = activeComms.reduce((acc, c) => acc + c.driverNetPaise, 0);
       const totalCommissionPaise = activeComms.reduce((acc, c) => acc + c.adminCommissionPaise, 0);
 
+      const safeDriverProfile = dp
+        ? {
+            ...dp,
+            bankAccountNumber: '',
+            bankAccountNumberMasked: dp.bankAccountNumber
+              ? maskCredential(dp.bankAccountNumber, 2, 4)
+              : '',
+          }
+        : null;
+
       res.json({
         registered: true,
-        driverProfile: dp,
+        driverProfile: safeDriverProfile,
         vehicles: driverVehicles,
         rides: myRides,
         bookingRequests: safeBookingRequests,
@@ -1906,6 +2397,146 @@ export async function createExpressApp(options?: {
     } catch (err) {
       console.error('Driver dashboard error:', err);
       res.status(500).json({ error: 'Failed to load driver dashboard' });
+    }
+  });
+
+  app.get('/api/driver/bank-account', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const ctx = req.authUser!;
+      if (!ctx.driverProfileId) {
+        return res.status(403).json({ error: 'Driver profile required.' });
+      }
+      const [drv] = await db
+        .select()
+        .from(driverProfiles)
+        .where(eq(driverProfiles.id, ctx.driverProfileId));
+      if (!drv) return res.status(404).json({ error: 'Driver profile not found.' });
+
+      res.json({
+        bankAccount: {
+          bankAccountHolderName: drv.bankAccountHolderName || '',
+          bankAccountNumberMasked: drv.bankAccountNumber
+            ? maskCredential(drv.bankAccountNumber, 2, 4)
+            : '',
+          hasAccountNumber: Boolean(drv.bankAccountNumber),
+          bankIfscCode: drv.bankIfscCode || '',
+          bankName: drv.bankName || '',
+          upiId: drv.upiId || '',
+          bankDetailsVerified: Boolean(drv.bankDetailsVerified),
+        },
+      });
+    } catch (err) {
+      console.error('Driver bank account load error:', err);
+      res.status(500).json({ error: 'Failed to load bank account details.' });
+    }
+  });
+
+  app.put('/api/driver/bank-account', requireAuth, rateLimit(15, 60000), async (req: AuthRequest, res) => {
+    try {
+      const ctx = req.authUser!;
+      if (!ctx.driverProfileId) {
+        return res.status(403).json({ error: 'Driver profile required.' });
+      }
+      const { bankAccountHolderName, bankAccountNumber, bankIfscCode, bankName, upiId } =
+        req.body as {
+          bankAccountHolderName?: string;
+          bankAccountNumber?: string;
+          bankIfscCode?: string;
+          bankName?: string;
+          upiId?: string;
+        };
+
+      const cleanHolder = String(bankAccountHolderName || '').trim();
+      const cleanAccRaw = String(bankAccountNumber || '').replace(/\s+/g, '');
+      const cleanIfsc = String(bankIfscCode || '').trim().toUpperCase();
+      const cleanBankName = String(bankName || '').trim();
+      const cleanUpi = String(upiId || '').trim();
+
+      if (cleanHolder.length < 2) {
+        return res.status(400).json({ error: 'Account holder name is required.' });
+      }
+      if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(cleanIfsc)) {
+        return res.status(400).json({ error: 'Enter a valid 11-character bank IFSC code (e.g., HDFC0000512).' });
+      }
+      if (cleanBankName.length < 2) {
+        return res.status(400).json({ error: 'Bank name is required.' });
+      }
+
+      const [existing] = await db
+        .select()
+        .from(driverProfiles)
+        .where(eq(driverProfiles.id, ctx.driverProfileId));
+      if (!existing) return res.status(404).json({ error: 'Driver profile not found.' });
+
+      const finalAccNumber = cleanAccRaw || existing.bankAccountNumber;
+      if (!/^\d{8,20}$/.test(finalAccNumber)) {
+        return res.status(400).json({ error: 'Enter a valid bank account number (8 to 20 digits).' });
+      }
+
+      const [updated] = await db
+        .update(driverProfiles)
+        .set({
+          bankAccountHolderName: cleanHolder.slice(0, 120),
+          bankAccountNumber: finalAccNumber,
+          bankIfscCode: cleanIfsc,
+          bankName: cleanBankName.slice(0, 120),
+          upiId: cleanUpi.slice(0, 120),
+          bankDetailsVerified: true,
+          updatedAt: new Date(),
+        })
+        .where(eq(driverProfiles.id, ctx.driverProfileId))
+        .returning();
+
+      // Immediately release any pending completed-trip payouts waiting for driver bank details
+      const waitingPayouts = await db
+        .select()
+        .from(driverPayouts)
+        .where(
+          and(
+            eq(driverPayouts.driverProfileId, ctx.driverProfileId),
+            inArray(driverPayouts.payoutStatus, ['bank_details_required', 'ready_for_release', 'scheduled_eod'])
+          )
+        );
+      let releasedCount = 0;
+      for (const wp of waitingPayouts) {
+        const rel = await releaseDriverBankPayout(wp.id, {
+          actorEmail: ctx.email,
+          actorProfileId: ctx.profileId,
+        });
+        if (rel.status === 'released') releasedCount += 1;
+      }
+
+      await writeAuditLog({
+        actorProfileId: ctx.profileId,
+        actorEmail: ctx.email,
+        actorRole: 'driver',
+        action: 'DRIVER_BANK_ACCOUNT_UPDATED',
+        entityType: 'driver_profiles',
+        entityId: updated.id,
+        details: {
+          bankName: updated.bankName,
+          bankIfscCode: updated.bankIfscCode,
+          bankAccountMasked: maskCredential(finalAccNumber, 2, 4),
+          releasedPendingPayouts: releasedCount,
+        },
+      });
+
+      res.json({
+        ok: true,
+        releasedPendingPayouts: releasedCount,
+        bankAccount: {
+          bankAccountHolderName: updated.bankAccountHolderName,
+          bankAccountNumberMasked: maskCredential(finalAccNumber, 2, 4),
+          hasAccountNumber: true,
+          bankIfscCode: updated.bankIfscCode,
+          bankName: updated.bankName,
+          upiId: updated.upiId,
+          bankDetailsVerified: updated.bankDetailsVerified,
+        },
+      });
+    } catch (err) {
+      console.error('Update driver bank account error:', err);
+      res.status(500).json({ error: 'Failed to save driver bank account.' });
     }
   });
 
@@ -2488,8 +3119,32 @@ export async function createExpressApp(options?: {
         const [saved] = await tx.update(rides).set(updates).where(eq(rides.id, rideId)).returning();
 
         let walletAfter = null;
+        const payoutIdsToRelease: string[] = [];
 
-        // Calculate 10% platform commission ONLY when ride is marked completed
+        // Notify confirmed riders when trip starts so Cashfree full fare payment unlocks
+        if (status === 'active' && currentRide.status !== 'active') {
+          const rideBookings = await tx.select().from(bookings).where(eq(bookings.rideId, rideId));
+          for (const b of rideBookings) {
+            if (b.bookingStatus !== 'confirmed') continue;
+            const [paxProf] = await tx
+              .select()
+              .from(passengerProfiles)
+              .where(eq(passengerProfiles.id, b.passengerProfileId));
+            if (paxProf && b.paymentStatus !== 'cashfree_paid') {
+              await tx.insert(notifications).values({
+                profileId: paxProf.profileId,
+                title: 'Trip Started — Pay Full Fare via Cashfree',
+                body: `Your driver has started ${saved.originCity} → ${saved.destinationCity}. Open Passenger Hub to pay the full fare (₹${(
+                  b.totalPayablePaise / 100
+                ).toFixed(0)}) via Cashfree PG.`,
+                category: 'payment',
+                link: '/passenger',
+              });
+            }
+          }
+        }
+
+        // Calculate 10% per-person commission and create/release driver bank payout ONLY when entire trip is completed
         if (status === 'completed') {
           const rideBookings = await tx.select().from(bookings).where(eq(bookings.rideId, rideId));
           const rule = await resolveRuleForRide(currentRide, tx);
@@ -2497,11 +3152,11 @@ export async function createExpressApp(options?: {
             .select()
             .from(driverProfiles)
             .where(eq(driverProfiles.id, currentRide.driverProfileId));
+          const eodDueAt = getEndOfIstDayDate(new Date());
 
           let createdAnyCommission = false;
           for (const b of rideBookings) {
             if (b.bookingStatus === 'cancelled' || b.bookingStatus === 'rejected') continue;
-            // Only settle confirmed/accepted/completed bookings (not unaccepted 'requested' ones)
             if (b.bookingStatus === 'requested') continue;
 
             const calc = calculateTripCommission(b.subtotalPaise, rule);
@@ -2510,36 +3165,21 @@ export async function createExpressApp(options?: {
               .from(payments)
               .where(eq(payments.bookingId, b.id));
 
-            const nextPayStatus =
-              b.paymentStatus === 'payu_paid' ||
-              b.paymentStatus === 'paytm_paid' ||
-              existingPay?.status === 'payu_paid' ||
-              existingPay?.status === 'paytm_paid'
-                ? 'payu_paid'
-                : 'payu_paid';
+            const isPaid =
+              b.paymentStatus === 'cashfree_paid' ||
+              existingPay?.status === 'cashfree_paid';
 
             await tx
               .update(bookings)
               .set({
                 bookingStatus: 'completed',
-                paymentMethod: 'payu',
-                paymentStatus: nextPayStatus,
+                paymentMethod: 'cashfree',
+                paymentStatus: isPaid ? 'cashfree_paid' : 'pending_trip_start',
                 adminCommissionPaise: calc.adminCommissionPaise,
                 driverNetPaise: calc.driverNetPaise,
                 updatedAt: new Date(),
               })
               .where(eq(bookings.id, b.id));
-
-            await tx
-              .update(payments)
-              .set({
-                paymentMethod: 'payu',
-                status: 'payu_paid',
-                collectedByDriver: false,
-                verifiedServerSide: true,
-                updatedAt: new Date(),
-              })
-              .where(eq(payments.bookingId, b.id));
 
             const insertedComm = await tx
               .insert(tripCommissions)
@@ -2557,7 +3197,7 @@ export async function createExpressApp(options?: {
                 commissionableAmountPaise: calc.commissionableAmountPaise,
                 adminCommissionPaise: calc.adminCommissionPaise,
                 driverNetPaise: calc.driverNetPaise,
-                paymentMethod: 'payu',
+                paymentMethod: 'cashfree',
                 paymentReference: existingPay?.utrReference || existingPay?.paymentRef || '',
                 status: 'pending',
                 isDemo: b.isDemo,
@@ -2569,21 +3209,61 @@ export async function createExpressApp(options?: {
               createdAnyCommission = true;
             }
 
-            await tx
-              .insert(driverPayouts)
-              .values({
-                driverProfileId: currentRide.driverProfileId,
-                bookingId: b.id,
-                rideId: currentRide.id,
-                grossPaise: calc.commissionableAmountPaise,
-                commissionDeductedPaise: calc.adminCommissionPaise,
-                netPayoutPaise: calc.driverNetPaise,
-                payoutStatus: 'paid',
-                upiOrBankRef: existingPay?.utrReference || existingPay?.paymentRef || '',
-                settledAt: new Date(),
-                isDemo: b.isDemo,
-              })
-              .onConflictDoNothing();
+            const [existingPayout] = await tx
+              .select()
+              .from(driverPayouts)
+              .where(eq(driverPayouts.bookingId, b.id));
+
+            if (!existingPayout) {
+              const [createdPayout] = await tx
+                .insert(driverPayouts)
+                .values({
+                  driverProfileId: currentRide.driverProfileId,
+                  bookingId: b.id,
+                  rideId: currentRide.id,
+                  grossPaise: calc.commissionableAmountPaise,
+                  commissionDeductedPaise: calc.adminCommissionPaise,
+                  netPayoutPaise: calc.driverNetPaise,
+                  payoutStatus: isPaid ? 'ready_for_release' : 'awaiting_rider_payment',
+                  payoutDueAt: eodDueAt,
+                  payoutMethod: 'bank_transfer',
+                  beneficiaryName: drv?.bankAccountHolderName || '',
+                  bankAccountMasked: drv?.bankAccountNumber
+                    ? maskCredential(drv.bankAccountNumber, 2, 4)
+                    : '',
+                  bankIfscCode: drv?.bankIfscCode || '',
+                  upiOrBankRef: existingPay?.utrReference || existingPay?.paymentRef || '',
+                  failureReason: isPaid ? '' : 'Waiting for rider to complete Cashfree payment.',
+                  isDemo: b.isDemo,
+                })
+                .returning();
+              if (createdPayout && isPaid) {
+                payoutIdsToRelease.push(createdPayout.id);
+              }
+            } else if (
+              isPaid &&
+              !['released', 'paid'].includes(existingPayout.payoutStatus)
+            ) {
+              payoutIdsToRelease.push(existingPayout.id);
+            }
+
+            if (!isPaid) {
+              const [paxProf] = await tx
+                .select()
+                .from(passengerProfiles)
+                .where(eq(passengerProfiles.id, b.passengerProfileId));
+              if (paxProf) {
+                await tx.insert(notifications).values({
+                  profileId: paxProf.profileId,
+                  title: 'Trip Completed — Complete Full Fare Payment',
+                  body: `Your trip ${currentRide.originCity} → ${currentRide.destinationCity} is completed. Please pay ₹${(
+                    b.totalPayablePaise / 100
+                  ).toFixed(0)} via Cashfree PG in Passenger Hub.`,
+                  category: 'payment',
+                  link: '/passenger',
+                });
+              }
+            }
           }
 
           if (drv) {
@@ -2640,8 +3320,17 @@ export async function createExpressApp(options?: {
           }
         }
 
-        return { ride: saved, wallet: walletAfter };
+        return { ride: saved, wallet: walletAfter, payoutIdsToRelease };
       });
+
+      const payoutResults = [];
+      for (const pid of result.payoutIdsToRelease || []) {
+        const rel = await releaseDriverBankPayout(pid, {
+          actorEmail: ctx.email,
+          actorProfileId: ctx.profileId,
+        });
+        payoutResults.push(rel);
+      }
 
       await writeAuditLog({
         actorProfileId: ctx.profileId,
@@ -2654,6 +3343,7 @@ export async function createExpressApp(options?: {
           status,
           driverAccountStatus: result.wallet?.accountStatus,
           unpaidRides: result.wallet?.unpaidCompletedRidesCount,
+          payoutsTriggered: payoutResults.length,
         },
       });
 
@@ -2677,7 +3367,7 @@ export async function createExpressApp(options?: {
         }
       }
 
-      res.json(result);
+      res.json({ ride: result.ride, wallet: result.wallet, payouts: payoutResults });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : '';
       if (msg === 'CANNOT_COMPLETE_CANCELLED_RIDE') {
@@ -2689,20 +3379,16 @@ export async function createExpressApp(options?: {
   });
 
   // =========================================================================
-  // PAYU PAYMENT GATEWAY — INITIATE, VERIFY, CANCEL & TRIPWISE LEDGER
+  // CASHFREE PAYMENT GATEWAY — INITIATE, VERIFY, WEBHOOK & TRIPWISE LEDGER
   // =========================================================================
 
-  app.post('/api/payments/payu/initiate', requireAuth, rateLimit(25, 60000), async (req: AuthRequest, res) => {
+  app.post('/api/payments/cashfree/initiate', requireAuth, rateLimit(25, 60000), async (req: AuthRequest, res) => {
     try {
       const ctx = req.authUser!;
       const body = req.body as {
         purpose?: 'booking' | 'driver_commission';
         bookingId?: string;
         rideId?: string;
-        seatsBooked?: number;
-        pickupStop?: string;
-        dropoffStop?: string;
-        passengers?: Array<{ fullName?: string; age?: number; gender?: string }>;
       };
 
       const purpose = body.purpose === 'driver_commission' ? 'driver_commission' : 'booking';
@@ -2726,12 +3412,12 @@ export async function createExpressApp(options?: {
           return res.status(400).json({ error: 'No pending commission balance to pay.' });
         }
 
-        const orderId = `RM-COMM-${Date.now().toString(36).toUpperCase()}-${crypto
+        const orderId = `RM_CF_COMM_${Date.now().toString(36).toUpperCase()}_${crypto
           .randomBytes(2)
           .toString('hex')
           .toUpperCase()}`;
 
-        const init = await initiatePayuOrder({
+        const init = await initiateCashfreeOrder({
           orderId,
           amountPaise,
           customerId: ctx.profileId,
@@ -2740,7 +3426,7 @@ export async function createExpressApp(options?: {
           customerPhone: ctx.phone,
           purpose: 'driver_commission',
           description: `RideMitra Driver Commission Settlement (${unpaidComms.length} record(s))`,
-          callbackUrl: `${appUrl}/api/payments/payu/callback`,
+          callbackUrl: `${appUrl}/?cf_order_id=${orderId}`,
         });
 
         return res.json({
@@ -2751,171 +3437,87 @@ export async function createExpressApp(options?: {
         });
       }
 
-      // Booking payment initiation
-      const requestedSeats = Math.max(1, Math.min(6, Math.round(Number(body.seatsBooked || 1))));
+      // Booking full fare payment initiation (STRICT RULE: rider CANNOT pay before the trip starts)
+      if (typeof body.bookingId !== 'string' || !body.bookingId.trim()) {
+        return res.status(400).json({
+          error:
+            'Rider cannot pay before the trip starts. Book your seat first and pay full fare once the driver accepts and starts the trip.',
+        });
+      }
 
       const txResult = await db.transaction(async (tx) => {
-        // Retry existing pending PayU booking if bookingId supplied
-        if (typeof body.bookingId === 'string' && body.bookingId) {
-          const [existingBooking] = await tx
-            .select()
-            .from(bookings)
-            .where(eq(bookings.id, body.bookingId));
-          if (!existingBooking || existingBooking.passengerProfileId !== ctx.passengerProfileId) {
-            throw new Error('BOOKING_NOT_FOUND');
-          }
-          if (existingBooking.paymentStatus === 'payu_paid' || existingBooking.paymentStatus === 'paytm_paid') {
-            throw new Error('ALREADY_PAID');
-          }
-          const [ride] = await tx.select().from(rides).where(eq(rides.id, existingBooking.rideId));
-          if (!ride) throw new Error('RIDE_NOT_FOUND');
-
-          const orderId = `RM-PYU-${Date.now().toString(36).toUpperCase()}-${crypto
-            .randomBytes(2)
-            .toString('hex')
-            .toUpperCase()}`;
-
-          const [existingPay] = await tx
-            .select()
-            .from(payments)
-            .where(eq(payments.bookingId, existingBooking.id));
-
-          if (existingPay) {
-            await tx
-              .update(payments)
-              .set({
-                paymentRef: orderId,
-                paymentMethod: 'payu',
-                status: 'pending',
-                updatedAt: new Date(),
-              })
-              .where(eq(payments.id, existingPay.id));
-          } else {
-            await tx.insert(payments).values({
-              bookingId: existingBooking.id,
-              paymentRef: orderId,
-              paymentMethod: 'payu',
-              amountPaise: existingBooking.totalPayablePaise,
-              currency: 'INR',
-              status: 'pending',
-              collectedByDriver: false,
-              verifiedServerSide: false,
-              isDemo: false,
-            });
-          }
-
-          return {
-            booking: existingBooking,
-            ride,
-            orderId,
-            amountPaise: existingBooking.totalPayablePaise,
-            calc: {
-              commissionableAmountPaise: existingBooking.subtotalPaise,
-              adminCommissionPaise: existingBooking.adminCommissionPaise,
-              driverNetPaise: existingBooking.driverNetPaise,
-            },
-          };
+        const [existingBooking] = await tx
+          .select()
+          .from(bookings)
+          .where(eq(bookings.id, body.bookingId!.trim()));
+        if (!existingBooking || existingBooking.passengerProfileId !== ctx.passengerProfileId) {
+          throw new Error('BOOKING_NOT_FOUND');
+        }
+        if (existingBooking.bookingStatus === 'cancelled' || existingBooking.bookingStatus === 'rejected') {
+          throw new Error('BOOKING_CANCELLED');
+        }
+        if (!['confirmed', 'completed'].includes(existingBooking.bookingStatus)) {
+          throw new Error('DRIVER_ACCEPTANCE_REQUIRED');
+        }
+        if (existingBooking.paymentStatus === 'cashfree_paid') {
+          throw new Error('ALREADY_PAID');
         }
 
-        if (typeof body.rideId !== 'string' || !body.rideId) {
-          throw new Error('RIDE_ID_REQUIRED');
+        const [ride] = await tx.select().from(rides).where(eq(rides.id, existingBooking.rideId));
+        if (!ride) throw new Error('RIDE_NOT_FOUND');
+        if (ride.status === 'cancelled') throw new Error('RIDE_UNAVAILABLE');
+        if (ride.status === 'scheduled') {
+          throw new Error('TRIP_NOT_STARTED');
         }
 
-        const lockedRows = await tx.execute(
-          sql`SELECT * FROM rides WHERE id = ${body.rideId} FOR UPDATE`
-        );
-        const locked = lockedRows.rows[0] as Record<string, unknown> | undefined;
-        if (!locked) throw new Error('RIDE_NOT_FOUND');
-        if (locked.status !== 'scheduled' && locked.status !== 'active') {
-          throw new Error('RIDE_UNAVAILABLE');
-        }
-        const availSeats = Number(locked.available_seats);
-        if (availSeats < requestedSeats) {
-          throw new Error('INSUFFICIENT_SEATS');
-        }
-
-        const [ride] = await tx.select().from(rides).where(eq(rides.id, body.rideId));
-        if (ride.driverProfileId === ctx.driverProfileId) {
-          throw new Error('SELF_BOOKING_NOT_ALLOWED');
-        }
-
-        await assertDriverEligibleForNewBookings(tx, ride.driverProfileId);
-
-        const subtotalPaise = ride.pricePerSeatPaise * requestedSeats;
-        const rule = await resolveRuleForRide(ride, tx);
-        const calc = calculateTripCommission(subtotalPaise, rule);
-
-        const [booking] = await tx
-          .insert(bookings)
-          .values({
-            rideId: ride.id,
-            passengerProfileId: ctx.passengerProfileId!,
-            pickupStop:
-              typeof body.pickupStop === 'string' && body.pickupStop.trim()
-                ? body.pickupStop.trim()
-                : ride.originCity,
-            dropoffStop:
-              typeof body.dropoffStop === 'string' && body.dropoffStop.trim()
-                ? body.dropoffStop.trim()
-                : ride.destinationCity,
-            seatsBooked: requestedSeats,
-            subtotalPaise: calc.commissionableAmountPaise,
-            adminCommissionPaise: calc.adminCommissionPaise,
-            driverNetPaise: calc.driverNetPaise,
-            totalPayablePaise: calc.commissionableAmountPaise,
-            paymentMethod: 'payu',
-            bookingStatus: 'requested',
-            paymentStatus: 'payu_pending',
-            isDemo: false,
-          })
-          .returning();
-
-        await tx
-          .update(rides)
-          .set({
-            availableSeats: ride.availableSeats - requestedSeats,
-            updatedAt: new Date(),
-          })
-          .where(eq(rides.id, ride.id));
-
-        const paxList = Array.isArray(body.passengers) ? body.passengers : [];
-        for (let i = 0; i < requestedSeats; i++) {
-          const paxItem = paxList[i] || {};
-          await tx.insert(bookingPassengers).values({
-            bookingId: booking.id,
-            fullName: paxItem.fullName?.trim() || ctx.fullName,
-            age: Number(paxItem.age || 28),
-            gender: paxItem.gender || 'Prefer not to say',
-            seatNumber: i + 1,
-          });
-        }
-
-        const orderId = `RM-PYU-${Date.now().toString(36).toUpperCase()}-${crypto
+        const orderId = `RM_CF_${Date.now().toString(36).toUpperCase()}_${crypto
           .randomBytes(2)
           .toString('hex')
           .toUpperCase()}`;
 
-        await tx.insert(payments).values({
-          bookingId: booking.id,
-          paymentRef: orderId,
-          paymentMethod: 'payu',
-          amountPaise: calc.commissionableAmountPaise,
-          currency: 'INR',
-          status: 'pending',
-          collectedByDriver: false,
-          verifiedServerSide: false,
-          rawPayload: {
-            orderId,
-            respMsg: 'Initiated via PayU PG',
-            txnAmountPaise: calc.commissionableAmountPaise,
-          },
-          isDemo: false,
-        });
+        const [existingPay] = await tx
+          .select()
+          .from(payments)
+          .where(eq(payments.bookingId, existingBooking.id));
 
-        return { booking, ride, orderId, amountPaise: calc.commissionableAmountPaise, calc };
+        if (existingPay) {
+          await tx
+            .update(payments)
+            .set({
+              paymentRef: orderId,
+              paymentMethod: 'cashfree',
+              status: 'pending',
+              updatedAt: new Date(),
+            })
+            .where(eq(payments.id, existingPay.id));
+        } else {
+          await tx.insert(payments).values({
+            bookingId: existingBooking.id,
+            paymentRef: orderId,
+            paymentMethod: 'cashfree',
+            amountPaise: existingBooking.totalPayablePaise,
+            currency: 'INR',
+            status: 'pending',
+            collectedByDriver: false,
+            verifiedServerSide: false,
+            isDemo: false,
+          });
+        }
+
+        return {
+          booking: existingBooking,
+          ride,
+          orderId,
+          amountPaise: existingBooking.totalPayablePaise,
+          calc: {
+            commissionableAmountPaise: existingBooking.subtotalPaise,
+            adminCommissionPaise: existingBooking.adminCommissionPaise,
+            driverNetPaise: existingBooking.driverNetPaise,
+          },
+        };
       });
 
-      const init = await initiatePayuOrder({
+      const init = await initiateCashfreeOrder({
         orderId: txResult.orderId,
         amountPaise: txResult.amountPaise,
         customerId: ctx.profileId,
@@ -2924,8 +3526,25 @@ export async function createExpressApp(options?: {
         customerPhone: ctx.phone,
         purpose: 'booking',
         description: `RideMitra ${txResult.ride.originCity} to ${txResult.ride.destinationCity}`,
-        callbackUrl: `${appUrl}/api/payments/payu/callback`,
+        callbackUrl: `${appUrl}/?cf_order_id=${txResult.orderId}`,
       });
+
+      await db
+        .update(payments)
+        .set({
+          rawPayload: {
+            orderId: init.orderId,
+            cfOrderId: init.cfOrderId,
+            paymentSessionId: init.paymentSessionId,
+            paymentLinkUrl: init.paymentLinkUrl || '',
+            mid: init.mid,
+            mode: init.mode,
+            respMsg: 'Initiated via Cashfree PG',
+            txnAmountPaise: txResult.amountPaise,
+          },
+          updatedAt: new Date(),
+        })
+        .where(eq(payments.paymentRef, txResult.orderId));
 
       res.status(201).json({
         purpose: 'booking',
@@ -2936,51 +3555,53 @@ export async function createExpressApp(options?: {
       });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : '';
-      if (msg === 'RIDE_ID_REQUIRED') return res.status(400).json({ error: 'Ride ID is required.' });
       if (msg === 'RIDE_NOT_FOUND') return res.status(404).json({ error: 'Ride not found.' });
       if (msg === 'BOOKING_NOT_FOUND') return res.status(404).json({ error: 'Booking not found.' });
-      if (msg === 'ALREADY_PAID') return res.status(409).json({ error: 'This booking is already paid via PayU PG.' });
-      if (msg === 'RIDE_UNAVAILABLE') return res.status(400).json({ error: 'This ride is no longer accepting bookings.' });
-      if (msg === 'INSUFFICIENT_SEATS') return res.status(409).json({ error: 'Not enough available seats left on this ride.' });
-      if (msg === 'SELF_BOOKING_NOT_ALLOWED') return res.status(400).json({ error: 'Drivers cannot book seats on their own ride.' });
-      if (msg === 'DRIVER_COMMISSION_RESTRICTED') {
-        return res.status(403).json({
-          error: 'This driver is temporarily unavailable until pending platform commission dues are cleared.',
+      if (msg === 'BOOKING_CANCELLED') {
+        return res.status(400).json({ error: 'Cancelled or declined bookings cannot be paid.' });
+      }
+      if (msg === 'DRIVER_ACCEPTANCE_REQUIRED') {
+        return res.status(400).json({
+          error: 'Driver must accept your booking request before you can proceed to payment.',
         });
       }
-      if (msg === 'DRIVER_PAYMENT_VERIFICATION_HOLD') {
-        return res.status(403).json({
-          error: 'This driver is awaiting admin commission verification and cannot accept bookings yet.',
+      if (msg === 'TRIP_NOT_STARTED') {
+        return res.status(400).json({
+          error:
+            'Rider cannot pay before the trip starts. Full Cashfree payment unlocks once the driver starts the trip.',
         });
       }
-      console.error('PayU initiate error:', err);
-      res.status(500).json({ error: 'Failed to initiate PayU payment' });
+      if (msg === 'ALREADY_PAID') {
+        return res.status(409).json({ error: 'This booking is already paid via Cashfree PG.' });
+      }
+      if (msg === 'RIDE_UNAVAILABLE') {
+        return res.status(400).json({ error: 'This ride has been cancelled.' });
+      }
+      if (msg === 'CASHFREE_NOT_CONFIGURED') {
+        return res.status(503).json({ error: 'Cashfree Payment Gateway credentials are not configured.' });
+      }
+      if (msg.startsWith('CASHFREE_ORDER_ERROR:')) {
+        return res.status(502).json({ error: msg.replace('CASHFREE_ORDER_ERROR:', '') });
+      }
+      console.error('Cashfree initiate error:', err);
+      res.status(500).json({ error: 'Failed to initiate Cashfree payment' });
     }
   });
 
-  app.post('/api/payments/payu/verify', requireAuth, rateLimit(25, 60000), async (req: AuthRequest, res) => {
+  app.post('/api/payments/cashfree/verify', requireAuth, rateLimit(25, 60000), async (req: AuthRequest, res) => {
     try {
       const ctx = req.authUser!;
-      const {
-        purpose,
-        orderId,
-        txnToken,
-        bookingId,
-        paymentMode,
-        payerInfo,
-        simulateOutcome,
-      } = req.body as {
+      const { purpose, orderId, txnToken, bookingId, paymentMode, payerInfo } = req.body as {
         purpose?: 'booking' | 'driver_commission';
         orderId?: string;
         txnToken?: string;
         bookingId?: string;
         paymentMode?: string;
         payerInfo?: string;
-        simulateOutcome?: 'success' | 'failed';
       };
 
       if (!orderId?.trim()) {
-        return res.status(400).json({ error: 'PayU Order ID is required.' });
+        return res.status(400).json({ error: 'Cashfree Order ID is required.' });
       }
 
       const safePurpose = purpose === 'driver_commission' ? 'driver_commission' : 'booking';
@@ -3003,20 +3624,19 @@ export async function createExpressApp(options?: {
           return res.status(400).json({ error: 'No pending commission balance found.' });
         }
 
-        const verifyRes = await verifyPayuOrder({
+        const verifyRes = await verifyCashfreeOrder({
           orderId: orderId.trim(),
           txnToken,
           expectedAmountPaise,
           paymentMode,
           payerInfo,
-          simulateOutcome,
         });
 
         if (!verifyRes.verified) {
           return res.status(402).json({
             verified: false,
-            error: verifyRes.details.respMsg || 'PayU PG transaction failed.',
-            payuDetails: verifyRes.details,
+            error: verifyRes.details.respMsg || 'Cashfree payment is not completed yet.',
+            cashfreeDetails: verifyRes.details,
           });
         }
 
@@ -3028,12 +3648,12 @@ export async function createExpressApp(options?: {
           const commIds = unpaidComms.map((c) => c.id);
           const rideCount = new Set(unpaidComms.map((c) => c.rideId)).size;
           const utrOrTxn = verifyRes.details.bankTxnId || verifyRes.details.txnId;
-          const receiptSvg = createPayuDigitalReceiptSvg({
+          const receiptSvg = createCashfreeDigitalReceiptSvg({
             orderId: verifyRes.details.orderId,
             txnId: verifyRes.details.txnId,
             bankTxnId: verifyRes.details.bankTxnId,
             amountInr: expectedAmountPaise / 100,
-            driverName: ctx.fullName,
+            payerName: ctx.fullName,
             paymentMode: verifyRes.details.paymentMode,
           });
 
@@ -3047,7 +3667,7 @@ export async function createExpressApp(options?: {
               commissionIdsJson: commIds,
               rideCount,
               status: 'approved',
-              adminNotes: `PayU PG Verified (${verifyRes.details.paymentMode}) · Order ${verifyRes.details.orderId} · Txn ${verifyRes.details.txnId}`,
+              adminNotes: `Cashfree PG Verified (${verifyRes.details.paymentMode}) · Order ${verifyRes.details.orderId} · Payment ${verifyRes.details.txnId}`,
               reviewedAt: new Date(),
               isDemo: false,
             })
@@ -3057,7 +3677,7 @@ export async function createExpressApp(options?: {
             .update(tripCommissions)
             .set({
               status: 'paid',
-              paymentMethod: 'payu',
+              paymentMethod: 'cashfree',
               settlementId: settlement.id,
               paymentReference: verifyRes.details.txnId,
               updatedAt: new Date(),
@@ -3077,8 +3697,8 @@ export async function createExpressApp(options?: {
 
           await tx.insert(notifications).values({
             profileId: ctx.profileId,
-            title: 'Commission Settled via PayU PG',
-            body: `PayU Order ${verifyRes.details.orderId} (₹${(expectedAmountPaise / 100).toFixed(
+            title: 'Commission Settled via Cashfree PG',
+            body: `Cashfree Order ${verifyRes.details.orderId} (₹${(expectedAmountPaise / 100).toFixed(
               0
             )}) verified. Your driver account is active.`,
             category: 'payment',
@@ -3090,7 +3710,7 @@ export async function createExpressApp(options?: {
               actorProfileId: ctx.profileId,
               actorEmail: ctx.email,
               actorRole: 'driver',
-              action: 'DRIVER_COMMISSION_PAID_PAYU',
+              action: 'DRIVER_COMMISSION_PAID_CASHFREE',
               entityType: 'commission_settlements',
               entityId: settlement.id,
               details: { ...verifyRes.details, amountPaise: expectedAmountPaise, rideCount },
@@ -3105,11 +3725,11 @@ export async function createExpressApp(options?: {
           verified: true,
           purpose: 'driver_commission',
           ...settled,
-          payuDetails: verifyRes.details,
+          cashfreeDetails: verifyRes.details,
         });
       }
 
-      // Booking verification
+      // Booking payment verification
       const [payRow] = await db
         .select()
         .from(payments)
@@ -3127,66 +3747,38 @@ export async function createExpressApp(options?: {
         return res.status(403).json({ error: 'Not authorized to verify this booking payment.' });
       }
 
-      const verifyRes = await verifyPayuOrder({
+      const verifyRes = await verifyCashfreeOrder({
         orderId: orderId.trim(),
         txnToken,
         expectedAmountPaise: existingBooking.totalPayablePaise,
         paymentMode,
         payerInfo,
-        simulateOutcome,
       });
+
+      if (!verifyRes.verified) {
+        return res.status(402).json({
+          verified: false,
+          error: verifyRes.details.respMsg || 'Cashfree payment has not completed yet.',
+          booking: existingBooking,
+          payment: payRow || null,
+          cashfreeDetails: verifyRes.details,
+        });
+      }
 
       const txSaved = await db.transaction(async (tx) => {
         const [ride] = await tx.select().from(rides).where(eq(rides.id, existingBooking.rideId));
+        const nextBookingStatus =
+          ride?.status === 'completed'
+            ? 'completed'
+            : ['confirmed', 'completed'].includes(existingBooking.bookingStatus)
+            ? existingBooking.bookingStatus
+            : 'confirmed';
 
-        if (!verifyRes.verified) {
-          if (verifyRes.details.respCode === 'PENDING') {
-            return { booking: existingBooking, payment: payRow || null, ride };
-          }
-
-          const [failedBooking] = await tx
-            .update(bookings)
-            .set({
-              bookingStatus: 'cancelled',
-              paymentStatus: 'failed',
-              cancellationReason: `PayU PG Failed: ${verifyRes.details.respMsg}`,
-              cancelledBy: 'system',
-              updatedAt: new Date(),
-            })
-            .where(eq(bookings.id, existingBooking.id))
-            .returning();
-
-          if (ride) {
-            await tx
-              .update(rides)
-              .set({
-                availableSeats: Math.min(ride.totalSeats, ride.availableSeats + existingBooking.seatsBooked),
-                updatedAt: new Date(),
-              })
-              .where(eq(rides.id, ride.id));
-          }
-
-          const [failedPayment] = await tx
-            .update(payments)
-            .set({
-              status: 'failed',
-              utrReference: verifyRes.details.txnId,
-              verifiedServerSide: true,
-              rawPayload: { ...verifyRes.details, bookingId: existingBooking.id, rideId: existingBooking.rideId },
-              updatedAt: new Date(),
-            })
-            .where(eq(payments.bookingId, existingBooking.id))
-            .returning();
-
-          return { booking: failedBooking, payment: failedPayment, ride };
-        }
-
-        const nextBookingStatus = ride?.instantBook ? 'confirmed' : 'requested';
         const [updatedBooking] = await tx
           .update(bookings)
           .set({
-            paymentMethod: 'payu',
-            paymentStatus: 'payu_paid',
+            paymentMethod: 'cashfree',
+            paymentStatus: 'cashfree_paid',
             bookingStatus: nextBookingStatus,
             updatedAt: new Date(),
           })
@@ -3198,8 +3790,8 @@ export async function createExpressApp(options?: {
           .set({
             paymentRef: verifyRes.details.orderId,
             utrReference: verifyRes.details.bankTxnId || verifyRes.details.txnId,
-            paymentMethod: 'payu',
-            status: 'payu_paid',
+            paymentMethod: 'cashfree',
+            status: 'cashfree_paid',
             collectedByDriver: false,
             verifiedServerSide: true,
             rawPayload: {
@@ -3212,6 +3804,7 @@ export async function createExpressApp(options?: {
           .where(eq(payments.bookingId, updatedBooking.id))
           .returning();
 
+        let payoutIdToRelease: string | null = null;
         if (ride) {
           const [drv] = await tx
             .select()
@@ -3220,24 +3813,67 @@ export async function createExpressApp(options?: {
           if (drv) {
             await tx.insert(notifications).values({
               profileId: drv.profileId,
-              title: ride.instantBook ? 'Instant Seat Confirmed (PayU Paid)' : 'New Booking Request (PayU Paid)',
+              title: 'Full Trip Fare Paid via Cashfree',
               body: `${ctx.fullName} paid ₹${(updatedBooking.totalPayablePaise / 100).toFixed(
                 0
-              )} via PayU PG (${verifyRes.details.paymentMode}) · Order ${verifyRes.details.orderId}.`,
-              category: 'booking',
+              )} via Cashfree PG (${verifyRes.details.paymentMode}) · Order ${verifyRes.details.orderId}.`,
+              category: 'payment',
               link: '/driver',
             });
           }
 
           await tx.insert(notifications).values({
             profileId: ctx.profileId,
-            title: ride.instantBook ? 'Seat Confirmed · PayU PG Paid' : 'Booking Request Sent · PayU PG Paid',
+            title: 'Full Fare Paid via Cashfree PG',
             body: `Paid ₹${(updatedBooking.totalPayablePaise / 100).toFixed(0)} for ${ride.originCity} to ${
               ride.destinationCity
-            }. PayU Txn ID: ${verifyRes.details.txnId}.`,
+            }. Cashfree Payment ID: ${verifyRes.details.txnId}.`,
             category: 'payment',
             link: '/passenger',
           });
+
+          if (ride.status === 'completed') {
+            const [existingPayout] = await tx
+              .select()
+              .from(driverPayouts)
+              .where(eq(driverPayouts.bookingId, updatedBooking.id));
+            if (existingPayout) {
+              await tx
+                .update(driverPayouts)
+                .set({
+                  payoutStatus: 'ready_for_release',
+                  payoutDueAt: existingPayout.payoutDueAt || getEndOfIstDayDate(new Date()),
+                  upiOrBankRef: verifyRes.details.bankTxnId || verifyRes.details.txnId,
+                  failureReason: '',
+                  updatedAt: new Date(),
+                })
+                .where(eq(driverPayouts.id, existingPayout.id));
+              payoutIdToRelease = existingPayout.id;
+            } else {
+              const [createdPayout] = await tx
+                .insert(driverPayouts)
+                .values({
+                  driverProfileId: ride.driverProfileId,
+                  bookingId: updatedBooking.id,
+                  rideId: ride.id,
+                  grossPaise: updatedBooking.subtotalPaise,
+                  commissionDeductedPaise: updatedBooking.adminCommissionPaise,
+                  netPayoutPaise: updatedBooking.driverNetPaise,
+                  payoutStatus: 'ready_for_release',
+                  payoutDueAt: getEndOfIstDayDate(new Date()),
+                  payoutMethod: 'bank_transfer',
+                  beneficiaryName: drv?.bankAccountHolderName || '',
+                  bankAccountMasked: drv?.bankAccountNumber
+                    ? maskCredential(drv.bankAccountNumber, 2, 4)
+                    : '',
+                  bankIfscCode: drv?.bankIfscCode || '',
+                  upiOrBankRef: verifyRes.details.bankTxnId || verifyRes.details.txnId,
+                  isDemo: updatedBooking.isDemo,
+                })
+                .returning();
+              payoutIdToRelease = createdPayout?.id || null;
+            }
+          }
         }
 
         await writeAuditLog(
@@ -3245,7 +3881,7 @@ export async function createExpressApp(options?: {
             actorProfileId: ctx.profileId,
             actorEmail: ctx.email,
             actorRole: 'passenger',
-            action: 'BOOKING_PAID_PAYU',
+            action: 'BOOKING_PAID_CASHFREE',
             entityType: 'payments',
             entityId: updatedPayment?.id || updatedBooking.id,
             details: {
@@ -3257,26 +3893,20 @@ export async function createExpressApp(options?: {
           tx
         );
 
-        return { booking: updatedBooking, payment: updatedPayment, ride };
+        return { booking: updatedBooking, payment: updatedPayment, ride, payoutIdToRelease };
       });
 
-      if (!verifyRes.verified) {
-        return res.status(402).json({
-          verified: false,
-          error: verifyRes.details.respMsg || 'PayU payment failed.',
-          ...txSaved,
-          payuDetails: verifyRes.details,
+      if (txSaved.payoutIdToRelease) {
+        await releaseDriverBankPayout(txSaved.payoutIdToRelease, {
+          actorEmail: ctx.email,
+          actorProfileId: ctx.profileId,
         });
       }
 
       void sendBookingLifecycleEmails({
         bookingId: txSaved.booking.id,
-        riderTitle: txSaved.ride?.instantBook
-          ? 'Trip Confirmed & PayU Paid'
-          : 'Booking Request Sent (PayU Paid)',
-        driverTitle: txSaved.ride?.instantBook
-          ? 'New Instant Seat Confirmed (PayU Paid)'
-          : 'New Paid Booking Request — Approval Needed',
+        riderTitle: 'Full Fare Paid via Cashfree PG',
+        driverTitle: 'Rider Completed Full Fare Payment via Cashfree PG',
         paymentRef: verifyRes.details.orderId,
         txnId: verifyRes.details.txnId,
       });
@@ -3284,16 +3914,122 @@ export async function createExpressApp(options?: {
       res.json({
         verified: true,
         purpose: 'booking',
-        ...txSaved,
-        payuDetails: verifyRes.details,
+        booking: txSaved.booking,
+        payment: txSaved.payment,
+        ride: txSaved.ride,
+        cashfreeDetails: verifyRes.details,
       });
     } catch (err) {
-      console.error('PayU verify error:', err);
-      res.status(500).json({ error: 'Failed to verify PayU payment' });
+      console.error('Cashfree verify error:', err);
+      res.status(500).json({ error: 'Failed to verify Cashfree payment' });
     }
   });
 
-  app.post('/api/payments/payu/cancel', requireAuth, async (req: AuthRequest, res) => {
+  app.post('/api/payments/cashfree/webhook', async (req, res) => {
+    try {
+      const cfg = await getCashfreeCredentials();
+      const rawBody = (req as express.Request & { rawBody?: string }).rawBody || JSON.stringify(req.body || {});
+      const timestamp = String(req.headers['x-webhook-timestamp'] || '');
+      const signature = String(req.headers['x-webhook-signature'] || '');
+
+      if (
+        !cfg.configured ||
+        !verifyCashfreeWebhookSignature({
+          rawBody,
+          timestamp,
+          signature,
+          secretKey: cfg.secretKey,
+        })
+      ) {
+        return res.status(401).json({ error: 'Invalid Cashfree webhook signature' });
+      }
+
+      const event = req.body as {
+        type?: string;
+        data?: {
+          order?: { order_id?: string; order_amount?: number };
+          payment?: {
+            cf_payment_id?: string | number;
+            payment_status?: string;
+            payment_group?: string;
+            bank_reference?: string;
+            payment_message?: string;
+            payment_time?: string;
+          };
+        };
+      };
+
+      const orderId = event.data?.order?.order_id;
+      const paymentStatus = String(event.data?.payment?.payment_status || '').toUpperCase();
+      if (!orderId || paymentStatus !== 'SUCCESS') {
+        return res.json({ ok: true, ignored: true });
+      }
+
+      const [payRow] = await db.select().from(payments).where(eq(payments.paymentRef, orderId));
+      if (!payRow) return res.json({ ok: true, ignored: true });
+
+      const payoutIdToRelease = await db.transaction(async (tx) => {
+        const [booking] = await tx.select().from(bookings).where(eq(bookings.id, payRow.bookingId));
+        if (!booking) return null;
+        await tx
+          .update(bookings)
+          .set({ paymentMethod: 'cashfree', paymentStatus: 'cashfree_paid', updatedAt: new Date() })
+          .where(eq(bookings.id, booking.id));
+
+        await tx
+          .update(payments)
+          .set({
+            status: 'cashfree_paid',
+            utrReference: String(
+              event.data?.payment?.bank_reference || event.data?.payment?.cf_payment_id || ''
+            ),
+            verifiedServerSide: true,
+            rawPayload: {
+              orderId,
+              txnId: String(event.data?.payment?.cf_payment_id || ''),
+              bankTxnId: String(event.data?.payment?.bank_reference || ''),
+              paymentMode: String(event.data?.payment?.payment_group || 'UPI').toUpperCase(),
+              gatewayName: 'CASHFREE_WEBHOOK',
+              respCode: 'PAID',
+              respMsg: event.data?.payment?.payment_message || 'Verified via Cashfree Webhook',
+              txnDate: event.data?.payment?.payment_time || new Date().toISOString(),
+              mid: maskCredential(cfg.appId, 6, 4),
+              checksumVerified: true,
+              mode: cfg.environment,
+            },
+            updatedAt: new Date(),
+          })
+          .where(eq(payments.id, payRow.id));
+
+        const [ride] = await tx.select().from(rides).where(eq(rides.id, booking.rideId));
+        if (ride?.status === 'completed') {
+          const [existingPayout] = await tx
+            .select()
+            .from(driverPayouts)
+            .where(eq(driverPayouts.bookingId, booking.id));
+          if (existingPayout && !['released', 'paid'].includes(existingPayout.payoutStatus)) {
+            await tx
+              .update(driverPayouts)
+              .set({ payoutStatus: 'ready_for_release', updatedAt: new Date() })
+              .where(eq(driverPayouts.id, existingPayout.id));
+            return existingPayout.id;
+          }
+        }
+        return null;
+      });
+
+      if (payoutIdToRelease) {
+        await releaseDriverBankPayout(payoutIdToRelease);
+      }
+
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Cashfree webhook processing error:', err);
+      res.status(500).json({ error: 'Webhook processing failed' });
+    }
+  });
+
+  app.post('/api/payments/cashfree/cancel', requireAuth, async (req: AuthRequest, res) => {
     try {
       const ctx = req.authUser!;
       const { bookingId } = req.body as { bookingId?: string };
@@ -3302,42 +4038,18 @@ export async function createExpressApp(options?: {
       await db.transaction(async (tx) => {
         const [booking] = await tx.select().from(bookings).where(eq(bookings.id, bookingId));
         if (!booking || booking.passengerProfileId !== ctx.passengerProfileId) return;
-        if (!['payu_pending', 'paytm_pending'].includes(booking.paymentStatus) || booking.bookingStatus === 'cancelled') {
-          return;
-        }
-
-        await tx
-          .update(bookings)
-          .set({
-            bookingStatus: 'cancelled',
-            paymentStatus: 'failed',
-            cancellationReason: 'PayU checkout closed before payment completion',
-            cancelledBy: 'passenger',
-            updatedAt: new Date(),
-          })
-          .where(eq(bookings.id, bookingId));
+        if (booking.paymentStatus === 'cashfree_paid') return;
 
         await tx
           .update(payments)
-          .set({ status: 'failed', updatedAt: new Date() })
+          .set({ status: 'pending', updatedAt: new Date() })
           .where(eq(payments.bookingId, bookingId));
-
-        const [ride] = await tx.select().from(rides).where(eq(rides.id, booking.rideId));
-        if (ride) {
-          await tx
-            .update(rides)
-            .set({
-              availableSeats: Math.min(ride.totalSeats, ride.availableSeats + booking.seatsBooked),
-              updatedAt: new Date(),
-            })
-            .where(eq(rides.id, ride.id));
-        }
       });
 
       res.json({ ok: true });
     } catch (err) {
-      console.error('Cancel pending PayU booking error:', err);
-      res.status(500).json({ error: 'Failed to release pending booking' });
+      console.error('Cancel Cashfree checkout session error:', err);
+      res.status(500).json({ error: 'Failed to update pending payment session' });
     }
   });
 
@@ -3435,12 +4147,20 @@ export async function createExpressApp(options?: {
         const pay = payByBooking.get(r.booking.id);
         const comm = commByBooking.get(r.booking.id);
         const raw = (pay?.rawPayload || {}) as Record<string, unknown>;
-        const payStatus = pay?.status || r.booking.paymentStatus || 'pending';
-        const isPaid = payStatus === 'payu_paid' || payStatus === 'paytm_paid';
+        const payStatus =
+          r.booking.paymentStatus === 'cashfree_paid' || pay?.status === 'cashfree_paid'
+            ? 'cashfree_paid'
+            : r.booking.paymentStatus || pay?.status || 'pending_trip_start';
+        const isPaid = payStatus === 'cashfree_paid';
 
         if (statusFilter !== 'all') {
-          if ((statusFilter === 'payu_paid' || statusFilter === 'paytm_paid') && !isPaid) continue;
-          if (statusFilter === 'pending' && !['pending', 'payu_pending', 'paytm_pending'].includes(payStatus)) continue;
+          if (statusFilter === 'cashfree_paid' && !isPaid) continue;
+          if (
+            statusFilter === 'pending' &&
+            !['pending', 'pending_trip_start', 'cashfree_pending'].includes(payStatus)
+          ) {
+            continue;
+          }
           if (statusFilter === 'failed' && payStatus !== 'failed') continue;
           if (statusFilter === 'refunded' && payStatus !== 'refunded') continue;
         }
@@ -3451,9 +4171,16 @@ export async function createExpressApp(options?: {
         const txnId = String(raw.txnId || '');
         const bankTxnId = String(raw.bankTxnId || pay?.utrReference || '');
         const paymentMode = String(raw.paymentMode || 'UPI');
-        const gatewayName = String(raw.gatewayName || 'PAYU_PG');
-        const respCode = String(raw.respCode || (isPaid ? '00' : '02'));
-        const respMsg = String(raw.respMsg || (isPaid ? 'Payment Captured' : 'Pending'));
+        const gatewayName = String(raw.gatewayName || 'CASHFREE_PG');
+        const respCode = String(raw.respCode || (isPaid ? 'PAID' : 'PENDING'));
+        const respMsg = String(
+          raw.respMsg ||
+            (isPaid
+              ? 'Payment Captured via Cashfree PG'
+              : r.ride.status === 'scheduled'
+              ? 'Unlocks once trip starts'
+              : 'Ready for Cashfree payment')
+        );
         const txnDate = String(raw.txnDate || pay?.updatedAt || r.booking.createdAt);
 
         if (q) {
@@ -3512,6 +4239,7 @@ export async function createExpressApp(options?: {
 
         const gatewayDetails = {
           orderId,
+          cfOrderId: raw.cfOrderId ? String(raw.cfOrderId) : undefined,
           txnId,
           bankTxnId,
           paymentMode,
@@ -3519,10 +4247,9 @@ export async function createExpressApp(options?: {
           respCode,
           respMsg,
           txnDate,
-          mid: String(raw.mid || 'RM_PAYU_SANDBOX'),
+          mid: String(raw.mid || 'CASHFREE_PG'),
           checksumVerified: Boolean(raw.checksumVerified ?? true),
-          oauthVerified: Boolean(raw.oauthVerified ?? false),
-          mode: String(raw.mode || 'sandbox'),
+          mode: String(raw.mode || 'production'),
         };
 
         bucket.payments.push({
@@ -3534,13 +4261,13 @@ export async function createExpressApp(options?: {
           dropoffStop: r.booking.dropoffStop,
           bookingStatus: r.booking.bookingStatus,
           paymentStatus: payStatus,
-          paymentMethod: pay?.paymentMethod || r.booking.paymentMethod || 'payu',
+          paymentMethod: pay?.paymentMethod || r.booking.paymentMethod || 'cashfree',
           amountPaise: pay?.amountPaise ?? r.booking.totalPayablePaise,
           driverNetPaise: r.booking.driverNetPaise,
           adminCommissionPaise: r.booking.adminCommissionPaise,
           commissionStatus: comm?.status || (r.ride.status === 'completed' ? 'pending' : 'unsettled'),
           verifiedServerSide: Boolean(pay?.verifiedServerSide),
-          payuDetails: gatewayDetails,
+          cashfreeDetails: gatewayDetails,
           createdAt: new Date(r.booking.createdAt).toISOString(),
         });
       }
@@ -3563,7 +4290,7 @@ export async function createExpressApp(options?: {
   });
 
   // =========================================================================
-  // BOOKINGS — PAYU PAYMENT GATEWAY ONLY
+  // BOOKINGS — SEAT RESERVATION FIRST, CASHFREE FULL PAYMENT ONLY AFTER TRIP STARTS
   // =========================================================================
 
   app.post('/api/bookings', requireAuth, rateLimit(20, 60000), async (req: AuthRequest, res) => {
@@ -3576,7 +4303,7 @@ export async function createExpressApp(options?: {
         return res.status(400).json({ error: 'Ride ID is required.' });
       }
       const requestedSeats = Math.max(1, Math.min(6, Math.round(Number(seatsBooked || 1))));
-      const safeMethod = 'payu';
+      const safeMethod = 'cashfree';
 
       const txResult = await db.transaction(async (tx) => {
         const lockedRows = await tx.execute(
@@ -3602,6 +4329,7 @@ export async function createExpressApp(options?: {
         const subtotalPaise = ride.pricePerSeatPaise * requestedSeats;
         const rule = await resolveRuleForRide(ride, tx);
         const calc = calculateTripCommission(subtotalPaise, rule);
+        const initialBookingStatus = ride.instantBook ? 'confirmed' : 'requested';
 
         const [booking] = await tx
           .insert(bookings)
@@ -3622,8 +4350,8 @@ export async function createExpressApp(options?: {
             driverNetPaise: calc.driverNetPaise,
             totalPayablePaise: calc.commissionableAmountPaise,
             paymentMethod: safeMethod,
-            bookingStatus: 'requested',
-            paymentStatus: 'payu_pending',
+            bookingStatus: initialBookingStatus,
+            paymentStatus: 'pending_trip_start',
             isDemo: false,
           })
           .returning();
@@ -3648,7 +4376,7 @@ export async function createExpressApp(options?: {
           });
         }
 
-        const orderId = `RM-PYU-${Date.now().toString(36).toUpperCase()}-${crypto
+        const orderId = `RM_CF_${Date.now().toString(36).toUpperCase()}_${crypto
           .randomBytes(2)
           .toString('hex')
           .toUpperCase()}`;
@@ -3664,17 +4392,67 @@ export async function createExpressApp(options?: {
             status: 'pending',
             collectedByDriver: false,
             verifiedServerSide: false,
+            rawPayload: {
+              orderId,
+              respMsg: 'Seat reserved · Pay via Cashfree after trip starts',
+              txnAmountPaise: calc.commissionableAmountPaise,
+            },
             isDemo: false,
           })
           .returning();
 
-        return { booking, payment, ride, calc };
+        const [drv] = await tx
+          .select()
+          .from(driverProfiles)
+          .where(eq(driverProfiles.id, ride.driverProfileId));
+        const [drvUser] = drv
+          ? await tx.select().from(profiles).where(eq(profiles.id, drv.profileId))
+          : [undefined];
+
+        if (drv) {
+          await tx.insert(notifications).values({
+            profileId: drv.profileId,
+            title: ride.instantBook
+              ? 'New Instant Seat Confirmed'
+              : 'New Seat Booking Request',
+            body: `${ctx.fullName} reserved ${requestedSeats} seat(s) on ${ride.originCity} → ${
+              ride.destinationCity
+            } (₹${(calc.commissionableAmountPaise / 100).toFixed(0)} · Cashfree payment opens after trip starts).`,
+            category: 'booking',
+            link: '/driver',
+          });
+        }
+
+        await tx.insert(notifications).values({
+          profileId: ctx.profileId,
+          title: ride.instantBook ? 'Seat Confirmed — Driver Contact Unlocked' : 'Seat Request Sent',
+          body: ride.instantBook
+            ? `Your seat on ${ride.originCity} → ${ride.destinationCity} is confirmed. Driver: ${
+                drvUser?.fullName || 'Driver'
+              } (${drvUser?.phone || 'Phone shared in Passenger Hub'}). Full Cashfree payment unlocks once trip starts.`
+            : `Seat request sent for ${ride.originCity} → ${ride.destinationCity}. Driver mobile number will appear once accepted, and Cashfree payment opens after trip starts.`,
+          category: 'booking',
+          link: '/passenger',
+        });
+
+        return { booking, payment, ride, calc, driverPhone: drvUser?.phone || '' };
+      });
+
+      void sendBookingLifecycleEmails({
+        bookingId: txResult.booking.id,
+        riderTitle: txResult.ride.instantBook
+          ? 'Seat Confirmed — Pay After Trip Starts'
+          : 'Seat Request Sent — Awaiting Driver Acceptance',
+        driverTitle: txResult.ride.instantBook
+          ? 'Instant Seat Confirmed'
+          : 'New Seat Booking Request — Accept Rider',
       });
 
       res.status(201).json({
         booking: txResult.booking,
         payment: txResult.payment,
         breakdown: txResult.calc,
+        driverPhone: txResult.ride.instantBook ? txResult.driverPhone : 'Shared when driver accepts',
       });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : '';
@@ -3727,28 +4505,26 @@ export async function createExpressApp(options?: {
       const payRows = await db.select().from(payments);
       const payMap = new Map(payRows.map((p) => [p.bookingId, p]));
 
-      const enriched = rows.map((r) => ({
-        ...r.booking,
-        ride: {
-          ...r.ride,
-          driverName: r.driverUser.fullName,
-          driverAvatar: r.driverUser.avatarUrl,
-          driverPhone:
-            r.booking.bookingStatus === 'confirmed' || r.booking.bookingStatus === 'completed'
-              ? r.driverUser.phone
-              : 'Shared after confirmation',
-          vehicle: {
-            makeModel: r.vehicle.makeModel,
-            vehicleType: r.vehicle.vehicleType,
-            color: r.vehicle.color,
-            registrationNumber:
-              r.booking.bookingStatus === 'confirmed' || r.booking.bookingStatus === 'completed'
-                ? r.vehicle.registrationNumber
-                : 'Verified Plate',
+      const enriched = rows.map((r) => {
+        const isAccepted =
+          r.booking.bookingStatus === 'confirmed' || r.booking.bookingStatus === 'completed';
+        return {
+          ...r.booking,
+          ride: {
+            ...r.ride,
+            driverName: r.driverUser.fullName,
+            driverAvatar: r.driverUser.avatarUrl,
+            driverPhone: isAccepted ? r.driverUser.phone : 'Shared when driver accepts',
+            vehicle: {
+              makeModel: r.vehicle.makeModel,
+              vehicleType: r.vehicle.vehicleType,
+              color: r.vehicle.color,
+              registrationNumber: isAccepted ? r.vehicle.registrationNumber : 'Verified Plate',
+            },
           },
-        },
-        payment: payMap.get(r.booking.id) || null,
-      }));
+          payment: payMap.get(r.booking.id) || null,
+        };
+      });
 
       res.json({ bookings: enriched });
     } catch (err) {
@@ -3777,7 +4553,6 @@ export async function createExpressApp(options?: {
         }
 
         if (decision === 'accept') {
-          // Restricted drivers cannot accept new bookings
           await assertDriverEligibleForNewBookings(tx, ctx.driverProfileId!);
 
           const [saved] = await tx
@@ -3790,13 +4565,20 @@ export async function createExpressApp(options?: {
             .select()
             .from(passengerProfiles)
             .where(eq(passengerProfiles.id, booking.passengerProfileId));
+          const [drvUser] = await tx
+            .select()
+            .from(profiles)
+            .where(eq(profiles.id, ctx.profileId));
+
           if (paxProf) {
             await tx.insert(notifications).values({
               profileId: paxProf.profileId,
-              title: 'Seat Confirmed by Driver',
-              body: `Driver confirmed your seat on ${ride.originCity} to ${ride.destinationCity} (${
-                ['payu_paid', 'paytm_paid'].includes(booking.paymentStatus) ? 'PayU PG Paid' : 'PayU PG'
-              }).`,
+              title: 'Rider Accepted — Driver Mobile Unlocked',
+              body: `Driver ${drvUser?.fullName || ctx.fullName} accepted your seat on ${
+                ride.originCity
+              } → ${ride.destinationCity}. Driver Mobile: ${
+                drvUser?.phone || 'Available in Passenger Hub'
+              }. Full Cashfree payment unlocks once the trip starts.`,
               category: 'booking',
               link: '/passenger',
             });
@@ -3831,7 +4613,7 @@ export async function createExpressApp(options?: {
         bookingId: updated.id,
         riderTitle:
           decision === 'accept'
-            ? 'Seat Confirmed by Driver'
+            ? 'Booking Accepted — Driver Mobile Number Unlocked'
             : 'Booking Request Declined by Driver',
       });
 
@@ -4405,7 +5187,7 @@ export async function createExpressApp(options?: {
           totalCollectedPaise,
           totalPendingPaise,
           cashPaidRidesCount: scopedBookings.filter((b) =>
-            ['payu_paid', 'paytm_paid', 'cash_collected', 'upi_paid'].includes(b.booking.paymentStatus)
+            ['cashfree_paid', 'cash_collected', 'upi_paid'].includes(b.booking.paymentStatus)
           ).length,
           pendingVerificationCount: scopedSettlements.filter((s) => s.settlement.status === 'payment_verification').length,
           activeDriversCount: scopedDrivers.filter((d) => d.driver.accountStatus === 'active').length,
@@ -5977,30 +6759,33 @@ export async function createExpressApp(options?: {
         const [saved] = await tx.update(rides).set(updates).where(eq(rides.id, rideId)).returning();
         let wallet = null;
 
+        const adminPayoutIdsToRelease: string[] = [];
         if (body.status === 'completed' && currentRide.status !== 'completed') {
           const rideBookings = await tx.select().from(bookings).where(eq(bookings.rideId, rideId));
           const rule = await resolveRuleForRide(saved, tx);
+          const [drvRow] = await tx
+            .select()
+            .from(driverProfiles)
+            .where(eq(driverProfiles.id, saved.driverProfileId));
+          const eodDueAt = getEndOfIstDayDate(new Date());
+
           for (const b of rideBookings) {
             if (b.bookingStatus === 'cancelled' || b.bookingStatus === 'rejected' || b.bookingStatus === 'requested') continue;
             const calc = calculateTripCommission(b.subtotalPaise, rule);
             const [existingPay] = await tx.select().from(payments).where(eq(payments.bookingId, b.id));
+            const isPaid = b.paymentStatus === 'cashfree_paid' || existingPay?.status === 'cashfree_paid';
 
             await tx
               .update(bookings)
               .set({
                 bookingStatus: 'completed',
-                paymentMethod: 'payu',
-                paymentStatus: 'payu_paid',
+                paymentMethod: 'cashfree',
+                paymentStatus: isPaid ? 'cashfree_paid' : 'pending_trip_start',
                 adminCommissionPaise: calc.adminCommissionPaise,
                 driverNetPaise: calc.driverNetPaise,
                 updatedAt: new Date(),
               })
               .where(eq(bookings.id, b.id));
-
-            await tx
-              .update(payments)
-              .set({ paymentMethod: 'payu', status: 'payu_paid', collectedByDriver: false, verifiedServerSide: true, updatedAt: new Date() })
-              .where(eq(payments.bookingId, b.id));
 
             await tx
               .insert(tripCommissions)
@@ -6018,14 +6803,14 @@ export async function createExpressApp(options?: {
                 commissionableAmountPaise: calc.commissionableAmountPaise,
                 adminCommissionPaise: calc.adminCommissionPaise,
                 driverNetPaise: calc.driverNetPaise,
-                paymentMethod: 'payu',
+                paymentMethod: 'cashfree',
                 paymentReference: existingPay?.utrReference || existingPay?.paymentRef || '',
                 status: 'pending',
                 isDemo: b.isDemo,
               })
               .onConflictDoNothing();
 
-            await tx
+            const [createdPayout] = await tx
               .insert(driverPayouts)
               .values({
                 driverProfileId: saved.driverProfileId,
@@ -6034,21 +6819,31 @@ export async function createExpressApp(options?: {
                 grossPaise: calc.commissionableAmountPaise,
                 commissionDeductedPaise: calc.adminCommissionPaise,
                 netPayoutPaise: calc.driverNetPaise,
-                payoutStatus: 'paid',
+                payoutStatus: isPaid ? 'ready_for_release' : 'awaiting_rider_payment',
+                payoutDueAt: eodDueAt,
+                payoutMethod: 'bank_transfer',
+                beneficiaryName: drvRow?.bankAccountHolderName || '',
+                bankAccountMasked: drvRow?.bankAccountNumber
+                  ? maskCredential(drvRow.bankAccountNumber, 2, 4)
+                  : '',
+                bankIfscCode: drvRow?.bankIfscCode || '',
                 upiOrBankRef: existingPay?.utrReference || existingPay?.paymentRef || '',
-                settledAt: new Date(),
+                failureReason: isPaid ? '' : 'Waiting for rider to complete Cashfree payment.',
                 isDemo: b.isDemo,
               })
-              .onConflictDoNothing();
+              .onConflictDoNothing()
+              .returning();
+            if (createdPayout && isPaid) {
+              adminPayoutIdsToRelease.push(createdPayout.id);
+            }
           }
 
-          const [drv] = await tx.select().from(driverProfiles).where(eq(driverProfiles.id, saved.driverProfileId));
-          if (drv) {
+          if (drvRow) {
             await tx
               .update(driverProfiles)
-              .set({ totalTrips: drv.totalTrips + 1, updatedAt: new Date() })
-              .where(eq(driverProfiles.id, drv.id));
-            wallet = await recalculateDriverCommissionWallet(tx, drv.id);
+              .set({ totalTrips: drvRow.totalTrips + 1, updatedAt: new Date() })
+              .where(eq(driverProfiles.id, drvRow.id));
+            wallet = await recalculateDriverCommissionWallet(tx, drvRow.id);
           }
         } else if (body.status === 'cancelled' && currentRide.status !== 'cancelled') {
           const rideBookings = await tx.select().from(bookings).where(eq(bookings.rideId, rideId));
@@ -6092,10 +6887,17 @@ export async function createExpressApp(options?: {
           tx
         );
 
-        return { ride: saved, wallet };
+        return { ride: saved, wallet, adminPayoutIdsToRelease };
       });
 
-      res.json(result);
+      for (const pid of result.adminPayoutIdsToRelease || []) {
+        await releaseDriverBankPayout(pid, {
+          actorEmail: req.authUser!.email,
+          actorProfileId: req.authUser!.profileId,
+        });
+      }
+
+      res.json({ ride: result.ride, wallet: result.wallet });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : '';
       if (msg === 'RIDE_NOT_FOUND') return res.status(404).json({ error: 'Ride not found.' });
@@ -6310,13 +7112,12 @@ export async function createExpressApp(options?: {
         pickupStop?: string;
         dropoffStop?: string;
         seatsBooked?: number;
-        paymentMethod?: 'payu' | 'paytm' | 'cash' | 'upi';
+        paymentMethod?: 'cashfree' | 'cash' | 'upi';
         bookingStatus?: 'requested' | 'accepted' | 'confirmed' | 'completed' | 'rejected' | 'cancelled';
         paymentStatus?:
-          | 'payu_pending'
-          | 'payu_paid'
-          | 'paytm_pending'
-          | 'paytm_paid'
+          | 'pending_trip_start'
+          | 'cashfree_pending'
+          | 'cashfree_paid'
           | 'cash_pending'
           | 'cash_collected'
           | 'upi_pending'
@@ -6346,12 +7147,11 @@ export async function createExpressApp(options?: {
             : existing.bookingStatus;
 
         const nextMethod =
-          body.paymentMethod === 'payu' ||
-          body.paymentMethod === 'paytm' ||
+          body.paymentMethod === 'cashfree' ||
           body.paymentMethod === 'upi' ||
           body.paymentMethod === 'cash'
             ? body.paymentMethod
-            : existing.paymentMethod;
+            : existing.paymentMethod || 'cashfree';
         const wasHoldingSeats = !['rejected', 'cancelled'].includes(existing.bookingStatus);
         const willHoldSeats = !['rejected', 'cancelled'].includes(nextStatus);
 
@@ -6376,10 +7176,9 @@ export async function createExpressApp(options?: {
         if (
           body.paymentStatus &&
           [
-            'payu_pending',
-            'payu_paid',
-            'paytm_pending',
-            'paytm_paid',
+            'pending_trip_start',
+            'cashfree_pending',
+            'cashfree_paid',
             'cash_pending',
             'cash_collected',
             'upi_pending',
@@ -6389,11 +7188,6 @@ export async function createExpressApp(options?: {
           ].includes(body.paymentStatus)
         ) {
           nextPayStatus = body.paymentStatus;
-        } else if (
-          nextStatus === 'completed' &&
-          !['payu_paid', 'paytm_paid', 'cash_collected', 'upi_paid'].includes(existing.paymentStatus)
-        ) {
-          nextPayStatus = 'payu_paid';
         } else if ((nextStatus === 'cancelled' || nextStatus === 'rejected') && !body.paymentStatus) {
           nextPayStatus = 'failed';
         }
@@ -6425,14 +7219,17 @@ export async function createExpressApp(options?: {
           .set({
             paymentMethod: nextMethod,
             amountPaise: calc.commissionableAmountPaise,
-            status: ['payu_pending', 'paytm_pending'].includes(nextPayStatus) ? 'pending' : nextPayStatus,
+            status: ['pending_trip_start', 'cashfree_pending'].includes(nextPayStatus)
+              ? 'pending'
+              : nextPayStatus,
             collectedByDriver: false,
-            verifiedServerSide: ['payu_paid', 'paytm_paid'].includes(nextPayStatus),
+            verifiedServerSide: nextPayStatus === 'cashfree_paid',
             updatedAt: new Date(),
           })
           .where(eq(payments.bookingId, bookingId));
 
         if (nextStatus === 'completed') {
+          const isPaid = ['cashfree_paid', 'cash_collected', 'upi_paid'].includes(nextPayStatus);
           await tx
             .insert(tripCommissions)
             .values({
@@ -6464,8 +7261,9 @@ export async function createExpressApp(options?: {
               grossPaise: calc.commissionableAmountPaise,
               commissionDeductedPaise: calc.adminCommissionPaise,
               netPayoutPaise: calc.driverNetPaise,
-              payoutStatus: nextMethod === 'cash' ? 'collected_in_cash' : 'paid',
-              settledAt: new Date(),
+              payoutStatus: isPaid ? 'ready_for_release' : 'awaiting_rider_payment',
+              payoutDueAt: getEndOfIstDayDate(new Date()),
+              payoutMethod: 'bank_transfer',
               isDemo: updatedBooking.isDemo,
             })
             .onConflictDoNothing();
@@ -6829,6 +7627,114 @@ export async function createExpressApp(options?: {
     } catch (err) {
       console.error('Admin transactions failed:', err);
       res.status(500).json({ error: 'Failed to load transactions' });
+    }
+  });
+
+  app.post('/api/admin/driver-payouts/:id/release', requireAuth, requireRole('super_admin'), async (req: AuthRequest, res) => {
+    try {
+      const payoutId = req.params.id;
+      const result = await releaseDriverBankPayout(payoutId, {
+        actorEmail: req.authUser!.email,
+        actorProfileId: req.authUser!.profileId,
+      });
+      if (result.status === 'not_found') {
+        return res.status(404).json({ error: 'Driver payout record not found.' });
+      }
+      if (result.status === 'awaiting_rider_payment' || result.status === 'bank_details_required') {
+        return res.status(400).json({ error: result.reason || 'Payout cannot be released yet.', ...result });
+      }
+      res.json(result);
+    } catch (err) {
+      console.error('Admin release driver payout failed:', err);
+      res.status(500).json({ error: 'Failed to release driver payout' });
+    }
+  });
+
+  app.post('/api/admin/driver-payouts/run-eod', requireAuth, requireRole('super_admin'), async (req: AuthRequest, res) => {
+    try {
+      const summary = await processEndOfDayDriverPayouts({
+        forceAllReady: true,
+        actorEmail: req.authUser!.email,
+        actorProfileId: req.authUser!.profileId,
+      });
+      res.json({ ok: true, summary });
+    } catch (err) {
+      console.error('Admin EOD driver payout sweep failed:', err);
+      res.status(500).json({ error: 'Failed to run End-of-Day driver payout settlement' });
+    }
+  });
+
+  app.get('/api/admin/gateway-config', requireAuth, requireRole('super_admin'), async (_req, res) => {
+    try {
+      const meta = await getCashfreePublicMeta();
+      res.json({ config: meta });
+    } catch (err) {
+      console.error('Admin gateway config read error:', err);
+      res.status(500).json({ error: 'Failed to load payment gateway configuration' });
+    }
+  });
+
+  app.put('/api/admin/gateway-config', requireAuth, requireRole('super_admin'), async (req: AuthRequest, res) => {
+    try {
+      const { appId, secretKey, environment, isActive } = req.body as {
+        appId?: string;
+        secretKey?: string;
+        environment?: 'production' | 'sandbox';
+        isActive?: boolean;
+      };
+      const existing = await getCashfreeCredentials();
+      const nextAppId = String(appId || '').trim() || existing.appId;
+      const nextSecret = String(secretKey || '').trim() || existing.secretKey;
+      const nextEnv =
+        environment === 'sandbox' || environment === 'production'
+          ? environment
+          : existing.environment;
+      const nextActive = typeof isActive === 'boolean' ? isActive : existing.isActive;
+
+      if (!nextAppId || !nextSecret) {
+        return res.status(400).json({ error: 'Cashfree App ID and Secret Key are required.' });
+      }
+
+      await db
+        .insert(paymentGatewayConfigs)
+        .values({
+          provider: 'cashfree',
+          environment: nextEnv,
+          appId: nextAppId,
+          secretKey: nextSecret,
+          apiVersion: '2023-08-01',
+          isActive: nextActive,
+        })
+        .onConflictDoUpdate({
+          target: paymentGatewayConfigs.provider,
+          set: {
+            environment: nextEnv,
+            appId: nextAppId,
+            secretKey: nextSecret,
+            isActive: nextActive,
+            updatedAt: new Date(),
+          },
+        });
+
+      await writeAuditLog({
+        actorProfileId: req.authUser!.profileId,
+        actorEmail: req.authUser!.email,
+        actorRole: 'super_admin',
+        action: 'CASHFREE_GATEWAY_CONFIG_UPDATED',
+        entityType: 'payment_gateway_configs',
+        entityId: 'cashfree',
+        details: {
+          environment: nextEnv,
+          appIdMasked: maskCredential(nextAppId, 6, 4),
+          isActive: nextActive,
+        },
+      });
+
+      const meta = await getCashfreePublicMeta();
+      res.json({ ok: true, config: meta });
+    } catch (err) {
+      console.error('Admin gateway config update error:', err);
+      res.status(500).json({ error: 'Failed to update Cashfree gateway configuration' });
     }
   });
 
@@ -7250,6 +8156,16 @@ if (!process.env.VERCEL) {
       const PORT = Number(process.env.PORT || 3000);
       app.listen(PORT, '0.0.0.0', () => {
         console.log(`RideMitra server listening on http://0.0.0.0:${PORT}`);
+        setTimeout(() => {
+          void processEndOfDayDriverPayouts({ forceAllReady: false }).catch((e) =>
+            console.warn('Initial EOD payout sweep skipped:', e instanceof Error ? e.message : e)
+          );
+        }, 20_000);
+        setInterval(() => {
+          void processEndOfDayDriverPayouts({ forceAllReady: false }).catch((e) =>
+            console.warn('Scheduled EOD payout sweep warning:', e instanceof Error ? e.message : e)
+          );
+        }, 15 * 60 * 1000);
       });
     })
     .catch((err) => {

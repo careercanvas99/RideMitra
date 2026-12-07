@@ -47,6 +47,13 @@ export interface DriverProfile {
   paidCommissionPaise: number;
   restrictionReason: string;
   lastPaymentVerifiedAt?: string | null;
+  bankAccountHolderName?: string;
+  bankAccountNumber?: string;
+  bankAccountNumberMasked?: string;
+  bankIfscCode?: string;
+  bankName?: string;
+  upiId?: string;
+  bankDetailsVerified?: boolean;
 }
 
 export interface Vehicle {
@@ -150,8 +157,10 @@ export interface NotificationItem {
   createdAt: string;
 }
 
-export interface PayuDetails {
+export interface CashfreeDetails {
   orderId: string;
+  cfOrderId?: string;
+  paymentSessionId?: string;
   txnId: string;
   bankTxnId: string;
   paymentMode: string;
@@ -162,11 +171,32 @@ export interface PayuDetails {
   mid: string;
   checksumVerified: boolean;
   mode: string;
-  paymentUrl?: string;
-  oauthVerified?: boolean;
 }
 
-export type PaytmDetails = PayuDetails;
+export interface DriverPayoutItem {
+  id: string;
+  driverProfileId: string;
+  bookingId: string;
+  rideId: string;
+  grossPaise: number;
+  commissionDeductedPaise: number;
+  netPayoutPaise: number;
+  payoutStatus: string;
+  payoutDueAt?: string | null;
+  payoutMethod: string;
+  beneficiaryName: string;
+  bankAccountMasked: string;
+  bankIfscCode: string;
+  upiOrBankRef: string;
+  failureReason: string;
+  settledAt?: string | null;
+  eodProcessedAt?: string | null;
+  createdAt: string;
+  driverName?: string;
+  originCity?: string;
+  destinationCity?: string;
+  routeLabel?: string;
+}
 
 export interface TripwisePaymentEntry {
   bookingId: string;
@@ -183,8 +213,7 @@ export interface TripwisePaymentEntry {
   adminCommissionPaise: number;
   commissionStatus: string;
   verifiedServerSide: boolean;
-  payuDetails: PayuDetails;
-  paytmDetails?: PayuDetails;
+  cashfreeDetails: CashfreeDetails;
   createdAt: string;
 }
 

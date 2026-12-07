@@ -329,9 +329,9 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
             </div>
             <div className="p-4 rounded-xl bg-white border border-slate-200 space-y-1">
               <CheckCircle2 className="w-5 h-5 text-[#20A66A]" />
-              <div className="font-semibold text-sm text-[#14213D]">PayU Payment Gateway</div>
+              <div className="font-semibold text-sm text-[#14213D]">Cashfree Payment Gateway</div>
               <p className="text-xs text-slate-500">
-                Pay securely via PayU PG (UPI, Wallets, Cards, NetBanking) with tripwise receipts and 90/10 split.
+                Pay full fare via Cashfree PG only after the trip starts, with 10% per-person commission and direct driver bank payouts.
               </p>
             </div>
           </div>

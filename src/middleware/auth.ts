@@ -91,6 +91,9 @@ export function isPgTransientError(err: unknown): boolean {
     code === '08001' ||
     code === '08003' ||
     code === '08006' ||
+    (code === 'XX000' && (message.includes('max clients') || message.includes('emaxconnsession'))) ||
+    message.includes('max clients reached') ||
+    message.includes('emaxconnsession') ||
     message.includes('connection terminated') ||
     message.includes('econnreset') ||
     message.includes('etimedout') ||

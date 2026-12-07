@@ -348,9 +348,9 @@ export function OfferRidePage({ mapsEnabled, quotaExceeded, onNavigate }: OfferR
             </h2>
             <p className="text-xs text-red-800">
               {driverProfile.accountStatus === 'payment_verification'
-                ? 'Your PayU PG commission settlement is currently under review. You can publish rides again as soon as it completes.'
+                ? 'Your Cashfree PG commission settlement is currently under review. You can publish rides again as soon as it completes.'
                 : driverProfile.restrictionReason ||
-                  'Your commission payment is pending for 2 completed rides. Settle your outstanding balance via PayU PG to receive new ride bookings.'}
+                  'Your commission payment is pending for 2 completed rides. Settle your outstanding balance via Cashfree PG to receive new ride bookings.'}
             </p>
           </div>
           <button
@@ -407,14 +407,17 @@ export function OfferRidePage({ mapsEnabled, quotaExceeded, onNavigate }: OfferR
           {/* Intermediate Stops */}
           <div className="space-y-2">
             <label className="block text-xs font-semibold text-slate-600">Intermediate Stops (Optional)</label>
-            <div className="flex gap-2">
-              <input
-                type="text"
-                value={newStop}
-                onChange={(e) => setNewStop(e.target.value)}
-                placeholder="Add highway stopover (e.g. Kurnool, Suryapet)"
-                className="flex-1 h-10 px-3 rounded-xl border border-slate-200 text-sm"
-              />
+            <div className="flex gap-2 items-start">
+              <div className="flex-1">
+                <LocationInput
+                  compact
+                  placeholder="Add highway stopover (e.g. Kurnool, Kamareddy, Suryapet)"
+                  value={newStop}
+                  onChange={setNewStop}
+                  onSelectLocation={(loc) => setNewStop(loc.city)}
+                  mapsEnabled={mapsEnabled}
+                />
+              </div>
               <button
                 type="button"
                 onClick={() => {
@@ -423,7 +426,7 @@ export function OfferRidePage({ mapsEnabled, quotaExceeded, onNavigate }: OfferR
                     setNewStop('');
                   }
                 }}
-                className="px-3.5 h-10 rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-semibold text-[#14213D] flex items-center gap-1 cursor-pointer"
+                className="px-3.5 h-10 rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-semibold text-[#14213D] flex items-center gap-1 cursor-pointer shrink-0"
               >
                 <Plus className="w-3.5 h-3.5" /> Add
               </button>

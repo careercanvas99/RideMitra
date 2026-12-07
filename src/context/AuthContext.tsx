@@ -35,7 +35,7 @@ export interface SystemStatus {
   supabaseAdminConfigured: boolean;
   mailConfigured: boolean;
   mailProvider: string;
-  payuConfigured: boolean;
+  cashfreeConfigured: boolean;
 }
 
 export interface AdminUserSessionInfo {
@@ -178,7 +178,7 @@ function mapSupabaseAuthError(err: { message?: string; status?: number } | null)
     return 'Invalid email address or password.';
   }
   if (msg.includes('email not confirmed')) {
-    return 'Please verify your email address using the confirmation link sent to your inbox before signing in.';
+    return 'Unable to sign in right now. Please try again.';
   }
   if (msg.includes('user already registered') || msg.includes('already been registered')) {
     return 'An account with this email address is already registered.';
@@ -221,7 +221,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     supabaseAdminConfigured: false,
     mailConfigured: false,
     mailProvider: 'supabase',
-    payuConfigured: false,
+    cashfreeConfigured: false,
   });
 
   const sessionRef = useRef<Session | null>(null);
@@ -285,7 +285,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           supabaseAdminConfigured: Boolean(d.supabaseAdminConfigured),
           mailConfigured: Boolean(d.mailConfigured),
           mailProvider: String(d.mailProvider || 'supabase'),
-          payuConfigured: Boolean(d.payuConfigured),
+          cashfreeConfigured: Boolean(d.cashfreeConfigured),
         });
       }
     } catch {
@@ -435,10 +435,39 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       try {
         setRememberMePreference(Boolean(input.rememberMe));
-        const { data, error } = await supabase.auth.signInWithPassword({
+        let { data, error } = await supabase.auth.signInWithPassword({
           email: cleanEmail,
           password: input.password,
         });
+
+        // Automatically activate unconfirmed accounts once password is verified on the server
+        if (error && (error.message || '').toLowerCase().includes('email not confirmed')) {
+          const activateRes = await fetch('/api/auth/activate-unconfirmed', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email: cleanEmail, password: input.password }),
+          }).catch(() => null);
+
+          if (activateRes?.ok) {
+            const retried = await supabase.auth.signInWithPassword({
+              email: cleanEmail,
+              password: input.password,
+            });
+            data = retried.data;
+            error = retried.error;
+          } else if (activateRes && activateRes.status === 401) {
+            return { ok: false, error: 'Invalid email address or password.' };
+          } else if (activateRes && activateRes.status === 403) {
+            const bodyErr = await activateRes.json().catch(() => ({}));
+            return {
+              ok: false,
+              error: extractErrorMessage(
+                bodyErr.error,
+                'Your account has been suspended or deactivated. Please contact support.'
+              ),
+            };
+          }
+        }
 
         if (error || !data.session || !data.user) {
           return {
@@ -532,6 +561,55 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       try {
         setRememberMePreference(getRememberMePreference());
+
+        // Prefer immediate server-confirmed registration so passengers are active right away
+        const regRes = await fetch('/api/auth/register', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fullName: cleanName,
+            email: cleanEmail,
+            password: input.password,
+            confirmPassword: input.confirmPassword,
+            phone: input.phone?.trim() || undefined,
+            city: input.city?.trim() || undefined,
+          }),
+        }).catch(() => null);
+
+        if (regRes && regRes.status !== 503) {
+          const regJson = await regRes.json().catch(() => ({}));
+          if (!regRes.ok) {
+            return {
+              ok: false,
+              error: extractErrorMessage(regJson.error, 'Registration failed. Please try again.'),
+            };
+          }
+
+          const { data: loginData, error: loginErr } = await supabase.auth.signInWithPassword({
+            email: cleanEmail,
+            password: input.password,
+          });
+          if (loginErr || !loginData.session || !loginData.user) {
+            return {
+              ok: false,
+              error: mapSupabaseAuthError(loginErr),
+            };
+          }
+
+          sessionRef.current = loginData.session;
+          setSession(loginData.session);
+          setAuthUser(loginData.user);
+          const loaded = await refreshProfile(loginData.session.access_token);
+          showToast('Account created and activated!', 'success');
+          return {
+            ok: true,
+            email: cleanEmail,
+            requiresEmailVerification: false,
+            redirectTo: loaded.adminUser ? 'admin' : 'dashboard',
+          };
+        }
+
+        // Fallback if server admin key is absent
         const redirectUrl = `${window.location.origin}/?page=login`;
         const { data, error } = await supabase.auth.signUp({
           email: cleanEmail,
@@ -553,7 +631,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           };
         }
 
-        // Prevent duplicate email registrations when Supabase returns obfuscated empty identities
         if (data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
           return {
             ok: false,
@@ -561,15 +638,31 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           };
         }
 
-        if (data.session) {
-          sessionRef.current = data.session;
-          setSession(data.session);
-          setAuthUser(data.user);
+        let activeSession = data.session;
+        let activeUser = data.user;
+        if (!activeSession) {
+          await fetch('/api/auth/activate-unconfirmed', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email: cleanEmail, password: input.password }),
+          }).catch(() => {});
+          const retried = await supabase.auth.signInWithPassword({
+            email: cleanEmail,
+            password: input.password,
+          });
+          activeSession = retried.data.session;
+          activeUser = retried.data.user;
+        }
+
+        if (activeSession) {
+          sessionRef.current = activeSession;
+          setSession(activeSession);
+          setAuthUser(activeUser);
           await fetch('/api/auth/sync-profile', {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
-              Authorization: `Bearer ${data.session.access_token}`,
+              Authorization: `Bearer ${activeSession.access_token}`,
             },
             body: JSON.stringify({
               fullName: cleanName,
@@ -578,7 +671,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
               recordLogin: true,
             }),
           }).catch(() => {});
-          const loaded = await refreshProfile(data.session.access_token);
+          const loaded = await refreshProfile(activeSession.access_token);
           showToast('Account created and activated!', 'success');
           return {
             ok: true,
@@ -588,11 +681,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           };
         }
 
+        showToast('Account created! You can now sign in.', 'success');
         return {
           ok: true,
           email: cleanEmail,
-          requiresEmailVerification: true,
-          message: `We have sent a verification email to ${cleanEmail}. Please click the confirmation link in your inbox before signing in.`,
+          requiresEmailVerification: false,
+          redirectTo: 'login',
         };
       } catch {
         return { ok: false, error: 'Network error during registration.' };

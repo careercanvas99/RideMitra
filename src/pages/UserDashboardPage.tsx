@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { useAuth, validatePasswordStrengthClient } from '../context/AuthContext';
 import { AppPage } from '../types/ridemitra';
+import { LocationInput } from '../components/LocationInput';
 
 export function UserDashboardPage({ onNavigate }: { onNavigate: (page: AppPage) => void }) {
   const {
@@ -275,12 +276,13 @@ export function UserDashboardPage({ onNavigate }: { onNavigate: (page: AppPage) 
                 />
               </div>
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">City</label>
-                <input
-                  type="text"
+                <LocationInput
+                  compact
+                  label="City"
+                  placeholder="Select city in India"
                   value={city}
-                  onChange={(e) => setCity(e.target.value)}
-                  className="w-full h-10 px-3 rounded-xl border border-slate-300 text-sm"
+                  onChange={setCity}
+                  onSelectLocation={(loc) => setCity(loc.city)}
                 />
               </div>
             </div>

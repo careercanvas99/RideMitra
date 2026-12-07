@@ -222,7 +222,7 @@ async function ensureCoreAuthSchema(): Promise<void> {
       SELECT table_name
       FROM information_schema.tables
       WHERE table_schema = 'public'
-        AND table_name IN ('team_roles', 'profiles')
+        AND table_name IN ('team_roles', 'profiles', 'driver_profiles', 'driver_payouts', 'payment_gateway_configs')
     `);
     const existingTables = new Set(
       (tableRows.rows || []).map((r: any) => String(r.table_name || ''))
@@ -239,6 +239,22 @@ async function ensureCoreAuthSchema(): Promise<void> {
           is_system boolean NOT NULL DEFAULT false,
           is_active boolean NOT NULL DEFAULT true,
           created_by_profile_id uuid,
+          created_at timestamptz NOT NULL DEFAULT now(),
+          updated_at timestamptz NOT NULL DEFAULT now()
+        )
+      `);
+    }
+
+    if (!existingTables.has('payment_gateway_configs')) {
+      await runOptionalDdl(sql`
+        CREATE TABLE IF NOT EXISTS public.payment_gateway_configs (
+          id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+          provider text NOT NULL UNIQUE,
+          environment text NOT NULL DEFAULT 'production',
+          app_id text NOT NULL,
+          secret_key text NOT NULL,
+          api_version text NOT NULL DEFAULT '2023-08-01',
+          is_active boolean NOT NULL DEFAULT true,
           created_at timestamptz NOT NULL DEFAULT now(),
           updated_at timestamptz NOT NULL DEFAULT now()
         )
@@ -268,6 +284,67 @@ async function ensureCoreAuthSchema(): Promise<void> {
       }
       if (!profCols.has('last_login_at')) {
         await runOptionalDdl(sql`ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS last_login_at timestamptz`);
+      }
+    }
+
+    if (existingTables.has('driver_profiles')) {
+      const drvColsRes = await db.execute(sql`
+        SELECT column_name
+        FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'driver_profiles'
+      `);
+      const drvCols = new Set(
+        (drvColsRes.rows || []).map((r: any) => String(r.column_name || ''))
+      );
+      if (!drvCols.has('bank_account_holder_name')) {
+        await runOptionalDdl(sql`ALTER TABLE public.driver_profiles ADD COLUMN IF NOT EXISTS bank_account_holder_name text NOT NULL DEFAULT ''`);
+      }
+      if (!drvCols.has('bank_account_number')) {
+        await runOptionalDdl(sql`ALTER TABLE public.driver_profiles ADD COLUMN IF NOT EXISTS bank_account_number text NOT NULL DEFAULT ''`);
+      }
+      if (!drvCols.has('bank_ifsc_code')) {
+        await runOptionalDdl(sql`ALTER TABLE public.driver_profiles ADD COLUMN IF NOT EXISTS bank_ifsc_code text NOT NULL DEFAULT ''`);
+      }
+      if (!drvCols.has('bank_name')) {
+        await runOptionalDdl(sql`ALTER TABLE public.driver_profiles ADD COLUMN IF NOT EXISTS bank_name text NOT NULL DEFAULT ''`);
+      }
+      if (!drvCols.has('upi_id')) {
+        await runOptionalDdl(sql`ALTER TABLE public.driver_profiles ADD COLUMN IF NOT EXISTS upi_id text NOT NULL DEFAULT ''`);
+      }
+      if (!drvCols.has('bank_details_verified')) {
+        await runOptionalDdl(sql`ALTER TABLE public.driver_profiles ADD COLUMN IF NOT EXISTS bank_details_verified boolean NOT NULL DEFAULT false`);
+      }
+    }
+
+    if (existingTables.has('driver_payouts')) {
+      const dpColsRes = await db.execute(sql`
+        SELECT column_name
+        FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'driver_payouts'
+      `);
+      const dpCols = new Set(
+        (dpColsRes.rows || []).map((r: any) => String(r.column_name || ''))
+      );
+      if (!dpCols.has('payout_due_at')) {
+        await runOptionalDdl(sql`ALTER TABLE public.driver_payouts ADD COLUMN IF NOT EXISTS payout_due_at timestamptz`);
+      }
+      if (!dpCols.has('payout_method')) {
+        await runOptionalDdl(sql`ALTER TABLE public.driver_payouts ADD COLUMN IF NOT EXISTS payout_method text NOT NULL DEFAULT 'bank_transfer'`);
+      }
+      if (!dpCols.has('beneficiary_name')) {
+        await runOptionalDdl(sql`ALTER TABLE public.driver_payouts ADD COLUMN IF NOT EXISTS beneficiary_name text NOT NULL DEFAULT ''`);
+      }
+      if (!dpCols.has('bank_account_masked')) {
+        await runOptionalDdl(sql`ALTER TABLE public.driver_payouts ADD COLUMN IF NOT EXISTS bank_account_masked text NOT NULL DEFAULT ''`);
+      }
+      if (!dpCols.has('bank_ifsc_code')) {
+        await runOptionalDdl(sql`ALTER TABLE public.driver_payouts ADD COLUMN IF NOT EXISTS bank_ifsc_code text NOT NULL DEFAULT ''`);
+      }
+      if (!dpCols.has('failure_reason')) {
+        await runOptionalDdl(sql`ALTER TABLE public.driver_payouts ADD COLUMN IF NOT EXISTS failure_reason text NOT NULL DEFAULT ''`);
+      }
+      if (!dpCols.has('eod_processed_at')) {
+        await runOptionalDdl(sql`ALTER TABLE public.driver_payouts ADD COLUMN IF NOT EXISTS eod_processed_at timestamptz`);
       }
     }
   } catch (err) {
@@ -300,7 +377,7 @@ export async function runSeedIfEmpty(): Promise<void> {
       bankAccountNumber: '50200084910234',
       bankIfsc: 'HDFC0000512',
       paymentInstructions:
-        'All RideMitra passenger bookings and driver commission settlements are processed via PayU Payment Gateway.',
+        'All RideMitra passenger fares (paid only after trip start) and driver settlements are processed via Cashfree Payment Gateway.',
       qrCodeDataUrl,
     });
   }
@@ -360,7 +437,7 @@ export async function runSeedIfEmpty(): Promise<void> {
         name: 'Finance & Settlements Lead',
         slug: 'finance_lead',
         description:
-          'Manage tripwise PayU payments, driver UPI settlements, commission rules, wallets, and revenue reports.',
+          'Manage tripwise Cashfree payments, driver bank payouts & EOD settlements, commission rules, wallets, and revenue reports.',
         permissions: [
           'dashboard',
           'tripwise_payments',

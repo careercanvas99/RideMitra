@@ -400,11 +400,11 @@ export function buildRiderTripDetailsEmailContent(params: {
     `Departure: ${depIst}`,
     `Est. Arrival: ${arrIst}`,
     `Seats Booked: ${params.seatsBooked}`,
-    `Total Amount: ${amount} (INR)`,
-    params.paymentRef ? `PayU Order ID: ${params.paymentRef}` : '',
-    params.txnId ? `PayU Txn ID: ${params.txnId}` : '',
+    `Total Amount: ${amount} (INR) — Pay via Cashfree only after trip starts`,
+    params.paymentRef ? `Cashfree Order ID: ${params.paymentRef}` : '',
+    params.txnId ? `Cashfree Payment ID: ${params.txnId}` : '',
     `Driver: ${params.driverName}`,
-    isConfirmed && params.driverPhone ? `Driver Contact: ${params.driverPhone}` : '',
+    isConfirmed && params.driverPhone ? `Driver Mobile (Unlocked): ${params.driverPhone}` : '',
     `Vehicle: ${params.vehicleLabel}${isConfirmed && params.vehiclePlate ? ` (${params.vehiclePlate})` : ''}`,
     params.instructions ? `Trip Notes: ${params.instructions}` : '',
     '',
@@ -429,18 +429,18 @@ export function buildRiderTripDetailsEmailContent(params: {
         <tr><td style="padding: 8px 12px; color: #64748b;">Seats &amp; Total</td><td style="padding: 8px 12px; font-weight: 700;">${params.seatsBooked} seat(s) · ${escapeHtml(amount)}</td></tr>
         ${
           params.paymentRef
-            ? `<tr><td style="padding: 8px 12px; color: #64748b;">PayU Order ID</td><td style="padding: 8px 12px; font-family: monospace;">${escapeHtml(params.paymentRef)}</td></tr>`
+            ? `<tr><td style="padding: 8px 12px; color: #64748b;">Cashfree Order ID</td><td style="padding: 8px 12px; font-family: monospace;">${escapeHtml(params.paymentRef)}</td></tr>`
             : ''
         }
         ${
           params.txnId
-            ? `<tr><td style="padding: 8px 12px; color: #64748b;">PayU Txn ID</td><td style="padding: 8px 12px; font-family: monospace;">${escapeHtml(params.txnId)}</td></tr>`
+            ? `<tr><td style="padding: 8px 12px; color: #64748b;">Cashfree Payment ID</td><td style="padding: 8px 12px; font-family: monospace;">${escapeHtml(params.txnId)}</td></tr>`
             : ''
         }
         <tr><td style="padding: 8px 12px; color: #64748b;">Driver</td><td style="padding: 8px 12px; font-weight: 600;">${escapeHtml(params.driverName)}</td></tr>
         ${
           isConfirmed && params.driverPhone
-            ? `<tr><td style="padding: 8px 12px; color: #64748b;">Driver Phone</td><td style="padding: 8px 12px; font-weight: 600;">${escapeHtml(params.driverPhone)}</td></tr>`
+            ? `<tr><td style="padding: 8px 12px; color: #64748b;">Driver Mobile</td><td style="padding: 8px 12px; font-weight: 700; color: #14213D;">${escapeHtml(params.driverPhone)}</td></tr>`
             : ''
         }
         <tr><td style="padding: 8px 12px; color: #64748b;">Vehicle</td><td style="padding: 8px 12px;">${escapeHtml(params.vehicleLabel)}${isConfirmed && params.vehiclePlate ? ` · <strong>${escapeHtml(params.vehiclePlate)}</strong>` : ''}</td></tr>
