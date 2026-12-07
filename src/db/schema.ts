@@ -191,6 +191,8 @@ export const rides = pgTable(
     instantBook: boolean('instant_book').default(false).notNull(),
     instructions: text('instructions').default(''),
     status: text('status').default('scheduled').notNull(), // 'scheduled' | 'active' | 'completed' | 'cancelled'
+    recurrenceGroupId: uuid('recurrence_group_id'),
+    recurrenceRule: text('recurrence_rule').default('none').notNull(), // 'none' | 'daily' | 'weekdays' | 'weekends' | 'weekly'
     commissionOverrideType: text('commission_override_type'), // null | 'fixed' | 'percentage'
     commissionOverrideValue: integer('commission_override_value'),
     isDemo: boolean('is_demo').default(false).notNull(),
@@ -200,6 +202,7 @@ export const rides = pgTable(
   (t) => [
     index('rides_route_idx').on(t.originCity, t.destinationCity, t.departureTime),
     index('rides_status_idx').on(t.status),
+    index('rides_recurrence_idx').on(t.recurrenceGroupId),
   ]
 );
 
@@ -520,6 +523,79 @@ export const auditLogs = pgTable(
   (t) => [
     index('audit_logs_created_idx').on(t.createdAt),
     index('audit_logs_actor_idx').on(t.actorProfileId),
+  ]
+);
+
+export const sosAlerts = pgTable(
+  'sos_alerts',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    rideId: uuid('ride_id').references(() => rides.id, { onDelete: 'set null' }),
+    bookingId: uuid('booking_id').references(() => bookings.id, { onDelete: 'set null' }),
+    triggeredByProfileId: uuid('triggered_by_profile_id')
+      .references(() => profiles.id, { onDelete: 'cascade' })
+      .notNull(),
+    reporterRole: text('reporter_role').default('passenger').notNull(),
+    lat: doublePrecision('lat'),
+    lng: doublePrecision('lng'),
+    locationLabel: text('location_label').default('').notNull(),
+    notes: text('notes').default('').notNull(),
+    status: text('status').default('active').notNull(), // 'active' | 'acknowledged' | 'resolved'
+    acknowledgedBy: uuid('acknowledged_by'),
+    adminNotes: text('admin_notes').default('').notNull(),
+    resolvedAt: timestamp('resolved_at'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (t) => [
+    index('sos_alerts_status_idx').on(t.status, t.createdAt),
+    index('sos_alerts_profile_idx').on(t.triggeredByProfileId),
+  ]
+);
+
+export const rideLiveLocations = pgTable(
+  'ride_live_locations',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    rideId: uuid('ride_id')
+      .references(() => rides.id, { onDelete: 'cascade' })
+      .notNull()
+      .unique(),
+    driverProfileId: uuid('driver_profile_id')
+      .references(() => driverProfiles.id, { onDelete: 'cascade' })
+      .notNull(),
+    lat: doublePrecision('lat').notNull(),
+    lng: doublePrecision('lng').notNull(),
+    heading: doublePrecision('heading'),
+    speedKmh: doublePrecision('speed_kmh'),
+    accuracyMeters: doublePrecision('accuracy_meters'),
+    isActive: boolean('is_active').default(true).notNull(),
+    recordedAt: timestamp('recorded_at').defaultNow().notNull(),
+  },
+  (t) => [index('ride_live_locations_driver_idx').on(t.driverProfileId, t.recordedAt)]
+);
+
+export const tripShareLinks = pgTable(
+  'trip_share_links',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    shareToken: text('share_token').notNull().unique(),
+    rideId: uuid('ride_id')
+      .references(() => rides.id, { onDelete: 'cascade' })
+      .notNull(),
+    bookingId: uuid('booking_id').references(() => bookings.id, { onDelete: 'cascade' }),
+    createdByProfileId: uuid('created_by_profile_id')
+      .references(() => profiles.id, { onDelete: 'cascade' })
+      .notNull(),
+    recipientName: text('recipient_name').default('').notNull(),
+    recipientPhone: text('recipient_phone').default('').notNull(),
+    isActive: boolean('is_active').default(true).notNull(),
+    expiresAt: timestamp('expires_at').notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (t) => [
+    uniqueIndex('trip_share_links_token_uidx').on(t.shareToken),
+    index('trip_share_links_ride_idx').on(t.rideId, t.isActive),
   ]
 );
 

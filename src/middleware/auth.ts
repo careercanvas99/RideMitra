@@ -194,17 +194,24 @@ function inferAdminPermissionFromPath(pathStr: string): string {
   const p = pathStr.toLowerCase();
   if (p.startsWith('/api/admin/overview')) return 'dashboard';
   if (p.startsWith('/api/admin/team-roles') || p.startsWith('/api/admin/team-members')) return 'team_roles';
-  if (p.startsWith('/api/admin/payment-settings')) return 'upi_settings';
-  if (p.startsWith('/api/admin/settlements')) return 'payment_verification';
-  if (p.startsWith('/api/admin/commission')) return 'commissions';
+  if (p.startsWith('/api/admin/payment-settings') || p.startsWith('/api/admin/gateway-config')) return 'upi_settings';
+  if (p.startsWith('/api/admin/settlements') || p.startsWith('/api/admin/refunds')) return 'payment_verification';
+  if (p.startsWith('/api/admin/commission') || p.startsWith('/api/admin/driver-payouts')) return 'commissions';
   if (p.startsWith('/api/admin/drivers') && p.includes('/ledger')) return 'commissions';
-  if (p.startsWith('/api/admin/drivers')) return 'drivers';
+  if (
+    p.startsWith('/api/admin/drivers') ||
+    p.startsWith('/api/admin/verifications') ||
+    p.startsWith('/api/admin/vehicles') ||
+    p.startsWith('/api/admin/vehicle-documents')
+  ) {
+    return 'drivers';
+  }
   if (p.startsWith('/api/admin/rides')) return 'rides';
   if (p.startsWith('/api/admin/bookings') || p.startsWith('/api/admin/transactions')) return 'bookings';
   if (p.startsWith('/api/admin/users')) return 'users';
   if (p.startsWith('/api/admin/reviews')) return 'reviews';
-  if (p.startsWith('/api/admin/support-tickets')) return 'tickets';
-  if (p.startsWith('/api/admin/notifications')) return 'notifications';
+  if (p.startsWith('/api/admin/support-tickets') || p.startsWith('/api/admin/sos')) return 'tickets';
+  if (p.startsWith('/api/admin/notifications') || p.startsWith('/api/admin/email-')) return 'notifications';
   if (p.startsWith('/api/admin/audit-logs')) return 'audit';
   return 'all';
 }

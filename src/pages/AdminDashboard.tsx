@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   BarChart3,
   Bell,
   Car,
@@ -8,7 +9,9 @@ import {
   ClipboardList,
   Download,
   Edit3,
+  ExternalLink,
   Eye,
+  FileCheck2,
   FileText,
   IndianRupee,
   KeyRound,
@@ -16,6 +19,7 @@ import {
   Menu,
   Percent,
   QrCode,
+  RotateCcw,
   Search,
   Settings,
   ShieldAlert,
@@ -30,7 +34,13 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { calculateTripCommission, CommissionType, formatINR } from '../lib/commission';
-import { AppPage, DriverPayoutItem, TripwisePaymentsResponse } from '../types/ridemitra';
+import {
+  AppPage,
+  DriverPayoutItem,
+  RefundItem,
+  SosAlertItem,
+  TripwisePaymentsResponse,
+} from '../types/ridemitra';
 import { TripwisePaymentsView, formatCashfreeStatusLabel } from '../components/TripwisePaymentsView';
 import { TeamRolesPanel } from '../components/TeamRolesPanel';
 import { LocationInput } from '../components/LocationInput';
@@ -40,6 +50,7 @@ export type AdminTab =
   | 'team-roles'
   | 'tripwise-payments'
   | 'verifications'
+  | 'refunds'
   | 'commissions'
   | 'upi-settings'
   | 'drivers'
@@ -49,6 +60,7 @@ export type AdminTab =
   | 'users'
   | 'passengers'
   | 'reviews'
+  | 'sos-safety'
   | 'tickets'
   | 'notifications'
   | 'settings'
@@ -197,6 +209,12 @@ export function AdminDashboard({
   } | null>(null);
   const [runningEod, setRunningEod] = useState(false);
   const [releasingPayoutId, setReleasingPayoutId] = useState<string | null>(null);
+  const [docVerifications, setDocVerifications] = useState<any[]>([]);
+  const [sosAlerts, setSosAlerts] = useState<SosAlertItem[]>([]);
+  const [refundList, setRefundList] = useState<RefundItem[]>([]);
+  const [verifyingDocId, setVerifyingDocId] = useState<string | null>(null);
+  const [updatingSosId, setUpdatingSosId] = useState<string | null>(null);
+  const [processingRefundId, setProcessingRefundId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
   // Filters for Tripwise Cashfree Payments
@@ -371,7 +389,7 @@ export function AdminDashboard({
       const safeFetch = (allowed: boolean, url: string) =>
         allowed ? authFetch(url) : Promise.resolve(null);
 
-      const [ovRes, cmRes, twRes, paySetRes, uRes, rRes, bRes, cRes, revRes, tRes, aRes, emRes, txRes, gwRes] =
+      const [ovRes, cmRes, twRes, paySetRes, uRes, rRes, bRes, cRes, revRes, tRes, aRes, emRes, txRes, gwRes, docVerRes, sosRes, refRes] =
         await Promise.all([
           safeFetch(hasPerm('dashboard'), `/api/admin/overview?scope=${scope}`),
           safeFetch(
@@ -390,6 +408,9 @@ export function AdminDashboard({
           safeFetch(hasPerm('notifications') || hasPerm('settings'), '/api/admin/email-status'),
           safeFetch(hasPerm('commissions') || hasPerm('reports'), '/api/admin/transactions'),
           safeFetch(hasPerm('upi_settings') || hasPerm('settings'), '/api/admin/gateway-config'),
+          safeFetch(hasPerm('drivers'), '/api/admin/verifications'),
+          safeFetch(hasPerm('tickets'), '/api/admin/sos'),
+          safeFetch(hasPerm('payment_verification') || hasPerm('commissions'), '/api/admin/refunds'),
         ]);
 
       if (ovRes?.ok) setOverview(await ovRes.json());
@@ -426,6 +447,15 @@ export function AdminDashboard({
       if (gwRes?.ok) {
         const gwJson = await gwRes.json();
         setGatewayConfig(gwJson.config || null);
+      }
+      if (docVerRes?.ok) {
+        setDocVerifications((await docVerRes.json()).documents || []);
+      }
+      if (sosRes?.ok) {
+        setSosAlerts((await sosRes.json()).alerts || []);
+      }
+      if (refRes?.ok) {
+        setRefundList((await refRes.json()).refunds || []);
       }
     } catch (err) {
       console.error('Admin load error:', err);
@@ -477,6 +507,9 @@ export function AdminDashboard({
   const pendingSettlementsCount = (commMgmt?.settlements || []).filter(
     (s) => s.status === 'payment_verification'
   ).length;
+  const pendingDocsCount = docVerifications.filter((d) => d.verificationStatus === 'pending').length;
+  const activeSosCount = sosAlerts.filter((a) => a.status !== 'resolved').length;
+  const pendingRefundsCount = refundList.filter((r) => r.status === 'pending').length;
 
   const allSidebarItems: Array<{
     id: AdminTab;
@@ -487,7 +520,13 @@ export function AdminDashboard({
   }> = [
     { id: 'dashboard', label: 'Overview & Analytics', group: 'Overview', permission: 'dashboard', icon: BarChart3 },
     { id: 'team-roles', label: 'Team Roles & Staff', group: 'Compliance & Access', permission: 'team_roles', icon: KeyRound },
-    { id: 'drivers', label: 'Drivers & Verification', group: 'Operations', permission: 'drivers', icon: UserCheck },
+    {
+      id: 'drivers',
+      label: pendingDocsCount > 0 ? `Drivers & Docs (${pendingDocsCount})` : 'Drivers & Verification',
+      group: 'Operations',
+      permission: 'drivers',
+      icon: UserCheck,
+    },
     { id: 'rides', label: 'Ride Management', group: 'Operations', permission: 'rides', icon: Car },
     { id: 'bookings', label: 'Bookings & Cashfree', group: 'Operations', permission: 'bookings', icon: ClipboardList },
     { id: 'passengers', label: 'Passengers', group: 'Operations', permission: 'passengers', icon: Users },
@@ -499,11 +538,25 @@ export function AdminDashboard({
       permission: 'payment_verification',
       icon: CheckCircle2,
     },
+    {
+      id: 'refunds',
+      label: pendingRefundsCount > 0 ? `Refunds (${pendingRefundsCount})` : 'Refunds & Cancellations',
+      group: 'Finance',
+      permission: 'payment_verification',
+      icon: RotateCcw,
+    },
     { id: 'commissions', label: 'Commission & Wallet', group: 'Finance', permission: 'commissions', icon: Wallet },
     { id: 'upi-settings', label: 'Platform UPI & QR', group: 'Finance', permission: 'upi_settings', icon: QrCode },
     { id: 'reports', label: 'Revenue Reports', group: 'Finance', permission: 'reports', icon: FileText },
     { id: 'users', label: 'Users & Profiles', group: 'Community & Security', permission: 'users', icon: UserCog },
     { id: 'reviews', label: 'Reviews Moderation', group: 'Community & Security', permission: 'reviews', icon: Star },
+    {
+      id: 'sos-safety',
+      label: activeSosCount > 0 ? `SOS Alerts (${activeSosCount})` : 'SOS & Safety Alerts',
+      group: 'Community & Security',
+      permission: 'tickets',
+      icon: ShieldAlert,
+    },
     { id: 'tickets', label: 'Support Tickets', group: 'Community & Security', permission: 'tickets', icon: LifeBuoy },
     { id: 'notifications', label: 'Notifications', group: 'Community & Security', permission: 'notifications', icon: Bell },
     { id: 'settings', label: 'System Safeguards', group: 'Community & Security', permission: 'settings', icon: Settings },
@@ -698,6 +751,94 @@ export function AdminDashboard({
     } finally {
       setRunningEod(false);
     }
+  };
+
+  const handleVerifyDocument = async (docId: string, status: 'verified' | 'rejected') => {
+    setVerifyingDocId(docId);
+    try {
+      const res = await authFetch(`/api/admin/vehicle-documents/${docId}/verify`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status }),
+      });
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({}));
+        showToast(d.error || 'Failed to update document status.', 'error');
+        return;
+      }
+      showToast(`Document marked ${status}.`, 'success');
+      await loadAll();
+    } finally {
+      setVerifyingDocId(null);
+    }
+  };
+
+  const handleUpdateSos = async (sosId: string, status: 'acknowledged' | 'resolved', adminNotes?: string) => {
+    setUpdatingSosId(sosId);
+    try {
+      const res = await authFetch(`/api/admin/sos/${sosId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status, adminNotes }),
+      });
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({}));
+        showToast(d.error || 'Failed to update SOS status.', 'error');
+        return;
+      }
+      showToast(`SOS alert ${status}.`, 'success');
+      await loadAll();
+    } finally {
+      setUpdatingSosId(null);
+    }
+  };
+
+  const handleProcessRefund = async (refundId: string, method: 'cashfree' | 'manual') => {
+    setProcessingRefundId(refundId);
+    try {
+      const res = await authFetch(`/api/admin/refunds/${refundId}/process`, {
+        method: 'POST',
+        body: JSON.stringify({ method }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(d.error || 'Failed to process refund.', 'error');
+        return;
+      }
+      showToast(
+        method === 'cashfree'
+          ? 'Cashfree PG refund initiated & verified!'
+          : 'Manual refund marked processed.',
+        'success'
+      );
+      await loadAll();
+    } finally {
+      setProcessingRefundId(null);
+    }
+  };
+
+  const handleDownloadRefundsCsv = () => {
+    const header = ['Refund ID', 'Booking ID', 'Passenger', 'Corridor', 'Amount INR', 'Method', 'Reference', 'Status', 'Created At'];
+    const lines = refundList.map((r) => [
+      r.id,
+      r.bookingId,
+      `"${(r.passengerName || '').replace(/"/g, '""')}"`,
+      `"${r.originCity || ''} -> ${r.destinationCity || ''}"`,
+      (r.amountPaise / 100).toFixed(2),
+      r.refundMethod,
+      r.refundReference || '',
+      r.status,
+      r.createdAt,
+    ]);
+    const csv = [header.join(','), ...lines.map((l) => l.join(','))].join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'ridemitra-refunds-report.csv';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    showToast('Refunds CSV exported.', 'success');
   };
 
   const handleVerifyDriver = async (driverProfileId: string, status: 'verified' | 'rejected') => {
@@ -2722,6 +2863,89 @@ export function AdminDashboard({
                 </tbody>
               </table>
             </div>
+
+            {/* Submitted Verification Documents Queue */}
+            <div className="pt-5 border-t border-slate-200 space-y-3">
+              <h3 className="text-sm font-bold text-[#14213D] flex items-center gap-2">
+                <FileCheck2 className="w-4 h-4 text-[#20A66A]" />
+                <span>Licence &amp; Vehicle Document Queue ({docVerifications.length})</span>
+              </h3>
+              {docVerifications.length === 0 ? (
+                <p className="text-xs text-slate-500">No verification documents submitted yet.</p>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs text-left">
+                    <thead>
+                      <tr className="border-b border-slate-200 text-slate-500">
+                        <th className="py-2 pr-4">Driver</th>
+                        <th className="py-2 pr-4">Doc Type &amp; Number</th>
+                        <th className="py-2 pr-4">Vehicle</th>
+                        <th className="py-2 pr-4">Status</th>
+                        <th className="py-2 text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {docVerifications.map((doc) => (
+                        <tr key={doc.id}>
+                          <td className="py-2.5 pr-4">
+                            <div className="font-semibold text-[#14213D]">{doc.driverName}</div>
+                            <div className="text-[11px] text-slate-500">{doc.driverEmail}</div>
+                          </td>
+                          <td className="py-2.5 pr-4">
+                            <div className="font-bold uppercase text-[#14213D]">{String(doc.docType).replace('_', ' ')}</div>
+                            <div className="font-mono text-[11px] text-slate-600">{doc.docNumber}</div>
+                            {doc.docUrl && (
+                              <a
+                                href={doc.docUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="text-[11px] text-blue-600 underline inline-flex items-center gap-0.5"
+                              >
+                                Scan <ExternalLink className="w-2.5 h-2.5" />
+                              </a>
+                            )}
+                          </td>
+                          <td className="py-2.5 pr-4">
+                            {doc.vehicleModel} ({doc.registrationNumber})
+                          </td>
+                          <td className="py-2.5 pr-4 capitalize font-semibold">
+                            <span
+                              className={
+                                doc.verificationStatus === 'verified'
+                                  ? 'text-[#20A66A]'
+                                  : doc.verificationStatus === 'rejected'
+                                  ? 'text-red-600'
+                                  : 'text-amber-600'
+                              }
+                            >
+                              {doc.verificationStatus}
+                            </span>
+                          </td>
+                          <td className="py-2.5 text-right space-x-1.5 whitespace-nowrap">
+                            <button
+                              type="button"
+                              disabled={verifyingDocId === doc.id}
+                              onClick={() => handleVerifyDocument(doc.id, 'verified')}
+                              className="px-2.5 py-1 rounded-lg bg-[#20A66A] text-white font-semibold cursor-pointer"
+                            >
+                              Verify
+                            </button>
+                            <button
+                              type="button"
+                              disabled={verifyingDocId === doc.id}
+                              onClick={() => handleVerifyDocument(doc.id, 'rejected')}
+                              className="px-2.5 py-1 rounded-lg border border-red-200 text-red-700 font-semibold cursor-pointer"
+                            >
+                              Reject
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
           </div>
         )}
 
@@ -3278,6 +3502,188 @@ export function AdminDashboard({
                 </div>
               </div>
             ))}
+          </div>
+        )}
+
+        {/* TAB: REFUNDS & CANCELLATIONS */}
+        {effectiveActiveTab === 'refunds' && (
+          <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-bold text-[#14213D] flex items-center gap-2">
+                  <RotateCcw className="w-4 h-4 text-[#20A66A]" />
+                  <span>Cancellation Refunds ({refundList.length})</span>
+                </h2>
+                <p className="text-xs text-slate-500">
+                  100% refund if cancelled 2+ hours before departure or by driver/admin; 75% refund within 2 hours.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleDownloadRefundsCsv}
+                className="px-3.5 py-2 rounded-xl border border-slate-200 text-[#14213D] hover:bg-slate-50 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" /> Export Refunds CSV
+              </button>
+            </div>
+
+            {refundList.length === 0 ? (
+              <p className="text-xs text-slate-500 py-4">No cancellation refunds queued yet.</p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs text-left">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-slate-500">
+                      <th className="py-2 pr-4">Passenger &amp; Corridor</th>
+                      <th className="py-2 pr-4 text-right">Booking Total</th>
+                      <th className="py-2 pr-4 text-right">Refund Amount</th>
+                      <th className="py-2 pr-4">Method &amp; Reference</th>
+                      <th className="py-2 pr-4">Status</th>
+                      <th className="py-2 text-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {refundList.map((r) => (
+                      <tr key={r.id}>
+                        <td className="py-3 pr-4">
+                          <div className="font-semibold text-[#14213D]">{r.passengerName || 'Passenger'}</div>
+                          <div className="text-[11px] text-slate-500">
+                            {r.originCity || ''} → {r.destinationCity || ''} · Booking #{r.bookingId.slice(0, 8)}
+                          </div>
+                        </td>
+                        <td className="py-3 pr-4 text-right font-mono tabular-nums">
+                          {r.totalPayablePaise ? formatINR(r.totalPayablePaise) : '—'}
+                        </td>
+                        <td className="py-3 pr-4 text-right font-mono tabular-nums font-bold text-[#20A66A]">
+                          {formatINR(r.amountPaise)}
+                        </td>
+                        <td className="py-3 pr-4 font-mono text-[11px] text-slate-600">
+                          <div>{r.refundMethod}</div>
+                          <div>{r.refundReference || '—'}</div>
+                        </td>
+                        <td className="py-3 pr-4 capitalize font-semibold">
+                          <span
+                            className={
+                              r.status === 'processed'
+                                ? 'text-[#20A66A]'
+                                : r.status === 'failed'
+                                ? 'text-red-600'
+                                : 'text-amber-600'
+                            }
+                          >
+                            {r.status}
+                          </span>
+                        </td>
+                        <td className="py-3 text-right space-x-1.5 whitespace-nowrap">
+                          {r.status !== 'processed' && (
+                            <>
+                              <button
+                                type="button"
+                                disabled={processingRefundId === r.id}
+                                onClick={() => handleProcessRefund(r.id, 'cashfree')}
+                                className="px-2.5 py-1 rounded-lg bg-[#0B7A53] text-white font-semibold cursor-pointer"
+                              >
+                                Cashfree Refund
+                              </button>
+                              <button
+                                type="button"
+                                disabled={processingRefundId === r.id}
+                                onClick={() => handleProcessRefund(r.id, 'manual')}
+                                className="px-2.5 py-1 rounded-lg border border-slate-200 text-[#14213D] font-semibold cursor-pointer"
+                              >
+                                Mark Manual
+                              </button>
+                            </>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* TAB: SOS & SAFETY INCIDENTS */}
+        {effectiveActiveTab === 'sos-safety' && (
+          <div className="space-y-4">
+            <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
+              <h2 className="text-base font-bold text-[#14213D] flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 text-rose-600" />
+                <span>Emergency SOS Alerts ({sosAlerts.length})</span>
+              </h2>
+              {sosAlerts.length === 0 ? (
+                <p className="text-xs text-slate-500">No active or historical SOS alerts.</p>
+              ) : (
+                <div className="divide-y divide-slate-100">
+                  {sosAlerts.map((a) => (
+                    <div key={a.id} className="py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-bold text-[#14213D]">
+                            {a.reporterName} ({a.reporterRole})
+                          </span>
+                          <span
+                            className={`font-bold uppercase text-[11px] ${
+                              a.status === 'resolved'
+                                ? 'text-[#20A66A]'
+                                : a.status === 'acknowledged'
+                                ? 'text-amber-700'
+                                : 'text-rose-700'
+                            }`}
+                          >
+                            {a.status}
+                          </span>
+                          <span className="text-slate-500 tabular-nums">
+                            {new Date(a.createdAt).toLocaleString('en-IN')}
+                          </span>
+                        </div>
+                        <div className="text-slate-700">
+                          {a.originCity && a.destinationCity ? `${a.originCity} → ${a.destinationCity} · ` : ''}
+                          {a.notes || a.locationLabel || 'Emergency SOS triggered'}
+                        </div>
+                        <div className="text-[11px] text-slate-500 flex flex-wrap items-center gap-2">
+                          <span>Phone: {a.reporterPhone || a.reporterEmail}</span>
+                          {a.lat !== null && a.lat !== undefined && a.lng !== null && a.lng !== undefined && (
+                            <a
+                              href={`https://maps.google.com/?q=${a.lat},${a.lng}`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-blue-600 underline font-mono inline-flex items-center gap-0.5"
+                            >
+                              GPS {a.lat.toFixed(4)}, {a.lng.toFixed(4)} <ExternalLink className="w-2.5 h-2.5" />
+                            </a>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        {a.status === 'active' && (
+                          <button
+                            type="button"
+                            disabled={updatingSosId === a.id}
+                            onClick={() => handleUpdateSos(a.id, 'acknowledged', 'Trust & Safety team contacted caller')}
+                            className="px-3 py-1.5 rounded-lg bg-amber-600 text-white font-semibold cursor-pointer"
+                          >
+                            Acknowledge
+                          </button>
+                        )}
+                        {a.status !== 'resolved' && (
+                          <button
+                            type="button"
+                            disabled={updatingSosId === a.id}
+                            onClick={() => handleUpdateSos(a.id, 'resolved', 'Incident resolved by Trust & Safety')}
+                            className="px-3 py-1.5 rounded-lg bg-[#20A66A] text-white font-semibold cursor-pointer"
+                          >
+                            Mark Resolved
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
         )}
 

@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Car, Clock, Filter, Map as MapIcon, ShieldCheck, Star, Zap } from 'lucide-react';
+import { Car, Clock, Filter, Map as MapIcon, Repeat, ShieldCheck, Star, Zap } from 'lucide-react';
 import { LocationInput } from '../components/LocationInput';
 import { MapsView } from '../components/MapsView';
 import { BookingModal } from '../components/BookingModal';
+import { RideDetailsModal } from '../components/RideDetailsModal';
 import { formatINR } from '../lib/commission';
 import { matchCityCoordinates } from '../lib/indianCities';
 import { RideListing, AppPage } from '../types/ridemitra';
@@ -33,9 +34,12 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
   const [departureWindow, setDepartureWindow] = useState('all');
   const [vehicleType, setVehicleType] = useState('all');
   const [maxPriceInr, setMaxPriceInr] = useState(2500);
+  const [minRating, setMinRating] = useState(0);
+  const [sortBy, setSortBy] = useState<'departure_asc' | 'price_asc' | 'rating_desc'>('departure_asc');
   const [rides, setRides] = useState<RideListing[]>([]);
   const [loading, setLoading] = useState(true);
   const [selectedRide, setSelectedRide] = useState<RideListing | null>(null);
+  const [detailRide, setDetailRide] = useState<RideListing | null>(null);
   const [bookingRide, setBookingRide] = useState<RideListing | null>(null);
   const [showMapOnMobile, setShowMapOnMobile] = useState(false);
 
@@ -72,6 +76,8 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
       if (vehicleType !== 'all') qs.set('vehicleType', vehicleType);
       if (departureWindow !== 'all') qs.set('departureWindow', departureWindow);
       if (maxPriceInr < 2500) qs.set('maxPriceInr', String(maxPriceInr));
+      if (minRating > 0) qs.set('minRating', String(minRating));
+      if (sortBy !== 'departure_asc') qs.set('sortBy', sortBy);
 
       const res = await fetch(`/api/rides?${qs.toString()}`);
       if (res.ok) {
@@ -86,7 +92,7 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
     } finally {
       setLoading(false);
     }
-  }, [from, to, date, seats, vehicleType, departureWindow, maxPriceInr]);
+  }, [from, to, date, seats, vehicleType, departureWindow, maxPriceInr, minRating, sortBy]);
 
   useEffect(() => {
     fetchRides();
@@ -174,6 +180,8 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
               setVehicleType('all');
               setDepartureWindow('all');
               setMaxPriceInr(2500);
+              setMinRating(0);
+              setSortBy('departure_asc');
             }}
             className="h-11 px-3 rounded-xl border border-slate-200 text-xs font-semibold text-slate-600 hover:bg-slate-50 cursor-pointer"
           >
@@ -261,6 +269,42 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
                 </button>
               ))}
             </div>
+          </div>
+          <div className="space-y-2">
+            <label className="block text-xs font-semibold text-slate-600">Minimum Driver Rating</label>
+            <div className="grid grid-cols-3 gap-1.5">
+              {[
+                { val: 0, label: 'Any' },
+                { val: 4.0, label: '4.0+ ★' },
+                { val: 4.5, label: '4.5+ ★' },
+              ].map((r) => (
+                <button
+                  key={r.val}
+                  type="button"
+                  onClick={() => setMinRating(r.val)}
+                  className={`py-2 px-2 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
+                    minRating === r.val
+                      ? 'border-[#20A66A] bg-[#20A66A]/10 text-[#14213D] font-semibold'
+                      : 'border-slate-200 text-slate-600 hover:bg-slate-50'
+                  }`}
+                >
+                  {r.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            <label className="block text-xs font-semibold text-slate-600">Sort Results</label>
+            <select
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as 'departure_asc' | 'price_asc' | 'rating_desc')}
+              className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-xs text-[#172033]"
+            >
+              <option value="departure_asc">Earliest Departure</option>
+              <option value="price_asc">Lowest Seat Price</option>
+              <option value="rating_desc">Highest Driver Rating</option>
+            </select>
           </div>
         </aside>
 
@@ -366,10 +410,18 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
                           </span>
                         </>
                       )}
+                      {ride.recurrenceRule && ride.recurrenceRule !== 'none' && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="text-blue-700 font-semibold inline-flex items-center gap-0.5 capitalize">
+                            <Repeat className="w-3 h-3" /> {ride.recurrenceRule}
+                          </span>
+                        </>
+                      )}
                     </div>
 
                     {/* Driver Row & Action */}
-                    <div className="flex items-center justify-between gap-3 pt-1">
+                    <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
                       <div className="flex items-center gap-2.5 min-w-0">
                         <div className="w-9 h-9 rounded-full overflow-hidden bg-slate-200 shrink-0 flex items-center justify-center text-xs font-bold text-[#14213D]">
                           {ride.driver.avatarUrl ? (
@@ -400,16 +452,28 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
                         </div>
                       </div>
 
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setBookingRide(ride);
-                        }}
-                        className="px-4 py-2 rounded-xl bg-[#14213D] hover:bg-[#1e2f54] text-white text-xs font-semibold transition-colors cursor-pointer shrink-0"
-                      >
-                        Book Seat
-                      </button>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setDetailRide(ride);
+                          }}
+                          className="px-3 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-[#14213D] text-xs font-semibold transition-colors cursor-pointer"
+                        >
+                          Ride Details
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setBookingRide(ride);
+                          }}
+                          className="px-4 py-2 rounded-xl bg-[#14213D] hover:bg-[#1e2f54] text-white text-xs font-semibold transition-colors cursor-pointer"
+                        >
+                          Book Seat
+                        </button>
+                      </div>
                     </div>
                   </div>
                 );
@@ -539,6 +603,17 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
           );
         })()}
       </div>
+
+      {detailRide && (
+        <RideDetailsModal
+          ride={detailRide}
+          onClose={() => setDetailRide(null)}
+          onBookSeat={(rideToBook) => {
+            setDetailRide(null);
+            setBookingRide(rideToBook);
+          }}
+        />
+      )}
 
       {bookingRide && (
         <BookingModal

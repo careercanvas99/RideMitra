@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Car, Plus, ShieldCheck, Trash2 } from 'lucide-react';
+import { Car, Clock, Plus, Repeat, ShieldCheck, Trash2 } from 'lucide-react';
 import { LocationInput, SelectedLocation } from '../components/LocationInput';
 import { MapsView } from '../components/MapsView';
 import { useAuth } from '../context/AuthContext';
@@ -66,6 +66,8 @@ export function OfferRidePage({ mapsEnabled, quotaExceeded, onNavigate }: OfferR
   const [petsAllowed, setPetsAllowed] = useState(false);
   const [womenOnly, setWomenOnly] = useState(false);
   const [instantBook, setInstantBook] = useState(true);
+  const [recurrenceRule, setRecurrenceRule] = useState<'none' | 'daily' | 'weekdays' | 'weekends' | 'weekly'>('none');
+  const [recurrenceCount, setRecurrenceCount] = useState(5);
   const [instructions, setInstructions] = useState('Meet at Gachibowli ORR Exit 1. Toll charges included.');
   const [publishing, setPublishing] = useState(false);
   const [pickTarget, setPickTarget] = useState<'origin' | 'destination'>('destination');
@@ -285,6 +287,8 @@ export function OfferRidePage({ mapsEnabled, quotaExceeded, onNavigate }: OfferR
           petsAllowed,
           womenOnly,
           instantBook,
+          recurrenceRule,
+          recurrenceCount: recurrenceRule === 'none' ? 1 : recurrenceCount,
           instructions,
         }),
       });
@@ -293,8 +297,11 @@ export function OfferRidePage({ mapsEnabled, quotaExceeded, onNavigate }: OfferR
         showToast(data.error || 'Failed to publish ride.', 'error');
         return;
       }
+      const createdCount = Number(data?.createdCount || 1);
       showToast(
-        data?.emailNotification?.sent
+        createdCount > 1
+          ? `Published ${createdCount} recurring rides! Passengers across India can now book seats.`
+          : data?.emailNotification?.sent
           ? 'Ride published! Confirmation sent from admin@ridemitra.live to your driver email.'
           : 'Ride published! Passengers across India can now discover and book seats.',
         'success'
@@ -323,9 +330,18 @@ export function OfferRidePage({ mapsEnabled, quotaExceeded, onNavigate }: OfferR
         <div>
           <h1 className="text-2xl font-bold text-[#14213D]">Offer a Shared Ride</h1>
           <p className="text-xs text-slate-500 mt-0.5 flex items-center gap-1.5">
-            <ShieldCheck className="w-4 h-4 text-[#20A66A]" />
+            {driverProfile.licenseStatus === 'verified' ? (
+              <ShieldCheck className="w-4 h-4 text-[#20A66A]" />
+            ) : (
+              <Clock className="w-4 h-4 text-amber-600" />
+            )}
             <span>
-              Vehicle: {vehicles[0]?.makeModel} ({vehicles[0]?.registrationNumber}) · Licence {driverProfile.licenseStatus}
+              Vehicle: {vehicles[0]?.makeModel} ({vehicles[0]?.registrationNumber}) · Licence{' '}
+              {driverProfile.licenseStatus === 'verified'
+                ? 'Verified'
+                : driverProfile.licenseStatus === 'rejected'
+                ? 'Rejected'
+                : 'Verification Pending'}
             </span>
           </p>
         </div>
@@ -564,6 +580,50 @@ export function OfferRidePage({ mapsEnabled, quotaExceeded, onNavigate }: OfferR
               />
               <span>Women-Only Co-travellers</span>
             </label>
+          </div>
+
+          {/* Recurring Ride Schedule */}
+          <div className="rounded-xl bg-[#F8FAFC] border border-slate-200 p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <label className="text-xs font-bold text-[#14213D] flex items-center gap-1.5">
+                <Repeat className="w-3.5 h-3.5 text-[#20A66A]" />
+                <span>Recurring Ride Schedule (Optional)</span>
+              </label>
+              <span className="text-[11px] text-slate-500">Great for daily office & weekend highway commutes</span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-600 mb-1">Repeat Pattern</label>
+                <select
+                  value={recurrenceRule}
+                  onChange={(e) =>
+                    setRecurrenceRule(e.target.value as 'none' | 'daily' | 'weekdays' | 'weekends' | 'weekly')
+                  }
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-xs text-[#172033]"
+                >
+                  <option value="none">One-time ride only</option>
+                  <option value="daily">Daily</option>
+                  <option value="weekdays">Weekdays (Mon–Fri)</option>
+                  <option value="weekends">Weekends (Sat–Sun)</option>
+                  <option value="weekly">Weekly (same day)</option>
+                </select>
+              </div>
+              {recurrenceRule !== 'none' && (
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                    Total Departures to Publish (2–14)
+                  </label>
+                  <input
+                    type="number"
+                    min={2}
+                    max={14}
+                    value={recurrenceCount}
+                    onChange={(e) => setRecurrenceCount(Math.max(2, Math.min(14, Number(e.target.value) || 2)))}
+                    className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-xs font-mono tabular-nums"
+                  />
+                </div>
+              )}
+            </div>
           </div>
 
           <div>

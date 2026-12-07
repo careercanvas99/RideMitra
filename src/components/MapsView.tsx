@@ -198,6 +198,7 @@ interface MapsViewProps {
   origin?: MapPoint;
   destination?: MapPoint;
   stops?: MapPoint[];
+  driverMarker?: MapPoint;
   ridePins?: Array<{ id: string; lat: number; lng: number; title: string; subtitle: string; onSelect?: () => void }>;
   heightClass?: string;
   quotaExceeded?: boolean;
@@ -209,6 +210,7 @@ function FallbackCorridorMap({
   origin,
   destination,
   stops = [],
+  driverMarker,
   ridePins = [],
   heightClass = 'h-80',
   onRouteCalculated,
@@ -340,6 +342,24 @@ function FallbackCorridorMap({
           </div>
         )}
 
+        {driverMarker && (() => {
+          const pDrv = project(driverMarker.lat, driverMarker.lng);
+          return (
+            <div
+              style={{ left: `${pDrv.x}%`, top: `${pDrv.y}%` }}
+              className="absolute -translate-x-1/2 -translate-y-1/2 flex flex-col items-center z-20"
+            >
+              <span className="px-2 py-0.5 rounded bg-[#20A66A] text-white text-[10px] font-bold shadow whitespace-nowrap mb-1">
+                {driverMarker.label || 'Live Driver'}
+              </span>
+              <span className="relative flex h-4 w-4">
+                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#20A66A] opacity-75" />
+                <span className="relative inline-flex rounded-full h-4 w-4 bg-[#20A66A] border-2 border-white shadow" />
+              </span>
+            </div>
+          );
+        })()}
+
         {ridePins.slice(0, 8).map((rp) => {
           const p = project(rp.lat, rp.lng);
           return (
@@ -376,7 +396,7 @@ function FallbackCorridorMap({
 }
 
 function LiveGoogleMapView(props: MapsViewProps) {
-  const { origin, destination, stops = [], ridePins = [], heightClass = 'h-80', onMapPick, onRouteCalculated } = props;
+  const { origin, destination, stops = [], driverMarker, ridePins = [], heightClass = 'h-80', onMapPick, onRouteCalculated } = props;
   const isLoaded = useApiIsLoaded();
   const status = useApiLoadingStatus();
 
@@ -436,6 +456,18 @@ function LiveGoogleMapView(props: MapsViewProps) {
         {destination && (
           <AdvancedMarker position={{ lat: destination.lat, lng: destination.lng }} title={destination.label}>
             <Pin background="#14213D" borderColor="#14213D" glyphColor="#FFFFFF" />
+          </AdvancedMarker>
+        )}
+
+        {driverMarker && (
+          <AdvancedMarker
+            position={{ lat: driverMarker.lat, lng: driverMarker.lng }}
+            title={driverMarker.label || 'Live Driver Location'}
+          >
+            <div className="bg-[#20A66A] text-white text-xs font-bold px-2.5 py-1 rounded-lg shadow-lg border-2 border-white flex items-center gap-1">
+              <Navigation className="w-3 h-3" />
+              <span>{driverMarker.label || 'Live Driver'}</span>
+            </div>
           </AdvancedMarker>
         )}
 

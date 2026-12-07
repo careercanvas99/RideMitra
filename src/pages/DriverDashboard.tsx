@@ -8,10 +8,15 @@ import {
   CreditCard,
   Download,
   Eye,
+  FileCheck2,
   IndianRupee,
+  Navigation,
   Play,
+  Repeat,
   ShieldAlert,
   ShieldCheck,
+  Star,
+  Trash2,
   Wallet,
   X,
 } from 'lucide-react';
@@ -192,10 +197,46 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
   const [tripwiseSearch, setTripwiseSearch] = useState('');
   const [tripwiseStatusFilter, setTripwiseStatusFilter] = useState('all');
   const [loading, setLoading] = useState(true);
-  const [activeTab, setActiveTab] = useState<'wallet' | 'tripwise' | 'rides'>('wallet');
+  const [activeTab, setActiveTab] = useState<'wallet' | 'tripwise' | 'rides' | 'documents'>('wallet');
   const [walletStatusFilter, setWalletStatusFilter] = useState<
     'all' | 'pending' | 'payment_verification' | 'paid' | 'reversed'
   >('all');
+
+  // Driver Verification Documents, Recurring Series, Reviews & Live GPS Broadcast State
+  const [driverDocs, setDriverDocs] = useState<
+    Array<{
+      id: string;
+      vehicleId: string;
+      docType: string;
+      docNumber: string;
+      docUrl: string;
+      verificationStatus: string;
+      createdAt: string;
+    }>
+  >([]);
+  const [docType, setDocType] = useState<'driving_license' | 'rc_book' | 'insurance' | 'puc'>('driving_license');
+  const [docNumber, setDocNumber] = useState('');
+  const [docUrl, setDocUrl] = useState('');
+  const [vehiclePhotoUrl, setVehiclePhotoUrl] = useState('');
+  const [submittingDoc, setSubmittingDoc] = useState(false);
+
+  const [recurringSeries, setRecurringSeries] = useState<
+    Array<{
+      recurrenceGroupId: string;
+      recurrenceRule: string;
+      originCity: string;
+      destinationCity: string;
+      totalCount: number;
+      scheduledCount: number;
+      nextDeparture: string;
+    }>
+  >([]);
+  const [driverReviews, setDriverReviews] = useState<
+    Array<{ id: string; rating: number; comment: string; createdAt: string; reviewerName: string }>
+  >([]);
+  const [broadcastRideId, setBroadcastRideId] = useState<string | null>(null);
+  const [lastGpsPing, setLastGpsPing] = useState<string>('');
+  const [triggeringDriverSos, setTriggeringDriverSos] = useState(false);
 
   // Driver Bank Account State
   const [bankHolderName, setBankHolderName] = useState('');
@@ -228,15 +269,25 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
         q: tripwiseSearch.trim(),
       }).toString();
 
-      const [dashRes, walletRes, twRes, bankRes] = await Promise.all([
+      const [dashRes, walletRes, twRes, bankRes, docsRes, recRes] = await Promise.all([
         authFetch('/api/driver/dashboard'),
         authFetch('/api/driver/wallet'),
         authFetch(`/api/payments/tripwise?${qs}`),
         authFetch('/api/driver/bank-account'),
+        authFetch('/api/driver/documents'),
+        authFetch('/api/driver/recurring-rides'),
       ]);
       if (dashRes.ok) {
         const dashJson: DriverDashboardData = await dashRes.json();
         setData(dashJson);
+        if (dashJson.driverProfile?.id) {
+          fetch(`/api/drivers/${encodeURIComponent(dashJson.driverProfile.id)}/public`)
+            .then((r) => (r.ok ? r.json() : null))
+            .then((pub) => {
+              if (pub?.driver?.reviews) setDriverReviews(pub.driver.reviews);
+            })
+            .catch(() => {});
+        }
       }
       if (walletRes.ok) {
         setWalletData(await walletRes.json());
@@ -258,6 +309,14 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
           setBankVerified(Boolean(ba.bankDetailsVerified));
         }
       }
+      if (docsRes.ok) {
+        const docJson = await docsRes.json();
+        setDriverDocs(docJson.documents || []);
+      }
+      if (recRes.ok) {
+        const recJson = await recRes.json();
+        setRecurringSeries(recJson.series || []);
+      }
     } catch (err) {
       console.error('Failed to load driver dashboard:', err);
     } finally {
@@ -268,6 +327,57 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
   useEffect(() => {
     loadDashboard();
   }, [loadDashboard]);
+
+  // Broadcast live GPS telemetry when driver enables Live GPS Broadcast on an active ride
+  useEffect(() => {
+    if (!broadcastRideId) return;
+    let active = true;
+    const sendPing = async () => {
+      const targetRide = data?.rides.find((r) => r.id === broadcastRideId);
+      if (!targetRide || targetRide.status !== 'active') {
+        if (active) setBroadcastRideId(null);
+        return;
+      }
+      let lat: number | undefined;
+      let lng: number | undefined;
+      let speedKmph: number | undefined;
+      if (navigator.geolocation) {
+        try {
+          const pos = await new Promise<GeolocationPosition>((resolve, reject) =>
+            navigator.geolocation.getCurrentPosition(resolve, reject, {
+              enableHighAccuracy: true,
+              timeout: 4500,
+            })
+          );
+          lat = pos.coords.latitude;
+          lng = pos.coords.longitude;
+          if (typeof pos.coords.speed === 'number' && pos.coords.speed >= 0) {
+            speedKmph = Math.round(pos.coords.speed * 3.6);
+          }
+        } catch {
+          return;
+        }
+      }
+      if (lat === undefined || lng === undefined || !active) return;
+      try {
+        const res = await authFetch(`/api/rides/${broadcastRideId}/live-location`, {
+          method: 'POST',
+          body: JSON.stringify({ lat, lng, speedKmph }),
+        });
+        if (res.ok && active) {
+          setLastGpsPing(`${lat.toFixed(4)}, ${lng.toFixed(4)} at ${new Date().toLocaleTimeString('en-IN')}`);
+        }
+      } catch {
+        // ignore transient errors
+      }
+    };
+    sendPing();
+    const interval = setInterval(sendPing, 10000);
+    return () => {
+      active = false;
+      clearInterval(interval);
+    };
+  }, [authFetch, broadcastRideId, data?.rides]);
 
   if (!profile) {
     return (
@@ -474,6 +584,88 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
     }
   };
 
+  const handleSubmitDocument = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!docNumber.trim()) return;
+    setSubmittingDoc(true);
+    try {
+      const res = await authFetch('/api/driver/documents', {
+        method: 'POST',
+        body: JSON.stringify({
+          vehicleId: data?.vehicles?.[0]?.id,
+          docType,
+          docNumber: docNumber.trim(),
+          docUrl: docUrl.trim() || undefined,
+          vehiclePhotoUrl: vehiclePhotoUrl.trim() || undefined,
+        }),
+      });
+      const d = await res.json();
+      if (!res.ok) {
+        showToast(d.error || 'Could not submit document.', 'error');
+        return;
+      }
+      showToast('Verification document submitted for admin review.', 'success');
+      setDocNumber('');
+      setDocUrl('');
+      await loadDashboard();
+    } catch {
+      showToast('Network error submitting document.', 'error');
+    } finally {
+      setSubmittingDoc(false);
+    }
+  };
+
+  const handleCancelRecurringSeries = async (groupId: string) => {
+    try {
+      const res = await authFetch(`/api/driver/recurring-rides/${groupId}`, {
+        method: 'DELETE',
+      });
+      const d = await res.json();
+      if (!res.ok) {
+        showToast(d.error || 'Could not cancel recurring rides.', 'error');
+        return;
+      }
+      showToast(`Cancelled ${d.cancelledCount || 0} scheduled ride(s) in this series.`, 'success');
+      await loadDashboard();
+    } catch {
+      showToast('Network error cancelling series.', 'error');
+    }
+  };
+
+  const handleDriverSos = async (rideId: string) => {
+    setTriggeringDriverSos(true);
+    try {
+      let lat: number | undefined;
+      let lng: number | undefined;
+      if (navigator.geolocation) {
+        try {
+          const pos = await new Promise<GeolocationPosition>((resolve, reject) =>
+            navigator.geolocation.getCurrentPosition(resolve, reject, { timeout: 3000 })
+          );
+          lat = pos.coords.latitude;
+          lng = pos.coords.longitude;
+        } catch {}
+      }
+      const res = await authFetch('/api/safety/sos', {
+        method: 'POST',
+        body: JSON.stringify({
+          rideId,
+          reporterRole: 'driver',
+          lat,
+          lng,
+          message: 'Driver triggered emergency SOS during active trip',
+        }),
+      });
+      if (res.ok) {
+        showToast('Emergency SOS sent to Trust & Safety! Call 112 if urgent.', 'error');
+      } else {
+        showToast('Could not send SOS alert.', 'error');
+      }
+    } finally {
+      setTriggeringDriverSos(false);
+    }
+  };
+
   const statusLabel = getAccountStatusLabel(
     accountStatus,
     wallet?.lastPaymentVerifiedAt,
@@ -488,8 +680,18 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
           <h1 className="text-2xl font-bold text-[#14213D]">Driver Hub &amp; Commission Wallet</h1>
           <div className="text-xs text-slate-500 mt-1 flex flex-wrap items-center gap-2">
             <span className="inline-flex items-center gap-1 font-medium text-[#14213D]">
-              <ShieldCheck className="w-4 h-4 text-[#20A66A]" />
-              Licence: {data.driverProfile?.licenseNumber} ({data.driverProfile?.licenseStatus})
+              {data.driverProfile?.licenseStatus === 'verified' ? (
+                <ShieldCheck className="w-4 h-4 text-[#20A66A]" />
+              ) : (
+                <Clock className="w-4 h-4 text-amber-600" />
+              )}
+              Licence: {data.driverProfile?.licenseNumber} (
+              {data.driverProfile?.licenseStatus === 'verified'
+                ? 'Verified'
+                : data.driverProfile?.licenseStatus === 'rejected'
+                ? 'Rejected'
+                : 'Verification Pending'}
+              )
             </span>
             {data.vehicles[0] && (
               <>
@@ -599,6 +801,20 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
           }`}
         >
           <span>Rides &amp; Booking Requests ({data.rides.length})</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'documents'}
+          onClick={() => setActiveTab('documents')}
+          className={`px-4 py-2 rounded-lg text-xs font-semibold whitespace-nowrap inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+            activeTab === 'documents'
+              ? 'bg-white text-[#14213D] shadow-sm'
+              : 'text-slate-600 hover:text-[#14213D]'
+          }`}
+        >
+          <FileCheck2 className="w-3.5 h-3.5 text-[#20A66A]" />
+          <span>Documents &amp; Reviews ({driverDocs.length})</span>
         </button>
       </div>
 
@@ -1277,6 +1493,28 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
                         <>
                           <button
                             type="button"
+                            onClick={() =>
+                              setBroadcastRideId((prev) => (prev === r.id ? null : r.id))
+                            }
+                            className={`px-3 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1 cursor-pointer ${
+                              broadcastRideId === r.id
+                                ? 'bg-blue-600 text-white'
+                                : 'border border-blue-200 text-blue-700 hover:bg-blue-50'
+                            }`}
+                          >
+                            <Navigation className="w-3.5 h-3.5" />
+                            {broadcastRideId === r.id ? 'Broadcasting GPS' : 'Share Live GPS'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={triggeringDriverSos}
+                            onClick={() => handleDriverSos(r.id)}
+                            className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <AlertTriangle className="w-3.5 h-3.5" /> SOS
+                          </button>
+                          <button
+                            type="button"
                             onClick={() => handleRideStatus(r.id, 'completed')}
                             className="px-3 py-1.5 rounded-lg bg-[#20A66A] text-white text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
                           >
@@ -1292,6 +1530,212 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
                         </>
                       )}
                     </div>
+                  </div>
+                ))}
+              </div>
+            )}
+            {broadcastRideId && (
+              <div className="rounded-xl bg-blue-50 border border-blue-200 p-3 text-xs text-blue-900 flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  Live GPS telemetry active for Ride #{broadcastRideId.slice(0, 8)}
+                  {lastGpsPing ? ` · Last ping: ${lastGpsPing}` : ' · Acquiring GPS...'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setBroadcastRideId(null)}
+                  className="font-semibold underline cursor-pointer"
+                >
+                  Stop GPS Broadcast
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Recurring Ride Series Management */}
+          {recurringSeries.length > 0 && (
+            <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3">
+              <h2 className="text-base font-bold text-[#14213D] flex items-center gap-2">
+                <Repeat className="w-4 h-4 text-[#20A66A]" />
+                <span>Recurring Ride Schedules ({recurringSeries.length})</span>
+              </h2>
+              <div className="divide-y divide-slate-100">
+                {recurringSeries.map((ser) => (
+                  <div key={ser.recurrenceGroupId} className="py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+                    <div>
+                      <div className="font-bold text-[#14213D]">
+                        {ser.originCity} → {ser.destinationCity} ({ser.recurrenceRule})
+                      </div>
+                      <div className="text-slate-500 tabular-nums">
+                        {ser.scheduledCount} of {ser.totalCount} departures scheduled · Next:{' '}
+                        {new Date(ser.nextDeparture).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })}
+                      </div>
+                    </div>
+                    {ser.scheduledCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => handleCancelRecurringSeries(ser.recurrenceGroupId)}
+                        className="px-3 py-1.5 rounded-lg border border-red-200 text-red-700 hover:bg-red-50 font-semibold inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" /> Cancel Remaining Series
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB: DOCUMENTS VERIFICATION & PASSENGER REVIEWS */}
+      {activeTab === 'documents' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          <div className="lg:col-span-7 space-y-6">
+            <form
+              onSubmit={handleSubmitDocument}
+              className="bg-white rounded-2xl border border-slate-200 p-6 space-y-4"
+            >
+              <div className="space-y-1">
+                <h2 className="text-base font-bold text-[#14213D] flex items-center gap-2">
+                  <FileCheck2 className="w-4 h-4 text-[#20A66A]" />
+                  <span>Submit Driving Licence &amp; Vehicle RC / Insurance / PUC</span>
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Verified badges only unlock after our Trust &amp; Safety team approves your submitted documents.
+                </p>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">Document Type</label>
+                  <select
+                    value={docType}
+                    onChange={(e) =>
+                      setDocType(e.target.value as 'driving_license' | 'rc_book' | 'insurance' | 'puc')
+                    }
+                    className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-xs"
+                  >
+                    <option value="driving_license">Driving Licence (DL)</option>
+                    <option value="rc_book">Vehicle RC Book</option>
+                    <option value="insurance">Motor Insurance Policy</option>
+                    <option value="puc">Pollution Under Control (PUC)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">
+                    Document / Policy Number *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={docNumber}
+                    onChange={(e) => setDocNumber(e.target.value)}
+                    placeholder="e.g. TS09-2020-0012345"
+                    className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs font-mono uppercase"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">
+                    Document Scan URL (Optional)
+                  </label>
+                  <input
+                    type="url"
+                    value={docUrl}
+                    onChange={(e) => setDocUrl(e.target.value)}
+                    placeholder="https://..."
+                    className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">
+                    Vehicle Photo URL (Optional)
+                  </label>
+                  <input
+                    type="url"
+                    value={vehiclePhotoUrl}
+                    onChange={(e) => setVehiclePhotoUrl(e.target.value)}
+                    placeholder="https://..."
+                    className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs"
+                  />
+                </div>
+              </div>
+              <button
+                type="submit"
+                disabled={submittingDoc}
+                className="px-5 py-2.5 rounded-xl bg-[#14213D] hover:bg-[#1e2f54] text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+              >
+                {submittingDoc ? 'Submitting...' : 'Submit for Admin Verification'}
+              </button>
+            </form>
+
+            <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3">
+              <h3 className="text-sm font-bold text-[#14213D]">Submitted Documents ({driverDocs.length})</h3>
+              {driverDocs.length === 0 ? (
+                <p className="text-xs text-slate-500">No verification documents submitted yet.</p>
+              ) : (
+                <div className="divide-y divide-slate-100">
+                  {driverDocs.map((doc) => (
+                    <div key={doc.id} className="py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div>
+                        <div className="font-bold text-[#14213D] uppercase">
+                          {doc.docType.replace('_', ' ')} · <span className="font-mono">{doc.docNumber}</span>
+                        </div>
+                        <div className="text-[11px] text-slate-500 tabular-nums">
+                          Submitted {new Date(doc.createdAt).toLocaleDateString('en-IN')}
+                          {doc.docUrl && (
+                            <>
+                              {' '}
+                              ·{' '}
+                              <a
+                                href={doc.docUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="underline text-blue-600"
+                              >
+                                View Link
+                              </a>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                      <span
+                        className={`font-semibold capitalize ${
+                          doc.verificationStatus === 'verified'
+                            ? 'text-[#20A66A]'
+                            : doc.verificationStatus === 'rejected'
+                            ? 'text-red-700'
+                            : 'text-amber-700'
+                        }`}
+                      >
+                        {doc.verificationStatus}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="lg:col-span-5 bg-white rounded-2xl border border-slate-200 p-5 space-y-3">
+            <h3 className="text-sm font-bold text-[#14213D] flex items-center gap-2">
+              <Star className="w-4 h-4 text-[#FFB703]" />
+              <span>Passenger Ratings &amp; Reviews ({driverReviews.length})</span>
+            </h3>
+            {driverReviews.length === 0 ? (
+              <p className="text-xs text-slate-500">
+                Completed trip ratings from your passengers will appear here.
+              </p>
+            ) : (
+              <div className="divide-y divide-slate-100">
+                {driverReviews.map((rev) => (
+                  <div key={rev.id} className="py-3 space-y-1 text-xs">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-[#14213D]">{rev.reviewerName}</span>
+                      <span className="inline-flex items-center gap-1 font-mono font-bold text-amber-700">
+                        <Star className="w-3 h-3 fill-[#FFB703] text-[#FFB703]" />
+                        {rev.rating.toFixed(1)}
+                      </span>
+                    </div>
+                    {rev.comment && <p className="text-slate-600">{rev.comment}</p>}
                   </div>
                 ))}
               </div>

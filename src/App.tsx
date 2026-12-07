@@ -17,6 +17,7 @@ import {
   ResetPasswordPage,
 } from './pages/AuthFlowPages';
 import { UserDashboardPage } from './pages/UserDashboardPage';
+import { LiveTripSharePage } from './pages/LiveTripSharePage';
 import { AppPage } from './types/ridemitra';
 
 const PROTECTED_PAGES: AppPage[] = ['dashboard', 'passenger', 'driver', 'offer', 'admin'];
@@ -43,11 +44,13 @@ function AppShell({
     const params = new URLSearchParams(window.location.search);
     const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
     const pageParam = params.get('page') || '';
+    const trackToken = params.get('track') || '';
     const isRecovery =
       params.get('type') === 'recovery' || hashParams.get('type') === 'recovery';
 
     let startPage: AppPage = 'home';
-    if (isRecovery || pageParam === 'reset-password') startPage = 'reset-password';
+    if (trackToken) startPage = 'live-trip';
+    else if (isRecovery || pageParam === 'reset-password') startPage = 'reset-password';
     else if (pageParam === 'forgot-password') startPage = 'forgot-password';
     else if (pageParam === 'register') startPage = 'register';
     else if (pageParam === 'login') startPage = 'login';
@@ -57,7 +60,7 @@ function AppShell({
     else if (pageParam === 'offer') startPage = 'offer';
     else if (pageParam === 'admin') startPage = 'admin';
 
-    return { startPage };
+    return { startPage, trackToken };
   });
 
   const [currentPage, setCurrentPage] = useState<AppPage>(initialUrlState.startPage);
@@ -196,6 +199,14 @@ function AppShell({
         {currentPage === 'reset-password' && <ResetPasswordPage onNavigate={navigate} />}
         {currentPage === 'dashboard' && (
           authUser ? <UserDashboardPage onNavigate={navigate} /> : <LoginPage onNavigate={navigate} />
+        )}
+        {currentPage === 'live-trip' && (
+          <LiveTripSharePage
+            shareToken={initialUrlState.trackToken}
+            mapsEnabled={mapsEnabled}
+            quotaExceeded={quotaExceeded}
+            onNavigate={navigate}
+          />
         )}
         {['how-it-works', 'safety', 'about', 'contact', 'terms', 'privacy', 'refund-policy'].includes(
           currentPage

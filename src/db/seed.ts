@@ -347,6 +347,71 @@ async function ensureCoreAuthSchema(): Promise<void> {
         await runOptionalDdl(sql`ALTER TABLE public.driver_payouts ADD COLUMN IF NOT EXISTS eod_processed_at timestamptz`);
       }
     }
+
+    if (existingTables.has('rides')) {
+      const rideColsRes = await db.execute(sql`
+        SELECT column_name
+        FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'rides'
+      `);
+      const rideCols = new Set(
+        (rideColsRes.rows || []).map((r: any) => String(r.column_name || ''))
+      );
+      if (!rideCols.has('recurrence_group_id')) {
+        await runOptionalDdl(sql`ALTER TABLE public.rides ADD COLUMN IF NOT EXISTS recurrence_group_id uuid`);
+      }
+      if (!rideCols.has('recurrence_rule')) {
+        await runOptionalDdl(sql`ALTER TABLE public.rides ADD COLUMN IF NOT EXISTS recurrence_rule text NOT NULL DEFAULT 'none'`);
+      }
+    }
+
+    await runOptionalDdl(sql`
+      CREATE TABLE IF NOT EXISTS public.sos_alerts (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        ride_id uuid REFERENCES public.rides(id) ON DELETE SET NULL,
+        booking_id uuid REFERENCES public.bookings(id) ON DELETE SET NULL,
+        triggered_by_profile_id uuid NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+        reporter_role text NOT NULL DEFAULT 'passenger',
+        lat double precision,
+        lng double precision,
+        location_label text NOT NULL DEFAULT '',
+        notes text NOT NULL DEFAULT '',
+        status text NOT NULL DEFAULT 'active',
+        acknowledged_by uuid,
+        admin_notes text NOT NULL DEFAULT '',
+        resolved_at timestamptz,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now()
+      )
+    `);
+    await runOptionalDdl(sql`
+      CREATE TABLE IF NOT EXISTS public.ride_live_locations (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        ride_id uuid NOT NULL UNIQUE REFERENCES public.rides(id) ON DELETE CASCADE,
+        driver_profile_id uuid NOT NULL REFERENCES public.driver_profiles(id) ON DELETE CASCADE,
+        lat double precision NOT NULL,
+        lng double precision NOT NULL,
+        heading double precision,
+        speed_kmh double precision,
+        accuracy_meters double precision,
+        is_active boolean NOT NULL DEFAULT true,
+        recorded_at timestamptz NOT NULL DEFAULT now()
+      )
+    `);
+    await runOptionalDdl(sql`
+      CREATE TABLE IF NOT EXISTS public.trip_share_links (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        share_token text NOT NULL UNIQUE,
+        ride_id uuid NOT NULL REFERENCES public.rides(id) ON DELETE CASCADE,
+        booking_id uuid REFERENCES public.bookings(id) ON DELETE CASCADE,
+        created_by_profile_id uuid NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+        recipient_name text NOT NULL DEFAULT '',
+        recipient_phone text NOT NULL DEFAULT '',
+        is_active boolean NOT NULL DEFAULT true,
+        expires_at timestamptz NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now()
+      )
+    `);
   } catch (err) {
     console.warn('ensureCoreAuthSchema warning:', err instanceof Error ? err.message : err);
   }

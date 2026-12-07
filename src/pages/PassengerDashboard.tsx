@@ -1,19 +1,27 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   Bell,
   CheckCircle2,
   Clock,
+  Copy,
   CreditCard,
+  Flag,
   LifeBuoy,
+  Navigation,
   Phone,
+  PhoneCall,
+  Share2,
   ShieldAlert,
   ShieldCheck,
   Star,
+  X,
   XCircle,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { formatINR } from '../lib/commission';
-import { AppPage, CashfreeDetails, TripwisePaymentsResponse } from '../types/ridemitra';
+import { matchCityCoordinates } from '../lib/indianCities';
+import { AppPage, CashfreeDetails, LiveLocationPoint, TripwisePaymentsResponse } from '../types/ridemitra';
 import {
   CashfreeCheckoutModal,
   CashfreeInitPayload,
@@ -24,6 +32,7 @@ import {
   TripwisePaymentsView,
 } from '../components/TripwisePaymentsView';
 import { LocationInput } from '../components/LocationInput';
+import { MapsView } from '../components/MapsView';
 
 interface PassengerBookingItem {
   id: string;
@@ -45,8 +54,13 @@ interface PassengerBookingItem {
     destinationCity: string;
     originAddress: string;
     destinationAddress: string;
+    originLat?: number;
+    originLng?: number;
+    destinationLat?: number;
+    destinationLng?: number;
     departureTime: string;
     status: string;
+    driverProfileId?: string;
     driverName: string;
     driverPhone: string;
     vehicle: {
@@ -63,6 +77,14 @@ interface PassengerBookingItem {
     status: string;
     collectedByDriver: boolean;
     rawPayload?: Partial<CashfreeDetails> | null;
+  } | null;
+  refund?: {
+    id: string;
+    amountPaise: number;
+    refundMethod: string;
+    refundReference: string;
+    status: string;
+    processedAt?: string | null;
   } | null;
 }
 
@@ -106,6 +128,19 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
   const [tickets, setTickets] = useState<
     Array<{ id: string; subject: string; status: string; category: string; createdAt: string }>
   >([]);
+
+  // Live GPS Tracking, Share Trip, SOS & Report Suspicious User states
+  const [trackingBooking, setTrackingBooking] = useState<PassengerBookingItem | null>(null);
+  const [liveLocation, setLiveLocation] = useState<LiveLocationPoint | null>(null);
+  const [shareUrl, setShareUrl] = useState('');
+  const [sharingRideId, setSharingRideId] = useState<string | null>(null);
+  const [sosBooking, setSosBooking] = useState<PassengerBookingItem | null>(null);
+  const [sosMessage, setSosMessage] = useState('');
+  const [triggeringSos, setTriggeringSos] = useState(false);
+  const [reportBooking, setReportBooking] = useState<PassengerBookingItem | null>(null);
+  const [reportCategory, setReportCategory] = useState('unsafe_driving');
+  const [reportDetails, setReportDetails] = useState('');
+  const [submittingReport, setSubmittingReport] = useState(false);
 
   const loadData = useCallback(async () => {
     if (!profile) return;
@@ -155,6 +190,32 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
       setEmergencyPhone(profile.emergencyContactPhone || '');
     }
   }, [profile]);
+
+  // Poll live driver GPS location when Live Tracker modal is open
+  useEffect(() => {
+    if (!trackingBooking) {
+      setLiveLocation(null);
+      return;
+    }
+    let active = true;
+    const poll = async () => {
+      try {
+        const res = await authFetch(`/api/rides/${trackingBooking.rideId}/live-location`);
+        if (res.ok && active) {
+          const d = await res.json();
+          setLiveLocation(d.location || null);
+        }
+      } catch {
+        // ignore transient poll failures
+      }
+    };
+    poll();
+    const timer = setInterval(poll, 10000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [authFetch, trackingBooking]);
 
   if (!profile) {
     return (
@@ -218,10 +279,123 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
         showToast(data.error || 'Cancellation failed.', 'error');
         return;
       }
-      showToast('Booking cancelled cleanly.', 'success');
+      showToast(
+        data?.refund?.amountPaise > 0
+          ? `Booking cancelled. Refund of ${formatINR(data.refund.amountPaise)} queued.`
+          : 'Booking cancelled cleanly.',
+        'success'
+      );
       loadData();
     } catch {
       showToast('Network error cancelling booking.', 'error');
+    }
+  };
+
+  const handleShareLiveTrip = async (b: PassengerBookingItem) => {
+    setSharingRideId(b.rideId);
+    try {
+      const res = await authFetch('/api/trips/share', {
+        method: 'POST',
+        body: JSON.stringify({
+          rideId: b.rideId,
+          bookingId: b.id,
+          emergencyContactName: profile?.emergencyContactName || 'Emergency Contact',
+          emergencyContactPhone: profile?.emergencyContactPhone || '',
+        }),
+      });
+      const d = await res.json();
+      if (!res.ok) {
+        showToast(d.error || 'Could not generate live trip share link.', 'error');
+        return;
+      }
+      const link = d.shareUrl || `${window.location.origin}/?track=${d.share?.shareToken}`;
+      setShareUrl(link);
+      try {
+        await navigator.clipboard.writeText(link);
+        showToast('Live trip tracking link copied to clipboard!', 'success');
+      } catch {
+        showToast('Live trip link generated below.', 'success');
+      }
+    } catch {
+      showToast('Network error generating trip share link.', 'error');
+    } finally {
+      setSharingRideId(null);
+    }
+  };
+
+  const handleTriggerSos = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!sosBooking) return;
+    setTriggeringSos(true);
+    try {
+      let lat: number | undefined;
+      let lng: number | undefined;
+      if (navigator.geolocation) {
+        try {
+          const pos = await new Promise<GeolocationPosition>((resolve, reject) =>
+            navigator.geolocation.getCurrentPosition(resolve, reject, { timeout: 3500 })
+          );
+          lat = pos.coords.latitude;
+          lng = pos.coords.longitude;
+        } catch {
+          // Proceed even without browser GPS permission
+        }
+      }
+      const res = await authFetch('/api/safety/sos', {
+        method: 'POST',
+        body: JSON.stringify({
+          rideId: sosBooking.rideId,
+          bookingId: sosBooking.id,
+          reporterRole: 'passenger',
+          lat,
+          lng,
+          message:
+            sosMessage.trim() ||
+            `Passenger SOS during ${sosBooking.ride.originCity} → ${sosBooking.ride.destinationCity}`,
+        }),
+      });
+      const d = await res.json();
+      if (!res.ok) {
+        showToast(d.error || 'Failed to trigger SOS alert.', 'error');
+        return;
+      }
+      showToast('Emergency SOS alerted Trust & Safety team! Call 112 immediately if in danger.', 'error');
+      setSosBooking(null);
+      setSosMessage('');
+    } catch {
+      showToast('Network error sending SOS alert.', 'error');
+    } finally {
+      setTriggeringSos(false);
+    }
+  };
+
+  const handleSubmitUserReport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!reportBooking || !reportDetails.trim()) return;
+    setSubmittingReport(true);
+    try {
+      const res = await authFetch('/api/safety/report-user', {
+        method: 'POST',
+        body: JSON.stringify({
+          rideId: reportBooking.rideId,
+          reportedName: reportBooking.ride.driverName,
+          category: reportCategory,
+          details: reportDetails.trim(),
+        }),
+      });
+      const d = await res.json();
+      if (!res.ok) {
+        showToast(d.error || 'Failed to submit safety report.', 'error');
+        return;
+      }
+      showToast('Safety report logged with RideMitra Trust & Safety.', 'success');
+      setReportBooking(null);
+      setReportDetails('');
+      loadData();
+    } catch {
+      showToast('Network error submitting report.', 'error');
+    } finally {
+      setSubmittingReport(false);
     }
   };
 
@@ -502,6 +676,13 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                                   : ''}
                               </div>
                             )}
+                            {b.refund && (
+                              <div className="text-[11px] font-semibold text-blue-800">
+                                Refund: {formatINR(b.refund.amountPaise)} ·{' '}
+                                <span className="capitalize">{b.refund.status}</span>
+                                {b.refund.refundReference ? ` · Ref: ${b.refund.refundReference}` : ''}
+                              </div>
+                            )}
                           </div>
                           <div className="flex flex-wrap items-center gap-2">
                             {canPayNow ? (
@@ -528,6 +709,35 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                                     : 'Cashfree payment opens after trip starts'}
                                 </span>
                               )
+                            )}
+                            {isAccepted && b.bookingStatus !== 'cancelled' && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => setTrackingBooking(b)}
+                                  className="px-3 py-1.5 rounded-lg border border-slate-200 text-[#14213D] hover:bg-slate-50 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <Navigation className="w-3.5 h-3.5 text-[#20A66A]" /> Live GPS
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={sharingRideId === b.rideId}
+                                  onClick={() => handleShareLiveTrip(b)}
+                                  className="px-3 py-1.5 rounded-lg border border-slate-200 text-[#14213D] hover:bg-slate-50 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <Share2 className="w-3.5 h-3.5 text-blue-600" />
+                                  {sharingRideId === b.rideId ? 'Sharing...' : 'Share Live Trip'}
+                                </button>
+                                {b.ride?.status === 'active' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setSosBooking(b)}
+                                    className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <AlertTriangle className="w-3.5 h-3.5" /> SOS
+                                  </button>
+                                )}
+                              </>
                             )}
                             {b.payment && (
                               <button
@@ -556,6 +766,13 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                                 <Star className="w-3.5 h-3.5 text-[#FFB703]" /> Rate Driver
                               </button>
                             )}
+                            <button
+                              type="button"
+                              onClick={() => setReportBooking(b)}
+                              className="px-2.5 py-1.5 rounded-lg border border-slate-200 text-slate-600 hover:text-rose-700 hover:border-rose-200 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Flag className="w-3 h-3" /> Report
+                            </button>
                           </div>
                         </div>
                       </div>
@@ -847,6 +1064,233 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
           }}
           onClose={() => setInspectReceipt(null)}
         />
+      )}
+
+      {/* Shared Live Trip Link Banner Modal */}
+      {shareUrl && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-slate-200 p-6 w-full max-w-md space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-[#14213D] flex items-center gap-2">
+                <Share2 className="w-4 h-4 text-[#20A66A]" /> Live Trip Share Link Ready
+              </h3>
+              <button type="button" onClick={() => setShareUrl('')} className="p-1 cursor-pointer">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-600">
+              Send this URL to family or your emergency contact ({profile.emergencyContactName || 'Trusted Contact'}) to watch real-time trip progress.
+            </p>
+            <div className="flex gap-2">
+              <input
+                type="text"
+                readOnly
+                value={shareUrl}
+                className="flex-1 h-10 px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-mono"
+              />
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(shareUrl);
+                    showToast('Copied!', 'success');
+                  } catch {}
+                }}
+                className="px-3 rounded-xl bg-[#14213D] text-white text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+              >
+                <Copy className="w-3.5 h-3.5" /> Copy
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Live GPS Tracking Modal */}
+      {trackingBooking && (() => {
+        const oCoords = matchCityCoordinates(trackingBooking.ride.originCity);
+        const dCoords = matchCityCoordinates(trackingBooking.ride.destinationCity);
+        const originPt = {
+          lat: trackingBooking.ride.originLat ?? oCoords?.lat ?? 17.385,
+          lng: trackingBooking.ride.originLng ?? oCoords?.lng ?? 78.4867,
+          label: trackingBooking.ride.originCity,
+        };
+        const destPt = {
+          lat: trackingBooking.ride.destinationLat ?? dCoords?.lat ?? 12.9716,
+          lng: trackingBooking.ride.destinationLng ?? dCoords?.lng ?? 77.5946,
+          label: trackingBooking.ride.destinationCity,
+        };
+        return (
+          <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+            <div className="bg-white rounded-2xl border border-slate-200 w-full max-w-2xl p-5 space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-base font-bold text-[#14213D]">
+                    Live GPS Tracking · {trackingBooking.ride.originCity} → {trackingBooking.ride.destinationCity}
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Driver: {trackingBooking.ride.driverName} · {trackingBooking.ride.vehicle.makeModel} (
+                    {trackingBooking.ride.vehicle.registrationNumber})
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setTrackingBooking(null)}
+                  className="p-1.5 rounded-lg hover:bg-slate-100 cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+              <MapsView
+                origin={originPt}
+                destination={destPt}
+                driverMarker={
+                  liveLocation
+                    ? {
+                        lat: liveLocation.lat,
+                        lng: liveLocation.lng,
+                        label: `${trackingBooking.ride.driverName.split(' ')[0]} · Live`,
+                      }
+                    : undefined
+                }
+                heightClass="h-[340px]"
+              />
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+                {liveLocation ? (
+                  <span className="font-mono tabular-nums text-[#20A66A] font-semibold">
+                    Latest GPS: {liveLocation.lat.toFixed(4)}, {liveLocation.lng.toFixed(4)} ·{' '}
+                    {new Date(liveLocation.recordedAt).toLocaleTimeString('en-IN')}
+                  </span>
+                ) : (
+                  <span>Awaiting live GPS broadcast from driver once trip is active.</span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setSosBooking(trackingBooking)}
+                  className="px-3 py-1.5 rounded-lg bg-rose-600 text-white text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <AlertTriangle className="w-3.5 h-3.5" /> Emergency SOS
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Emergency SOS Confirmation Modal */}
+      {sosBooking && (
+        <div className="fixed inset-0 z-50 bg-slate-950/70 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleTriggerSos}
+            className="bg-white rounded-2xl border border-rose-300 p-6 w-full max-w-md space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-lg font-bold text-rose-700 flex items-center gap-2">
+                <AlertTriangle className="w-5 h-5" /> Trigger Emergency SOS
+              </h3>
+              <button type="button" onClick={() => setSosBooking(null)} className="p-1 cursor-pointer">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-600">
+              This sends an immediate high-priority SOS alert with your live coordinates to RideMitra Trust &amp; Safety for{' '}
+              <span className="font-semibold text-[#14213D]">
+                {sosBooking.ride.originCity} → {sosBooking.ride.destinationCity}
+              </span>
+              .
+            </p>
+            <textarea
+              rows={2}
+              value={sosMessage}
+              onChange={(e) => setSosMessage(e.target.value)}
+              placeholder="Optional note (e.g. route deviation, breakdown, urgent assistance needed)..."
+              className="w-full p-3 rounded-xl border border-slate-200 text-xs"
+            />
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <a
+                href="tel:112"
+                className="px-3.5 py-2 rounded-xl border border-rose-300 text-rose-700 text-xs font-bold inline-flex items-center gap-1.5"
+              >
+                <PhoneCall className="w-3.5 h-3.5" /> Call 112 Police/Help
+              </a>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => setSosBooking(null)}
+                  className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-semibold cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={triggeringSos}
+                  className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold cursor-pointer"
+                >
+                  {triggeringSos ? 'Sending SOS...' : 'Send SOS Alert'}
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Report Suspicious User Modal */}
+      {reportBooking && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleSubmitUserReport}
+            className="bg-white rounded-2xl border border-slate-200 p-6 w-full max-w-md space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-[#14213D] flex items-center gap-2">
+                <Flag className="w-4 h-4 text-rose-600" /> Report Safety / User Concern
+              </h3>
+              <button type="button" onClick={() => setReportBooking(null)} className="p-1 cursor-pointer">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">Issue Category</label>
+              <select
+                value={reportCategory}
+                onChange={(e) => setReportCategory(e.target.value)}
+                className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-xs"
+              >
+                <option value="unsafe_driving">Unsafe / Rash Driving</option>
+                <option value="suspicious_behaviour">Suspicious Behaviour / Identity Mismatch</option>
+                <option value="vehicle_mismatch">Wrong Vehicle / Plate Mismatch</option>
+                <option value="overcharging">Off-Platform Cash Demand / Overcharging</option>
+                <option value="other">Other Safety Concern</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">Details</label>
+              <textarea
+                rows={3}
+                required
+                value={reportDetails}
+                onChange={(e) => setReportDetails(e.target.value)}
+                placeholder="Describe what happened so our Trust & Safety team can investigate..."
+                className="w-full p-3 rounded-xl border border-slate-200 text-xs"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setReportBooking(null)}
+                className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-semibold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={submittingReport}
+                className="px-4 py-2 rounded-xl bg-[#14213D] text-white text-xs font-semibold cursor-pointer"
+              >
+                {submittingReport ? 'Submitting...' : 'Submit Safety Report'}
+              </button>
+            </div>
+          </form>
+        </div>
       )}
 
       {/* Review Modal */}

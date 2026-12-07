@@ -25,9 +25,12 @@ import {
   rideSeats,
   rideStops,
   rides,
+  rideLiveLocations,
+  sosAlerts,
   supportTickets,
   teamRoles,
   tripCommissions,
+  tripShareLinks,
   userRoles,
   vehicleDocuments,
   vehicles,
@@ -82,6 +85,7 @@ import {
   getCashfreeCredentials,
   getCashfreePublicMeta,
   initiateCashfreeOrder,
+  initiateCashfreeRefund,
   maskCredential,
   verifyCashfreeOrder,
   verifyCashfreeWebhookSignature,
@@ -1929,6 +1933,8 @@ export async function createExpressApp(options?: {
       const seatsNeeded = Math.max(1, Number(req.query.seats || 1));
       const vehicleType = String(req.query.vehicleType || '').trim().toLowerCase();
       const maxPriceInr = Number(req.query.maxPriceInr || 0);
+      const minRating = Number(req.query.minRating || 0);
+      const sortBy = String(req.query.sortBy || 'departure_asc').trim().toLowerCase();
       const departureWindow = String(req.query.departureWindow || '').trim().toLowerCase();
       const includeAllStatuses = req.query.allStatuses === 'true';
 
@@ -1947,6 +1953,7 @@ export async function createExpressApp(options?: {
       if (to) conditions.push(ilike(rides.destinationCity, `%${to}%`));
       if (seatsNeeded > 0) conditions.push(gte(rides.availableSeats, seatsNeeded));
       if (maxPriceInr > 0) conditions.push(lte(rides.pricePerSeatPaise, Math.round(maxPriceInr * 100)));
+      if (minRating > 0) conditions.push(gte(driverProfiles.ratingAvg, Math.round(minRating * 100)));
       if (dateStr && /^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
         const start = new Date(`${dateStr}T00:00:00.000Z`);
         const end = new Date(`${dateStr}T23:59:59.999Z`);
@@ -1963,6 +1970,7 @@ export async function createExpressApp(options?: {
             fullName: profiles.fullName,
             avatarUrl: profiles.avatarUrl,
             city: profiles.city,
+            bio: profiles.bio,
             mobileVerified: profiles.mobileVerified,
             emailVerified: profiles.emailVerified,
             isDemo: profiles.isDemo,
@@ -2039,8 +2047,10 @@ export async function createExpressApp(options?: {
             fullName: row.driverUser.fullName,
             avatarUrl: row.driverUser.avatarUrl,
             city: row.driverUser.city,
+            bio: row.driverUser.bio || '',
             licenseVerified: row.driver.licenseStatus === 'verified',
             mobileVerified: row.driverUser.mobileVerified,
+            emailVerified: row.driverUser.emailVerified,
             ratingAvg: row.driver.ratingAvg,
             ratingCount: row.driver.ratingCount,
             totalTrips: row.driver.totalTrips,
@@ -2053,10 +2063,98 @@ export async function createExpressApp(options?: {
         };
       });
 
+      if (sortBy === 'price_asc') {
+        enriched.sort((a, b) => a.pricePerSeatPaise - b.pricePerSeatPaise);
+      } else if (sortBy === 'rating_desc') {
+        enriched.sort((a, b) => b.driver.ratingAvg - a.driver.ratingAvg);
+      }
+
       res.json({ rides: enriched });
     } catch (err) {
       console.error('Ride search failed:', err);
       res.status(500).json({ error: 'Failed to search rides' });
+    }
+  });
+
+  app.get('/api/drivers/:id/public', async (req, res) => {
+    try {
+      const driverProfileId = req.params.id;
+      const [row] = await db
+        .select({
+          driver: driverProfiles,
+          user: {
+            id: profiles.id,
+            fullName: profiles.fullName,
+            avatarUrl: profiles.avatarUrl,
+            city: profiles.city,
+            state: profiles.state,
+            bio: profiles.bio,
+            mobileVerified: profiles.mobileVerified,
+            emailVerified: profiles.emailVerified,
+            createdAt: profiles.createdAt,
+          },
+        })
+        .from(driverProfiles)
+        .innerJoin(profiles, eq(driverProfiles.profileId, profiles.id))
+        .where(eq(driverProfiles.id, driverProfileId))
+        .limit(1);
+
+      if (!row) {
+        return res.status(404).json({ error: 'Driver profile not found.' });
+      }
+
+      const driverVehicles = await db
+        .select({
+          id: vehicles.id,
+          makeModel: vehicles.makeModel,
+          vehicleType: vehicles.vehicleType,
+          color: vehicles.color,
+          seatCapacity: vehicles.seatCapacity,
+          acAvailable: vehicles.acAvailable,
+          photoUrl: vehicles.photoUrl,
+          verificationStatus: vehicles.verificationStatus,
+        })
+        .from(vehicles)
+        .where(eq(vehicles.driverProfileId, driverProfileId));
+
+      const driverReviews = await db
+        .select({
+          id: reviews.id,
+          rating: reviews.rating,
+          comment: reviews.comment,
+          createdAt: reviews.createdAt,
+          reviewerName: profiles.fullName,
+        })
+        .from(reviews)
+        .innerJoin(profiles, eq(reviews.reviewerProfileId, profiles.id))
+        .where(eq(reviews.revieweeProfileId, row.user.id))
+        .orderBy(desc(reviews.createdAt))
+        .limit(12);
+
+      res.json({
+        driver: {
+          id: row.driver.id,
+          profileId: row.user.id,
+          fullName: row.user.fullName,
+          avatarUrl: row.user.avatarUrl,
+          city: row.user.city,
+          state: row.user.state,
+          bio: row.user.bio || '',
+          memberSince: row.user.createdAt,
+          licenseStatus: row.driver.licenseStatus,
+          licenseVerified: row.driver.licenseStatus === 'verified',
+          mobileVerified: row.user.mobileVerified,
+          emailVerified: row.user.emailVerified,
+          ratingAvg: row.driver.ratingAvg,
+          ratingCount: row.driver.ratingCount,
+          totalTrips: row.driver.totalTrips,
+          vehicles: driverVehicles,
+          reviews: driverReviews,
+        },
+      });
+    } catch (err) {
+      console.error('Public driver profile error:', err);
+      res.status(500).json({ error: 'Failed to load driver profile' });
     }
   });
 
@@ -2128,6 +2226,7 @@ export async function createExpressApp(options?: {
             bio: row.driverUser.bio,
             licenseVerified: row.driver.licenseStatus === 'verified',
             mobileVerified: row.driverUser.mobileVerified,
+            emailVerified: row.driverUser.emailVerified,
             ratingAvg: row.driver.ratingAvg,
             ratingCount: row.driver.ratingCount,
             totalTrips: row.driver.totalTrips,
@@ -2277,6 +2376,109 @@ export async function createExpressApp(options?: {
     } catch (err) {
       console.error('Driver registration error:', err);
       res.status(500).json({ error: 'Failed to register driver profile' });
+    }
+  });
+
+  app.get('/api/driver/documents', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const ctx = req.authUser!;
+      if (!ctx.driverProfileId) {
+        return res.json({ documents: [], vehicles: [] });
+      }
+      const driverVehicles = await db
+        .select()
+        .from(vehicles)
+        .where(eq(vehicles.driverProfileId, ctx.driverProfileId));
+      const vehicleIds = driverVehicles.map((v) => v.id);
+      const docs =
+        vehicleIds.length > 0
+          ? await db
+              .select()
+              .from(vehicleDocuments)
+              .where(inArray(vehicleDocuments.vehicleId, vehicleIds))
+              .orderBy(desc(vehicleDocuments.createdAt))
+          : [];
+      res.json({ documents: docs, vehicles: driverVehicles });
+    } catch (err) {
+      console.error('Load driver documents error:', err);
+      res.status(500).json({ error: 'Failed to load verification documents' });
+    }
+  });
+
+  app.post('/api/driver/documents', requireAuth, rateLimit(20, 60000), async (req: AuthRequest, res) => {
+    try {
+      const ctx = req.authUser!;
+      if (!ctx.driverProfileId) {
+        return res.status(400).json({ error: 'Please complete driver registration first.' });
+      }
+      const { vehicleId, docType, docNumber, docUrl, vehiclePhotoUrl } = req.body as {
+        vehicleId?: string;
+        docType?: 'driving_license' | 'rc_book' | 'insurance' | 'puc';
+        docNumber?: string;
+        docUrl?: string;
+        vehiclePhotoUrl?: string;
+      };
+
+      const validTypes = ['driving_license', 'rc_book', 'insurance', 'puc'];
+      if (!docType || !validTypes.includes(docType)) {
+        return res.status(400).json({ error: 'Invalid document type. Choose driving_license, rc_book, insurance, or puc.' });
+      }
+      if (!docNumber || docNumber.trim().length < 4) {
+        return res.status(400).json({ error: 'Valid document / registration number is required.' });
+      }
+
+      const driverVehicles = await db
+        .select()
+        .from(vehicles)
+        .where(eq(vehicles.driverProfileId, ctx.driverProfileId));
+      const targetVehicle = vehicleId
+        ? driverVehicles.find((v) => v.id === vehicleId)
+        : driverVehicles[0];
+      if (!targetVehicle) {
+        return res.status(404).json({ error: 'Vehicle not found for this driver profile.' });
+      }
+
+      const cleanDocUrl =
+        typeof docUrl === 'string' && /^https?:\/\//i.test(docUrl.trim())
+          ? docUrl.trim().slice(0, 500)
+          : '';
+      const cleanPhotoUrl =
+        typeof vehiclePhotoUrl === 'string' && /^https?:\/\//i.test(vehiclePhotoUrl.trim())
+          ? vehiclePhotoUrl.trim().slice(0, 500)
+          : '';
+
+      if (cleanPhotoUrl) {
+        await db
+          .update(vehicles)
+          .set({ photoUrl: cleanPhotoUrl, updatedAt: new Date() })
+          .where(eq(vehicles.id, targetVehicle.id));
+      }
+
+      const [doc] = await db
+        .insert(vehicleDocuments)
+        .values({
+          vehicleId: targetVehicle.id,
+          docType,
+          docNumber: docNumber.trim().toUpperCase(),
+          docUrl: cleanDocUrl,
+          verificationStatus: 'pending',
+        })
+        .returning();
+
+      await writeAuditLog({
+        actorProfileId: ctx.profileId,
+        actorEmail: ctx.email,
+        actorRole: 'driver',
+        action: 'DRIVER_DOCUMENT_SUBMITTED',
+        entityType: 'vehicle_documents',
+        entityId: doc.id,
+        details: { docType, vehicleId: targetVehicle.id },
+      });
+
+      res.status(201).json({ document: doc });
+    } catch (err) {
+      console.error('Submit driver document error:', err);
+      res.status(500).json({ error: 'Failed to submit document for verification' });
     }
   });
 
@@ -2908,6 +3110,8 @@ export async function createExpressApp(options?: {
         womenOnly,
         instantBook,
         instructions,
+        recurrenceRule,
+        recurrenceCount,
       } = req.body as Record<string, unknown>;
 
       if (typeof originCity !== 'string' || !originCity.trim() || typeof destinationCity !== 'string' || !destinationCity.trim()) {
@@ -2949,86 +3153,159 @@ export async function createExpressApp(options?: {
       if (Number.isNaN(depDate.getTime())) {
         return res.status(400).json({ error: 'Invalid departure date/time.' });
       }
-      const arrDate = new Date(depDate.getTime() + calcMins * 60000);
 
-      const created = await db.transaction(async (tx) => {
+      const cleanRecRule =
+        typeof recurrenceRule === 'string' &&
+        ['none', 'daily', 'weekdays', 'weekends', 'weekly'].includes(recurrenceRule)
+          ? recurrenceRule
+          : 'none';
+      const targetOccurrences =
+        cleanRecRule === 'none' ? 1 : Math.max(2, Math.min(14, Number(recurrenceCount || 5)));
+      const recurrenceGroupId = cleanRecRule === 'none' ? null : crypto.randomUUID();
+
+      const buildDepartureSchedule = (baseDate: Date, rule: string, maxCount: number): Date[] => {
+        if (rule === 'none' || maxCount <= 1) return [baseDate];
+        const dates: Date[] = [new Date(baseDate)];
+        let cursor = new Date(baseDate);
+        let guard = 0;
+        while (dates.length < maxCount && guard < 90) {
+          guard += 1;
+          if (rule === 'weekly') {
+            cursor = new Date(cursor.getTime() + 7 * 86400000);
+            dates.push(cursor);
+          } else if (rule === 'daily') {
+            cursor = new Date(cursor.getTime() + 86400000);
+            dates.push(cursor);
+          } else if (rule === 'weekdays') {
+            cursor = new Date(cursor.getTime() + 86400000);
+            const day = cursor.getDay();
+            if (day !== 0 && day !== 6) dates.push(cursor);
+          } else if (rule === 'weekends') {
+            cursor = new Date(cursor.getTime() + 86400000);
+            const day = cursor.getDay();
+            if (day === 0 || day === 6) dates.push(cursor);
+          }
+        }
+        return dates;
+      };
+
+      const departureDates = buildDepartureSchedule(depDate, cleanRecRule, targetOccurrences);
+
+      const createdRides = await db.transaction(async (tx) => {
         // Server-side enforcement: blocked/verification-held drivers cannot publish new rides
         await assertDriverEligibleForNewBookings(tx, ctx.driverProfileId!);
 
-        const [ride] = await tx
-          .insert(rides)
-          .values({
-            driverProfileId: ctx.driverProfileId!,
-            vehicleId: veh.id,
-            originCity: originCity.trim(),
-            originAddress: typeof originAddress === 'string' && originAddress.trim() ? originAddress.trim() : `${originCity.trim()} Central Hub`,
-            originLat: oLat,
-            originLng: oLng,
-            destinationCity: destinationCity.trim(),
-            destinationAddress: typeof destinationAddress === 'string' && destinationAddress.trim() ? destinationAddress.trim() : `${destinationCity.trim()} Drop Hub`,
-            destinationLat: dLat,
-            destinationLng: dLng,
-            departureTime: depDate,
-            estimatedArrivalTime: arrDate,
-            distanceKm: calcDist,
-            durationMinutes: calcMins,
-            routePolyline: typeof routePolyline === 'string' ? routePolyline : '',
-            totalSeats: seats,
-            availableSeats: seats,
-            pricePerSeatPaise: pricePaise,
-            totalTripCostPaise: pricePaise * seats,
-            luggageAllowance: typeof luggageAllowance === 'string' && luggageAllowance.trim() ? luggageAllowance.trim() : '1 cabin bag per passenger',
-            musicPreference: typeof musicPreference === 'string' && musicPreference.trim() ? musicPreference.trim() : 'Soft instrumental / Bollywood',
-            smokingAllowed: Boolean(smokingAllowed),
-            petsAllowed: Boolean(petsAllowed),
-            womenOnly: Boolean(womenOnly),
-            instantBook: Boolean(instantBook),
-            instructions: typeof instructions === 'string' ? instructions.trim().slice(0, 500) : '',
-            status: 'scheduled',
-            isDemo: false,
-          })
-          .returning();
+        const insertedList: Array<typeof rides.$inferSelect> = [];
+        const seatLabels = [
+          'Front Passenger',
+          'Rear Window Left',
+          'Rear Window Right',
+          'Rear Middle',
+          'Third Row Left',
+          'Third Row Right',
+        ];
 
-        if (Array.isArray(stops)) {
-          for (let idx = 0; idx < stops.length; idx++) {
-            const st = stops[idx] as { city?: string; address?: string };
-            if (st?.city?.trim()) {
-              const stCoords = findCityCoordinates(st.city);
-              await tx.insert(rideStops).values({
-                rideId: ride.id,
-                stopOrder: idx + 1,
-                city: st.city.trim(),
-                address: st.address?.trim() || `${st.city.trim()} Highway Stop`,
-                lat: stCoords.lat,
-                lng: stCoords.lng,
-                estimatedArrivalOffsetMins: Math.round(((idx + 1) / (stops.length + 1)) * calcMins),
-                segmentPricePaise: Math.round(pricePaise * 0.6),
-              });
+        for (const depInstance of departureDates) {
+          const arrDate = new Date(depInstance.getTime() + calcMins * 60000);
+          const [ride] = await tx
+            .insert(rides)
+            .values({
+              driverProfileId: ctx.driverProfileId!,
+              vehicleId: veh.id,
+              originCity: originCity.trim(),
+              originAddress:
+                typeof originAddress === 'string' && originAddress.trim()
+                  ? originAddress.trim()
+                  : `${originCity.trim()} Central Hub`,
+              originLat: oLat,
+              originLng: oLng,
+              destinationCity: destinationCity.trim(),
+              destinationAddress:
+                typeof destinationAddress === 'string' && destinationAddress.trim()
+                  ? destinationAddress.trim()
+                  : `${destinationCity.trim()} Drop Hub`,
+              destinationLat: dLat,
+              destinationLng: dLng,
+              departureTime: depInstance,
+              estimatedArrivalTime: arrDate,
+              distanceKm: calcDist,
+              durationMinutes: calcMins,
+              routePolyline: typeof routePolyline === 'string' ? routePolyline : '',
+              totalSeats: seats,
+              availableSeats: seats,
+              pricePerSeatPaise: pricePaise,
+              totalTripCostPaise: pricePaise * seats,
+              luggageAllowance:
+                typeof luggageAllowance === 'string' && luggageAllowance.trim()
+                  ? luggageAllowance.trim()
+                  : '1 cabin bag per passenger',
+              musicPreference:
+                typeof musicPreference === 'string' && musicPreference.trim()
+                  ? musicPreference.trim()
+                  : 'Soft instrumental / Bollywood',
+              smokingAllowed: Boolean(smokingAllowed),
+              petsAllowed: Boolean(petsAllowed),
+              womenOnly: Boolean(womenOnly),
+              instantBook: Boolean(instantBook),
+              instructions: typeof instructions === 'string' ? instructions.trim().slice(0, 500) : '',
+              status: 'scheduled',
+              recurrenceGroupId,
+              recurrenceRule: cleanRecRule,
+              isDemo: false,
+            })
+            .returning();
+
+          if (Array.isArray(stops)) {
+            for (let idx = 0; idx < stops.length; idx++) {
+              const st = stops[idx] as { city?: string; address?: string };
+              if (st?.city?.trim()) {
+                const stCoords = findCityCoordinates(st.city);
+                await tx.insert(rideStops).values({
+                  rideId: ride.id,
+                  stopOrder: idx + 1,
+                  city: st.city.trim(),
+                  address: st.address?.trim() || `${st.city.trim()} Highway Stop`,
+                  lat: stCoords.lat,
+                  lng: stCoords.lng,
+                  estimatedArrivalOffsetMins: Math.round(((idx + 1) / (stops.length + 1)) * calcMins),
+                  segmentPricePaise: Math.round(pricePaise * 0.6),
+                });
+              }
             }
           }
+
+          for (let s = 1; s <= seats; s++) {
+            await tx.insert(rideSeats).values({
+              rideId: ride.id,
+              seatNumber: s,
+              seatLabel: seatLabels[s - 1] || `Seat ${s}`,
+              status: 'available',
+            });
+          }
+
+          insertedList.push(ride);
         }
 
-        const seatLabels = ['Front Passenger', 'Rear Window Left', 'Rear Window Right', 'Rear Middle', 'Third Row Left', 'Third Row Right'];
-        for (let s = 1; s <= seats; s++) {
-          await tx.insert(rideSeats).values({
-            rideId: ride.id,
-            seatNumber: s,
-            seatLabel: seatLabels[s - 1] || `Seat ${s}`,
-            status: 'available',
-          });
-        }
-
-        return ride;
+        return insertedList;
       });
+
+      const created = createdRides[0];
 
       await writeAuditLog({
         actorProfileId: ctx.profileId,
         actorEmail: ctx.email,
         actorRole: 'driver',
-        action: 'RIDE_PUBLISHED',
+        action: cleanRecRule === 'none' ? 'RIDE_PUBLISHED' : 'RECURRING_RIDES_PUBLISHED',
         entityType: 'rides',
         entityId: created.id,
-        details: { originCity, destinationCity, seats, pricePaise },
+        details: {
+          originCity,
+          destinationCity,
+          seats,
+          pricePaise,
+          recurrenceRule: cleanRecRule,
+          occurrenceCount: createdRides.length,
+        },
       });
 
       const mailCfg = getMailConfigStatus();
@@ -3062,6 +3339,8 @@ export async function createExpressApp(options?: {
 
       res.status(201).json({
         ride: created,
+        createdCount: createdRides.length,
+        recurrenceGroupId,
         emailNotification: {
           sent: mailCfg.configured && Boolean(driverEmailTo),
           fromAddress: mailCfg.adminEmail,
@@ -3078,6 +3357,102 @@ export async function createExpressApp(options?: {
       }
       console.error('Create ride failed:', err);
       res.status(500).json({ error: 'Failed to publish ride' });
+    }
+  });
+
+  app.get('/api/driver/recurring-rides', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const ctx = req.authUser!;
+      if (!ctx.driverProfileId) {
+        return res.json({ series: [] });
+      }
+      const rows = await db
+        .select()
+        .from(rides)
+        .where(
+          and(
+            eq(rides.driverProfileId, ctx.driverProfileId),
+            sql`${rides.recurrenceGroupId} IS NOT NULL`
+          )
+        )
+        .orderBy(rides.departureTime);
+
+      const groupMap = new Map<
+        string,
+        {
+          recurrenceGroupId: string;
+          recurrenceRule: string;
+          originCity: string;
+          destinationCity: string;
+          pricePerSeatPaise: number;
+          totalCount: number;
+          scheduledCount: number;
+          nextDeparture: string | null;
+        }
+      >();
+
+      for (const r of rows) {
+        if (!r.recurrenceGroupId) continue;
+        const existing = groupMap.get(r.recurrenceGroupId) || {
+          recurrenceGroupId: r.recurrenceGroupId,
+          recurrenceRule: r.recurrenceRule,
+          originCity: r.originCity,
+          destinationCity: r.destinationCity,
+          pricePerSeatPaise: r.pricePerSeatPaise,
+          totalCount: 0,
+          scheduledCount: 0,
+          nextDeparture: null,
+        };
+        existing.totalCount += 1;
+        if (r.status === 'scheduled') {
+          existing.scheduledCount += 1;
+          if (!existing.nextDeparture && new Date(r.departureTime).getTime() >= Date.now() - 3600000) {
+            existing.nextDeparture = r.departureTime.toISOString();
+          }
+        }
+        groupMap.set(r.recurrenceGroupId, existing);
+      }
+
+      res.json({ series: Array.from(groupMap.values()) });
+    } catch (err) {
+      console.error('Load recurring rides error:', err);
+      res.status(500).json({ error: 'Failed to load recurring rides' });
+    }
+  });
+
+  app.delete('/api/driver/recurring-rides/:groupId', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const ctx = req.authUser!;
+      if (!ctx.driverProfileId) {
+        return res.status(403).json({ error: 'Driver access required.' });
+      }
+      const groupId = req.params.groupId;
+      const cancelledRows = await db
+        .update(rides)
+        .set({ status: 'cancelled', updatedAt: new Date() })
+        .where(
+          and(
+            eq(rides.driverProfileId, ctx.driverProfileId),
+            eq(rides.recurrenceGroupId, groupId),
+            eq(rides.status, 'scheduled')
+          )
+        )
+        .returning({ id: rides.id });
+
+      await writeAuditLog({
+        actorProfileId: ctx.profileId,
+        actorEmail: ctx.email,
+        actorRole: 'driver',
+        action: 'RECURRING_SERIES_CANCELLED',
+        entityType: 'rides',
+        entityId: groupId,
+        details: { cancelledCount: cancelledRows.length },
+      });
+
+      res.json({ cancelledCount: cancelledRows.length });
+    } catch (err) {
+      console.error('Cancel recurring series error:', err);
+      res.status(500).json({ error: 'Failed to cancel recurring ride series' });
     }
   });
 
@@ -3296,16 +3671,23 @@ export async function createExpressApp(options?: {
           }
         }
 
-        // Cancelled rides generate ZERO commission
+        // Cancelled rides generate ZERO commission and queue refund if rider already paid via Cashfree
         if (status === 'cancelled') {
           const rideBookings = await tx.select().from(bookings).where(eq(bookings.rideId, rideId));
           for (const b of rideBookings) {
             if (b.bookingStatus === 'cancelled' || b.bookingStatus === 'rejected') continue;
+            const [payRow] = await tx
+              .select()
+              .from(payments)
+              .where(eq(payments.bookingId, b.id));
+            const alreadyPaid =
+              b.paymentStatus === 'cashfree_paid' || payRow?.status === 'cashfree_paid';
+
             await tx
               .update(bookings)
               .set({
                 bookingStatus: 'cancelled',
-                paymentStatus: 'failed',
+                paymentStatus: alreadyPaid ? 'refund_pending' : 'failed',
                 adminCommissionPaise: 0,
                 cancellationReason: 'Ride cancelled by driver (₹0 commission)',
                 cancelledBy: 'driver',
@@ -3313,11 +3695,34 @@ export async function createExpressApp(options?: {
               })
               .where(eq(bookings.id, b.id));
 
-            await tx
-              .update(payments)
-              .set({ status: 'failed', updatedAt: new Date() })
-              .where(eq(payments.bookingId, b.id));
+            if (alreadyPaid && payRow) {
+              await tx.insert(refunds).values({
+                paymentId: payRow.id,
+                bookingId: b.id,
+                amountPaise: payRow.amountPaise,
+                commissionReversedPaise: b.adminCommissionPaise || 0,
+                reason: 'Driver cancelled ride — 100% Cashfree refund eligible',
+                status: 'pending',
+                isDemo: b.isDemo,
+              });
+            } else {
+              await tx
+                .update(payments)
+                .set({ status: 'failed', updatedAt: new Date() })
+                .where(eq(payments.bookingId, b.id));
+            }
           }
+        }
+
+        if (status === 'completed' || status === 'cancelled') {
+          await tx
+            .update(rideLiveLocations)
+            .set({ isActive: false })
+            .where(eq(rideLiveLocations.rideId, rideId));
+          await tx
+            .update(tripShareLinks)
+            .set({ isActive: false })
+            .where(eq(tripShareLinks.rideId, rideId));
         }
 
         return { ride: saved, wallet: walletAfter, payoutIdsToRelease };
@@ -4492,6 +4897,7 @@ export async function createExpressApp(options?: {
             vehicleType: vehicles.vehicleType,
             registrationNumber: vehicles.registrationNumber,
             color: vehicles.color,
+            verificationStatus: vehicles.verificationStatus,
           },
         })
         .from(bookings)
@@ -4502,8 +4908,18 @@ export async function createExpressApp(options?: {
         .where(eq(bookings.passengerProfileId, ctx.passengerProfileId!))
         .orderBy(desc(bookings.createdAt));
 
-      const payRows = await db.select().from(payments);
+      const bookingIds = rows.map((r) => r.booking.id);
+      const payRows =
+        bookingIds.length > 0
+          ? await db.select().from(payments).where(inArray(payments.bookingId, bookingIds))
+          : [];
       const payMap = new Map(payRows.map((p) => [p.bookingId, p]));
+
+      const refundRows =
+        bookingIds.length > 0
+          ? await db.select().from(refunds).where(inArray(refunds.bookingId, bookingIds))
+          : [];
+      const refundMap = new Map(refundRows.map((rf) => [rf.bookingId, rf]));
 
       const enriched = rows.map((r) => {
         const isAccepted =
@@ -4513,16 +4929,22 @@ export async function createExpressApp(options?: {
           ride: {
             ...r.ride,
             driverName: r.driverUser.fullName,
+            driverProfileId: r.ride.driverProfileId,
             driverAvatar: r.driverUser.avatarUrl,
             driverPhone: isAccepted ? r.driverUser.phone : 'Shared when driver accepts',
             vehicle: {
               makeModel: r.vehicle.makeModel,
               vehicleType: r.vehicle.vehicleType,
               color: r.vehicle.color,
-              registrationNumber: isAccepted ? r.vehicle.registrationNumber : 'Verified Plate',
+              registrationNumber: isAccepted
+                ? r.vehicle.registrationNumber
+                : r.vehicle.verificationStatus === 'verified'
+                ? 'Verified Plate (Hidden)'
+                : 'Plate Pending Acceptance',
             },
           },
           payment: payMap.get(r.booking.id) || null,
+          refund: refundMap.get(r.booking.id) || null,
         };
       });
 
@@ -4655,12 +5077,48 @@ export async function createExpressApp(options?: {
           throw new Error('CANNOT_CANCEL');
         }
 
-        // Cancelled rides/bookings NEVER generate commission
+        const [payRow] = await tx
+          .select()
+          .from(payments)
+          .where(eq(payments.bookingId, bookingId));
+        const alreadyPaid =
+          booking.paymentStatus === 'cashfree_paid' || payRow?.status === 'cashfree_paid';
+
+        // Policy-based refund calculation:
+        // Driver/Admin cancel or >= 2h before departure -> 100% refund; < 2h before departure -> 75% refund
+        let refundRow: typeof refunds.$inferSelect | null = null;
+        if (alreadyPaid && payRow) {
+          const hoursUntilDeparture = ride
+            ? (new Date(ride.departureTime).getTime() - Date.now()) / 3600000
+            : 24;
+          const fullRefund = isAdmin || isDriverOwner || hoursUntilDeparture >= 2;
+          const refundPct = fullRefund ? 100 : 75;
+          const refundAmountPaise = Math.max(
+            100,
+            Math.round((payRow.amountPaise * refundPct) / 100)
+          );
+
+          const [createdRefund] = await tx
+            .insert(refunds)
+            .values({
+              paymentId: payRow.id,
+              bookingId: booking.id,
+              amountPaise: refundAmountPaise,
+              commissionReversedPaise: booking.adminCommissionPaise || 0,
+              reason: `${reason?.trim() || 'Booking cancelled'} (${refundPct}% cancellation policy)`,
+              status: 'pending',
+              isDemo: booking.isDemo,
+            })
+            .returning();
+          refundRow = createdRefund;
+        }
+
+        // Cancelled bookings generate ZERO commission
         const [saved] = await tx
           .update(bookings)
           .set({
             bookingStatus: 'cancelled',
-            paymentStatus: 'failed',
+            paymentStatus: alreadyPaid ? 'refund_pending' : 'failed',
             adminCommissionPaise: 0,
             cancellationReason: reason?.trim() || 'Cancelled by user (₹0 commission)',
             cancelledBy: isAdmin ? 'admin' : isDriverOwner ? 'driver' : 'passenger',
@@ -4679,12 +5137,14 @@ export async function createExpressApp(options?: {
             .where(eq(rides.id, ride.id));
         }
 
-        await tx
-          .update(payments)
-          .set({ status: 'failed', updatedAt: new Date() })
-          .where(eq(payments.bookingId, bookingId));
+        if (!alreadyPaid) {
+          await tx
+            .update(payments)
+            .set({ status: 'failed', updatedAt: new Date() })
+            .where(eq(payments.bookingId, bookingId));
+        }
 
-        return { booking: saved, refund: null };
+        return { booking: saved, refund: refundRow };
       });
 
       await writeAuditLog({
@@ -4694,12 +5154,19 @@ export async function createExpressApp(options?: {
         action: 'BOOKING_CANCELLED',
         entityType: 'bookings',
         entityId: bookingId,
-        details: { reason: reason || 'Cancelled', commissionGenerated: 0 },
+        details: {
+          reason: reason || 'Cancelled',
+          commissionGenerated: 0,
+          refundQueued: Boolean(result.refund),
+          refundPaise: result.refund?.amountPaise ?? 0,
+        },
       });
 
       void sendBookingLifecycleEmails({
         bookingId,
-        riderTitle: 'Booking Cancelled (₹0 Commission)',
+        riderTitle: result.refund
+          ? 'Booking Cancelled — Refund Queued'
+          : 'Booking Cancelled (₹0 Commission)',
         driverTitle: 'Rider Booking Cancelled',
       });
 
@@ -4711,6 +5178,401 @@ export async function createExpressApp(options?: {
       if (msg === 'CANNOT_CANCEL') return res.status(400).json({ error: 'Booking cannot be cancelled in its current state.' });
       console.error('Cancel booking error:', err);
       res.status(500).json({ error: 'Failed to cancel booking' });
+    }
+  });
+
+  // =========================================================================
+  // LIVE GPS TRACKING, TRIP SHARE LINKS & EMERGENCY SOS / USER REPORTING
+  // =========================================================================
+
+  app.post('/api/rides/:id/live-location', requireAuth, rateLimit(120, 60000), async (req: AuthRequest, res) => {
+    try {
+      const ctx = req.authUser!;
+      const rideId = req.params.id;
+      const { lat, lng, heading, speedKmh, accuracyMeters, isActive } = req.body as {
+        lat?: number;
+        lng?: number;
+        heading?: number;
+        speedKmh?: number;
+        accuracyMeters?: number;
+        isActive?: boolean;
+      };
+
+      const [ride] = await db.select().from(rides).where(eq(rides.id, rideId));
+      if (!ride) return res.status(404).json({ error: 'Ride not found.' });
+      if (!ctx.driverProfileId || ride.driverProfileId !== ctx.driverProfileId) {
+        return res.status(403).json({ error: 'Only the assigned driver can broadcast GPS for this trip.' });
+      }
+      if (ride.status !== 'active' && isActive !== false) {
+        return res.status(400).json({ error: 'Live GPS broadcasting is only allowed during an active trip.' });
+      }
+      if (typeof lat !== 'number' || typeof lng !== 'number' || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+        return res.status(400).json({ error: 'Valid GPS latitude and longitude are required.' });
+      }
+
+      const [saved] = await db
+        .insert(rideLiveLocations)
+        .values({
+          rideId: ride.id,
+          driverProfileId: ctx.driverProfileId,
+          lat,
+          lng,
+          heading: typeof heading === 'number' ? heading : null,
+          speedKmh: typeof speedKmh === 'number' ? speedKmh : null,
+          accuracyMeters: typeof accuracyMeters === 'number' ? accuracyMeters : null,
+          isActive: isActive !== false,
+          recordedAt: new Date(),
+        })
+        .onConflictDoUpdate({
+          target: rideLiveLocations.rideId,
+          set: {
+            lat,
+            lng,
+            heading: typeof heading === 'number' ? heading : null,
+            speedKmh: typeof speedKmh === 'number' ? speedKmh : null,
+            accuracyMeters: typeof accuracyMeters === 'number' ? accuracyMeters : null,
+            isActive: isActive !== false,
+            recordedAt: new Date(),
+          },
+        })
+        .returning();
+
+      res.json({ location: saved });
+    } catch (err) {
+      console.error('Live location update failed:', err);
+      res.status(500).json({ error: 'Failed to update live trip GPS location' });
+    }
+  });
+
+  app.get('/api/rides/:id/live-location', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const ctx = req.authUser!;
+      const rideId = req.params.id;
+      const [ride] = await db.select().from(rides).where(eq(rides.id, rideId));
+      if (!ride) return res.status(404).json({ error: 'Ride not found.' });
+
+      const isAdmin = Boolean(req.adminUser) || ctx.roles.includes('super_admin');
+      const isDriverOwner = Boolean(ctx.driverProfileId && ride.driverProfileId === ctx.driverProfileId);
+      let isParticipant = false;
+      if (ctx.passengerProfileId) {
+        const [bookingRow] = await db
+          .select({ id: bookings.id })
+          .from(bookings)
+          .where(
+            and(
+              eq(bookings.rideId, rideId),
+              eq(bookings.passengerProfileId, ctx.passengerProfileId),
+              inArray(bookings.bookingStatus, ['accepted', 'confirmed', 'completed'])
+            )
+          )
+          .limit(1);
+        isParticipant = Boolean(bookingRow);
+      }
+
+      if (!isAdmin && !isDriverOwner && !isParticipant) {
+        return res.status(403).json({ error: 'Only confirmed ride participants can view live GPS location.' });
+      }
+
+      const [loc] = await db
+        .select()
+        .from(rideLiveLocations)
+        .where(eq(rideLiveLocations.rideId, rideId))
+        .limit(1);
+
+      res.json({
+        rideStatus: ride.status,
+        origin: { lat: ride.originLat, lng: ride.originLng, label: ride.originCity },
+        destination: { lat: ride.destinationLat, lng: ride.destinationLng, label: ride.destinationCity },
+        location: loc || null,
+      });
+    } catch (err) {
+      console.error('Fetch live location error:', err);
+      res.status(500).json({ error: 'Failed to load live trip location' });
+    }
+  });
+
+  app.post('/api/trips/share', requireAuth, rateLimit(20, 60000), async (req: AuthRequest, res) => {
+    try {
+      const ctx = req.authUser!;
+      const { rideId, bookingId, recipientName, recipientPhone } = req.body as {
+        rideId?: string;
+        bookingId?: string;
+        recipientName?: string;
+        recipientPhone?: string;
+      };
+
+      if (!rideId) return res.status(400).json({ error: 'Ride ID is required.' });
+      const [ride] = await db.select().from(rides).where(eq(rides.id, rideId));
+      if (!ride) return res.status(404).json({ error: 'Ride not found.' });
+
+      const isDriverOwner = Boolean(ctx.driverProfileId && ride.driverProfileId === ctx.driverProfileId);
+      let validBookingId: string | null = null;
+      if (ctx.passengerProfileId) {
+        const [paxBooking] = await db
+          .select({ id: bookings.id })
+          .from(bookings)
+          .where(
+            and(
+              eq(bookings.rideId, rideId),
+              eq(bookings.passengerProfileId, ctx.passengerProfileId),
+              bookingId ? eq(bookings.id, bookingId) : sql`true`
+            )
+          )
+          .limit(1);
+        if (paxBooking) validBookingId = paxBooking.id;
+      }
+
+      if (!isDriverOwner && !validBookingId) {
+        return res.status(403).json({ error: 'You can only share trips you are driving or booked on.' });
+      }
+
+      const shareToken = crypto.randomBytes(18).toString('base64url');
+      const expiresAt = new Date(
+        Math.max(Date.now(), new Date(ride.estimatedArrivalTime).getTime()) + 12 * 3600000
+      );
+
+      const [link] = await db
+        .insert(tripShareLinks)
+        .values({
+          shareToken,
+          rideId: ride.id,
+          bookingId: validBookingId,
+          createdByProfileId: ctx.profileId,
+          recipientName: (recipientName || '').trim().slice(0, 80),
+          recipientPhone: (recipientPhone || '').trim().slice(0, 24),
+          isActive: true,
+          expiresAt,
+        })
+        .returning();
+
+      res.status(201).json({
+        shareLink: link,
+        shareUrl: `${req.protocol}://${req.get('host')}/?track=${encodeURIComponent(shareToken)}`,
+      });
+    } catch (err) {
+      console.error('Create trip share link error:', err);
+      res.status(500).json({ error: 'Failed to create live trip share link' });
+    }
+  });
+
+  app.get('/api/trips/live/:token', async (req, res) => {
+    try {
+      const token = String(req.params.token || '').trim();
+      if (!token || token.length < 10) {
+        return res.status(404).json({ error: 'Invalid live trip link.' });
+      }
+      const [link] = await db
+        .select()
+        .from(tripShareLinks)
+        .where(eq(tripShareLinks.shareToken, token))
+        .limit(1);
+
+      if (!link || !link.isActive || new Date(link.expiresAt).getTime() < Date.now()) {
+        return res.status(404).json({ error: 'This live trip share link has expired or been revoked.' });
+      }
+
+      const [rideRow] = await db
+        .select({
+          ride: rides,
+          driverName: profiles.fullName,
+          driverLicenseStatus: driverProfiles.licenseStatus,
+          vehicleModel: vehicles.makeModel,
+          vehicleType: vehicles.vehicleType,
+          vehicleColor: vehicles.color,
+          vehiclePlate: vehicles.registrationNumber,
+        })
+        .from(rides)
+        .innerJoin(driverProfiles, eq(rides.driverProfileId, driverProfiles.id))
+        .innerJoin(profiles, eq(driverProfiles.profileId, profiles.id))
+        .innerJoin(vehicles, eq(rides.vehicleId, vehicles.id))
+        .where(eq(rides.id, link.rideId))
+        .limit(1);
+
+      if (!rideRow) {
+        return res.status(404).json({ error: 'Trip no longer exists.' });
+      }
+
+      const [liveLoc] = await db
+        .select()
+        .from(rideLiveLocations)
+        .where(eq(rideLiveLocations.rideId, link.rideId))
+        .limit(1);
+
+      const [creator] = await db
+        .select({ fullName: profiles.fullName })
+        .from(profiles)
+        .where(eq(profiles.id, link.createdByProfileId))
+        .limit(1);
+
+      res.json({
+        sharedByFirstName: (creator?.fullName || 'Traveller').split(' ')[0],
+        ride: {
+          id: rideRow.ride.id,
+          originCity: rideRow.ride.originCity,
+          destinationCity: rideRow.ride.destinationCity,
+          originLat: rideRow.ride.originLat,
+          originLng: rideRow.ride.originLng,
+          destinationLat: rideRow.ride.destinationLat,
+          destinationLng: rideRow.ride.destinationLng,
+          departureTime: rideRow.ride.departureTime,
+          estimatedArrivalTime: rideRow.ride.estimatedArrivalTime,
+          status: rideRow.ride.status,
+          driverFirstName: rideRow.driverName.split(' ')[0],
+          driverVerified: rideRow.driverLicenseStatus === 'verified',
+          vehicleLabel: `${rideRow.vehicleModel} (${rideRow.vehicleColor})`,
+          vehiclePlateMasked: rideRow.vehiclePlate
+            ? `${rideRow.vehiclePlate.slice(0, 5)}••••${rideRow.vehiclePlate.slice(-2)}`
+            : 'Registered Vehicle',
+        },
+        liveLocation: liveLoc && liveLoc.isActive ? liveLoc : null,
+      });
+    } catch (err) {
+      console.error('Public live trip lookup error:', err);
+      res.status(500).json({ error: 'Failed to load shared live trip.' });
+    }
+  });
+
+  app.post('/api/safety/sos', requireAuth, rateLimit(10, 60000), async (req: AuthRequest, res) => {
+    try {
+      const ctx = req.authUser!;
+      const { rideId, bookingId, lat, lng, locationLabel, notes, reporterRole } = req.body as {
+        rideId?: string;
+        bookingId?: string;
+        lat?: number;
+        lng?: number;
+        locationLabel?: string;
+        notes?: string;
+        reporterRole?: string;
+      };
+
+      const [alert] = await db
+        .insert(sosAlerts)
+        .values({
+          rideId: rideId || null,
+          bookingId: bookingId || null,
+          triggeredByProfileId: ctx.profileId,
+          reporterRole: reporterRole === 'driver' ? 'driver' : 'passenger',
+          lat: typeof lat === 'number' ? lat : null,
+          lng: typeof lng === 'number' ? lng : null,
+          locationLabel: (locationLabel || '').trim().slice(0, 200),
+          notes: (notes || 'Emergency SOS triggered by RideMitra user').trim().slice(0, 500),
+          status: 'active',
+        })
+        .returning();
+
+      const adminRows = await db
+        .select({ id: profiles.id, email: profiles.email })
+        .from(profiles)
+        .where(
+          and(
+            eq(profiles.accountStatus, 'active'),
+            or(eq(profiles.role, 'super_admin'), eq(profiles.role, 'admin'))
+          )
+        );
+
+      for (const adm of adminRows) {
+        await db.insert(notifications).values({
+          profileId: adm.id,
+          title: `EMERGENCY SOS ALERT from ${ctx.fullName}`,
+          body: `${ctx.fullName} (${ctx.phone || ctx.email}) triggered SOS${
+            locationLabel ? ` near ${locationLabel}` : ''
+          }. Open Admin Console > Support & SOS immediately.`,
+          category: 'safety',
+          link: '/admin',
+        });
+      }
+
+      if (getMailConfigStatus().configured && adminRows[0]?.email) {
+        void sendTransactionalEmail({
+          to: OFFICIAL_ADMIN_EMAIL,
+          subject: `[URGENT SOS] RideMitra Emergency Alert by ${ctx.fullName}`,
+          text: `Emergency SOS Alert\nUser: ${ctx.fullName}\nEmail: ${ctx.email}\nPhone: ${
+            ctx.phone || 'N/A'
+          }\nRide ID: ${rideId || 'N/A'}\nLocation: ${locationLabel || 'N/A'} (${
+            lat ?? 'N/A'
+          }, ${lng ?? 'N/A'})\nNotes: ${alert.notes}`,
+          html: `<p><strong>URGENT RideMitra SOS Alert</strong></p><p>User: ${ctx.fullName} (${ctx.email}, ${
+            ctx.phone || 'N/A'
+          })</p><p>Ride ID: ${rideId || 'N/A'}</p><p>GPS: ${lat ?? 'N/A'}, ${lng ?? 'N/A'} ${
+            locationLabel || ''
+          }</p><p>Notes: ${alert.notes}</p>`,
+        }).catch(() => {});
+      }
+
+      await writeAuditLog({
+        actorProfileId: ctx.profileId,
+        actorEmail: ctx.email,
+        actorRole: alert.reporterRole,
+        action: 'EMERGENCY_SOS_TRIGGERED',
+        entityType: 'sos_alerts',
+        entityId: alert.id,
+        details: { rideId, bookingId, lat, lng, locationLabel },
+      });
+
+      res.status(201).json({ alert });
+    } catch (err) {
+      console.error('Trigger SOS error:', err);
+      res.status(500).json({ error: 'Failed to trigger Emergency SOS alert.' });
+    }
+  });
+
+  app.get('/api/safety/sos/my', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const rows = await db
+        .select()
+        .from(sosAlerts)
+        .where(eq(sosAlerts.triggeredByProfileId, req.authUser!.profileId))
+        .orderBy(desc(sosAlerts.createdAt))
+        .limit(20);
+      res.json({ alerts: rows });
+    } catch (err) {
+      console.error('Load my SOS error:', err);
+      res.status(500).json({ error: 'Failed to load SOS history' });
+    }
+  });
+
+  app.post('/api/safety/report-user', requireAuth, rateLimit(10, 60000), async (req: AuthRequest, res) => {
+    try {
+      const ctx = req.authUser!;
+      const { reportedProfileId, rideId, bookingId, reason, details } = req.body as {
+        reportedProfileId?: string;
+        rideId?: string;
+        bookingId?: string;
+        reason?: string;
+        details?: string;
+      };
+      if (!reason || reason.trim().length < 3 || !details || details.trim().length < 5) {
+        return res.status(400).json({ error: 'Reason and incident details are required.' });
+      }
+      const [ticket] = await db
+        .insert(supportTickets)
+        .values({
+          profileId: ctx.profileId,
+          rideId: rideId || null,
+          bookingId: bookingId || null,
+          reportedProfileId: reportedProfileId || null,
+          category: 'suspicious_user',
+          subject: `Safety Report: ${reason.trim().slice(0, 100)}`,
+          description: details.trim().slice(0, 1000),
+          priority: 'high',
+          status: 'open',
+        })
+        .returning();
+
+      await writeAuditLog({
+        actorProfileId: ctx.profileId,
+        actorEmail: ctx.email,
+        actorRole: ctx.roles.join(','),
+        action: 'SUSPICIOUS_USER_REPORTED',
+        entityType: 'support_tickets',
+        entityId: ticket.id,
+        details: { reportedProfileId, rideId, bookingId },
+      });
+
+      res.status(201).json({ ticket });
+    } catch (err) {
+      console.error('Report suspicious user error:', err);
+      res.status(500).json({ error: 'Failed to submit safety report.' });
     }
   });
 
@@ -4733,6 +5595,17 @@ export async function createExpressApp(options?: {
       const [booking] = await db.select().from(bookings).where(eq(bookings.id, bookingId));
       if (!booking || booking.passengerProfileId !== ctx.passengerProfileId) {
         return res.status(403).json({ error: 'You can only review your own completed trips.' });
+      }
+      if (booking.bookingStatus !== 'completed') {
+        return res.status(400).json({ error: 'You can rate and review a driver only after the trip is completed.' });
+      }
+      const [existingReview] = await db
+        .select({ id: reviews.id })
+        .from(reviews)
+        .where(eq(reviews.bookingId, bookingId))
+        .limit(1);
+      if (existingReview) {
+        return res.status(409).json({ error: 'You have already submitted a review for this booking.' });
       }
 
       const [ride] = await db.select().from(rides).where(eq(rides.id, booking.rideId));
@@ -4968,6 +5841,12 @@ export async function createExpressApp(options?: {
         };
       });
 
+      const [activeSosRows, pendingRefundRows, pendingDocRows] = await Promise.all([
+        db.select().from(sosAlerts).where(inArray(sosAlerts.status, ['active', 'acknowledged'])),
+        db.select().from(refunds).where(eq(refunds.status, 'pending')),
+        db.select().from(vehicleDocuments).where(eq(vehicleDocuments.verificationStatus, 'pending')),
+      ]);
+
       res.json({
         scope,
         stats: {
@@ -4985,6 +5864,9 @@ export async function createExpressApp(options?: {
           collectedCommissionPaise,
           pendingCommissionPaise,
           openSupportTickets: allTickets.filter((t) => t.status === 'open').length,
+          activeSosCount: activeSosRows.length,
+          pendingRefundsCount: pendingRefundRows.length,
+          pendingDocsCount: pendingDocRows.length,
           liveCommissionPaise,
           demoCommissionPaise,
         },
@@ -6364,6 +7246,114 @@ export async function createExpressApp(options?: {
     } catch (err) {
       console.error('Driver verification failed:', err);
       res.status(500).json({ error: 'Failed to update driver verification' });
+    }
+  });
+
+  app.get('/api/admin/verifications', requireAuth, requireRole('super_admin'), async (_req, res) => {
+    try {
+      const docs = await db
+        .select({
+          doc: vehicleDocuments,
+          vehicle: vehicles,
+          driverProfile: driverProfiles,
+          driverUser: {
+            id: profiles.id,
+            fullName: profiles.fullName,
+            email: profiles.email,
+            phone: profiles.phone,
+            city: profiles.city,
+          },
+        })
+        .from(vehicleDocuments)
+        .innerJoin(vehicles, eq(vehicleDocuments.vehicleId, vehicles.id))
+        .innerJoin(driverProfiles, eq(vehicles.driverProfileId, driverProfiles.id))
+        .innerJoin(profiles, eq(driverProfiles.profileId, profiles.id))
+        .orderBy(desc(vehicleDocuments.createdAt));
+
+      res.json({
+        documents: docs.map((r) => ({
+          ...r.doc,
+          vehicleModel: r.vehicle.makeModel,
+          registrationNumber: r.vehicle.registrationNumber,
+          vehicleVerificationStatus: r.vehicle.verificationStatus,
+          vehiclePhotoUrl: r.vehicle.photoUrl,
+          driverProfileId: r.driverProfile.id,
+          licenseStatus: r.driverProfile.licenseStatus,
+          driverName: r.driverUser.fullName,
+          driverEmail: r.driverUser.email,
+          driverPhone: r.driverUser.phone,
+          driverCity: r.driverUser.city,
+        })),
+      });
+    } catch (err) {
+      console.error('Admin load verifications failed:', err);
+      res.status(500).json({ error: 'Failed to load verification requests' });
+    }
+  });
+
+  app.patch('/api/admin/vehicle-documents/:id/verify', requireAuth, requireRole('super_admin'), async (req: AuthRequest, res) => {
+    try {
+      const docId = req.params.id;
+      const { status } = req.body as { status?: 'verified' | 'rejected' | 'pending' };
+      if (!status || !['verified', 'rejected', 'pending'].includes(status)) {
+        return res.status(400).json({ error: 'Invalid verification status.' });
+      }
+
+      const [updatedDoc] = await db
+        .update(vehicleDocuments)
+        .set({
+          verificationStatus: status,
+          reviewedBy: req.authUser!.profileId,
+          reviewedAt: new Date(),
+        })
+        .where(eq(vehicleDocuments.id, docId))
+        .returning();
+
+      if (!updatedDoc) return res.status(404).json({ error: 'Document not found.' });
+
+      const [veh] = await db.select().from(vehicles).where(eq(vehicles.id, updatedDoc.vehicleId));
+      if (veh) {
+        if (updatedDoc.docType === 'rc_book') {
+          await db
+            .update(vehicles)
+            .set({ verificationStatus: status, updatedAt: new Date() })
+            .where(eq(vehicles.id, veh.id));
+        }
+        if (updatedDoc.docType === 'driving_license') {
+          await db
+            .update(driverProfiles)
+            .set({ licenseStatus: status, updatedAt: new Date() })
+            .where(eq(driverProfiles.id, veh.driverProfileId));
+        }
+        const [drv] = await db
+          .select()
+          .from(driverProfiles)
+          .where(eq(driverProfiles.id, veh.driverProfileId));
+        if (drv) {
+          await db.insert(notifications).values({
+            profileId: drv.profileId,
+            title: `Document Verification: ${updatedDoc.docType.replace('_', ' ').toUpperCase()}`,
+            body: `Your ${updatedDoc.docType.replace('_', ' ')} (${updatedDoc.docNumber}) status is now ${status}.`,
+            category: 'safety',
+            link: '/driver',
+          });
+        }
+      }
+
+      await writeAuditLog({
+        actorProfileId: req.authUser!.profileId,
+        actorEmail: req.authUser!.email,
+        actorRole: req.adminUser?.role || 'super_admin',
+        action: `DOCUMENT_VERIFICATION_${status.toUpperCase()}`,
+        entityType: 'vehicle_documents',
+        entityId: docId,
+        details: { docType: updatedDoc.docType, status },
+      });
+
+      res.json({ document: updatedDoc });
+    } catch (err) {
+      console.error('Verify vehicle document failed:', err);
+      res.status(500).json({ error: 'Failed to update document verification' });
     }
   });
 
@@ -7944,6 +8934,230 @@ export async function createExpressApp(options?: {
     } catch (err) {
       console.error('Delete support ticket failed:', err);
       res.status(500).json({ error: 'Failed to delete support ticket' });
+    }
+  });
+
+  app.get('/api/admin/sos', requireAuth, requireRole('super_admin'), async (_req, res) => {
+    try {
+      const rows = await db
+        .select({
+          alert: sosAlerts,
+          reporterName: profiles.fullName,
+          reporterEmail: profiles.email,
+          reporterPhone: profiles.phone,
+        })
+        .from(sosAlerts)
+        .innerJoin(profiles, eq(sosAlerts.triggeredByProfileId, profiles.id))
+        .orderBy(desc(sosAlerts.createdAt));
+
+      const rideIds = rows.map((r) => r.alert.rideId).filter((id): id is string => Boolean(id));
+      const rideRows =
+        rideIds.length > 0 ? await db.select().from(rides).where(inArray(rides.id, rideIds)) : [];
+      const rideMap = new Map(rideRows.map((r) => [r.id, r]));
+
+      res.json({
+        alerts: rows.map((r) => {
+          const ride = r.alert.rideId ? rideMap.get(r.alert.rideId) : undefined;
+          return {
+            ...r.alert,
+            reporterName: r.reporterName,
+            reporterEmail: r.reporterEmail,
+            reporterPhone: r.reporterPhone || '',
+            originCity: ride?.originCity || '',
+            destinationCity: ride?.destinationCity || '',
+            routeLabel: ride ? `${ride.originCity} → ${ride.destinationCity}` : 'General Trip',
+          };
+        }),
+      });
+    } catch (err) {
+      console.error('Admin SOS alerts fetch failed:', err);
+      res.status(500).json({ error: 'Failed to load SOS alerts' });
+    }
+  });
+
+  app.patch('/api/admin/sos/:id', requireAuth, requireRole('super_admin'), async (req: AuthRequest, res) => {
+    try {
+      const { status, adminNotes } = req.body as {
+        status?: 'active' | 'acknowledged' | 'resolved';
+        adminNotes?: string;
+      };
+      if (status && !['active', 'acknowledged', 'resolved'].includes(status)) {
+        return res.status(400).json({ error: 'Invalid SOS status.' });
+      }
+      const [existing] = await db.select().from(sosAlerts).where(eq(sosAlerts.id, req.params.id));
+      if (!existing) return res.status(404).json({ error: 'SOS alert not found.' });
+
+      const nextStatus = status || existing.status;
+      const [updated] = await db
+        .update(sosAlerts)
+        .set({
+          status: nextStatus,
+          adminNotes: typeof adminNotes === 'string' ? adminNotes.trim() : existing.adminNotes,
+          acknowledgedBy: req.authUser!.profileId,
+          resolvedAt: nextStatus === 'resolved' ? new Date() : existing.resolvedAt,
+          updatedAt: new Date(),
+        })
+        .where(eq(sosAlerts.id, req.params.id))
+        .returning();
+
+      await writeAuditLog({
+        actorProfileId: req.authUser!.profileId,
+        actorEmail: req.authUser!.email,
+        actorRole: req.adminUser?.role || 'super_admin',
+        action: `SOS_ALERT_${nextStatus.toUpperCase()}`,
+        entityType: 'sos_alerts',
+        entityId: updated.id,
+        details: { status: nextStatus },
+      });
+
+      res.json({ alert: updated });
+    } catch (err) {
+      console.error('Update SOS alert failed:', err);
+      res.status(500).json({ error: 'Failed to update SOS alert' });
+    }
+  });
+
+  app.get('/api/admin/refunds', requireAuth, requireRole('super_admin'), async (_req, res) => {
+    try {
+      const rows = await db
+        .select({
+          refund: refunds,
+          paymentRef: payments.paymentRef,
+          totalPayablePaise: bookings.totalPayablePaise,
+          rideId: bookings.rideId,
+          passengerProfileId: bookings.passengerProfileId,
+        })
+        .from(refunds)
+        .innerJoin(payments, eq(refunds.paymentId, payments.id))
+        .innerJoin(bookings, eq(refunds.bookingId, bookings.id))
+        .orderBy(desc(refunds.createdAt));
+
+      const paxIds = Array.from(new Set(rows.map((r) => r.passengerProfileId)));
+      const rideIds = Array.from(new Set(rows.map((r) => r.rideId)));
+      const paxRows =
+        paxIds.length > 0
+          ? await db
+              .select({
+                passengerProfileId: passengerProfiles.id,
+                fullName: profiles.fullName,
+                email: profiles.email,
+              })
+              .from(passengerProfiles)
+              .innerJoin(profiles, eq(passengerProfiles.profileId, profiles.id))
+              .where(inArray(passengerProfiles.id, paxIds))
+          : [];
+      const paxMap = new Map(paxRows.map((p) => [p.passengerProfileId, p]));
+      const rideRows =
+        rideIds.length > 0 ? await db.select().from(rides).where(inArray(rides.id, rideIds)) : [];
+      const rideMap = new Map(rideRows.map((r) => [r.id, r]));
+
+      res.json({
+        refunds: rows.map((r) => {
+          const pax = paxMap.get(r.passengerProfileId);
+          const ride = rideMap.get(r.rideId);
+          return {
+            ...r.refund,
+            paymentRef: r.paymentRef,
+            totalPayablePaise: r.totalPayablePaise,
+            passengerName: pax?.fullName || 'Passenger',
+            passengerEmail: pax?.email || '',
+            originCity: ride?.originCity || '',
+            destinationCity: ride?.destinationCity || '',
+            refundMethod: r.refund.refundReference?.startsWith('RM_MAN') ? 'manual' : 'cashfree',
+            routeLabel: ride ? `${ride.originCity} → ${ride.destinationCity}` : 'Trip',
+          };
+        }),
+      });
+    } catch (err) {
+      console.error('Load refunds error:', err);
+      res.status(500).json({ error: 'Failed to load refunds' });
+    }
+  });
+
+  app.post('/api/admin/refunds/:id/process', requireAuth, requireRole('super_admin'), async (req: AuthRequest, res) => {
+    try {
+      const refundId = req.params.id;
+      const { action, method } = req.body as { action?: 'cashfree' | 'manual'; method?: 'cashfree' | 'manual' };
+      const chosenMode = action || method || 'cashfree';
+      const [rf] = await db.select().from(refunds).where(eq(refunds.id, refundId));
+      if (!rf) return res.status(404).json({ error: 'Refund record not found.' });
+      if (rf.status === 'processed') {
+        return res.status(400).json({ error: 'Refund has already been processed.' });
+      }
+
+      const [payRow] = await db.select().from(payments).where(eq(payments.id, rf.paymentId));
+      const [bookingRow] = await db.select().from(bookings).where(eq(bookings.id, rf.bookingId));
+
+      let refundRef =
+        chosenMode === 'manual'
+          ? `RM_MAN_${Date.now().toString(36).toUpperCase()}`
+          : `RM_RF_${Date.now().toString(36).toUpperCase()}`;
+      let nextStatus: 'processed' | 'failed' = 'processed';
+      let gatewayMsg = 'Refund marked processed by administrator.';
+
+      if (chosenMode !== 'manual' && payRow?.paymentRef) {
+        const cfRes = await initiateCashfreeRefund({
+          orderId: payRow.paymentRef,
+          refundId: `RMREF_${rf.id.replace(/-/g, '').slice(0, 20)}`,
+          refundAmountPaise: rf.amountPaise,
+          refundNote: rf.reason,
+        });
+        if (!cfRes.ok) {
+          return res.status(502).json({
+            error: cfRes.message || 'Cashfree PG refund request failed.',
+            gatewayResponse: cfRes,
+          });
+        }
+        refundRef = cfRes.refundReference || cfRes.cfRefundId || refundRef;
+        gatewayMsg = cfRes.message;
+      }
+
+      const [updatedRefund] = await db
+        .update(refunds)
+        .set({
+          status: nextStatus,
+          refundReference: refundRef,
+          processedBy: req.authUser!.profileId,
+          updatedAt: new Date(),
+        })
+        .where(eq(refunds.id, refundId))
+        .returning();
+
+      if (payRow) {
+        await db
+          .update(payments)
+          .set({ status: 'refunded', updatedAt: new Date() })
+          .where(eq(payments.id, payRow.id));
+      }
+      if (bookingRow) {
+        await db
+          .update(bookings)
+          .set({ paymentStatus: 'refunded', updatedAt: new Date() })
+          .where(eq(bookings.id, bookingRow.id));
+        await db
+          .update(tripCommissions)
+          .set({
+            status: 'reversed',
+            reversedPaise: rf.commissionReversedPaise,
+            updatedAt: new Date(),
+          })
+          .where(eq(tripCommissions.bookingId, bookingRow.id));
+      }
+
+      await writeAuditLog({
+        actorProfileId: req.authUser!.profileId,
+        actorEmail: req.authUser!.email,
+        actorRole: req.adminUser?.role || 'super_admin',
+        action: 'REFUND_PROCESSED',
+        entityType: 'refunds',
+        entityId: updatedRefund.id,
+        details: { refundRef, amountPaise: rf.amountPaise, method: action || 'cashfree' },
+      });
+
+      res.json({ refund: updatedRefund, message: gatewayMsg });
+    } catch (err) {
+      console.error('Process refund error:', err);
+      res.status(500).json({ error: 'Failed to process refund' });
     }
   });
 

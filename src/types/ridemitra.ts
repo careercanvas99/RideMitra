@@ -109,6 +109,8 @@ export interface RideListing {
   instantBook: boolean;
   instructions: string;
   status: 'scheduled' | 'active' | 'completed' | 'cancelled';
+  recurrenceGroupId?: string | null;
+  recurrenceRule?: string;
   commissionOverrideType: string | null;
   commissionOverrideValue: number | null;
   isDemo: boolean;
@@ -121,6 +123,7 @@ export interface RideListing {
     bio?: string;
     licenseVerified: boolean;
     mobileVerified: boolean;
+    emailVerified?: boolean;
     ratingAvg: number;
     ratingCount: number;
     totalTrips: number;
@@ -253,6 +256,58 @@ export interface TripwisePaymentsResponse {
   trips: TripwisePaymentGroup[];
 }
 
+export interface SosAlertItem {
+  id: string;
+  rideId: string | null;
+  bookingId: string | null;
+  triggeredByProfileId: string;
+  reporterName?: string;
+  reporterEmail?: string;
+  reporterPhone?: string;
+  reporterRole: string;
+  lat: number | null;
+  lng: number | null;
+  locationLabel: string;
+  notes: string;
+  status: 'active' | 'acknowledged' | 'resolved';
+  adminNotes: string;
+  resolvedAt?: string | null;
+  createdAt: string;
+  originCity?: string;
+  destinationCity?: string;
+  routeLabel?: string;
+}
+
+export interface RefundItem {
+  id: string;
+  paymentId: string;
+  bookingId: string;
+  amountPaise: number;
+  commissionReversedPaise: number;
+  reason: string;
+  refundReference: string;
+  status: 'pending' | 'processed' | 'failed';
+  createdAt: string;
+  updatedAt: string;
+  passengerName?: string;
+  passengerEmail?: string;
+  originCity?: string;
+  destinationCity?: string;
+  totalPayablePaise?: number;
+  refundMethod?: string;
+  routeLabel?: string;
+  paymentRef?: string;
+}
+
+export interface LiveLocationPoint {
+  lat: number;
+  lng: number;
+  heading?: number | null;
+  speedKmh?: number | null;
+  recordedAt: string;
+  isActive: boolean;
+}
+
 export type AppPage =
   | 'home'
   | 'find'
@@ -261,6 +316,7 @@ export type AppPage =
   | 'driver'
   | 'admin'
   | 'dashboard'
+  | 'live-trip'
   | 'forgot-password'
   | 'reset-password'
   | 'how-it-works'
@@ -272,3 +328,4 @@ export type AppPage =
   | 'terms'
   | 'privacy'
   | 'refund-policy';
+

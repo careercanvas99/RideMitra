@@ -703,3 +703,85 @@ export function createCashfreeDigitalReceiptSvg(params: {
   </svg>`;
   return `data:image/svg+xml;base64,${Buffer.from(svg, 'utf8').toString('base64')}`;
 }
+
+export async function initiateCashfreeRefund(params: {
+  orderId: string;
+  refundId: string;
+  refundAmountPaise: number;
+  refundNote?: string;
+}): Promise<{
+  ok: boolean;
+  cfRefundId: string;
+  refundStatus: string;
+  refundReference: string;
+  message: string;
+}> {
+  const cfg = await getCashfreeCredentials();
+  if (!cfg.configured) {
+    return {
+      ok: false,
+      cfRefundId: '',
+      refundStatus: 'NOT_CONFIGURED',
+      refundReference: '',
+      message: 'Cashfree Payment Gateway credentials are not configured.',
+    };
+  }
+
+  const amountInr = Number((Math.max(100, params.refundAmountPaise) / 100).toFixed(2));
+  try {
+    const res = await fetch(
+      `${cfg.baseUrl}/orders/${encodeURIComponent(params.orderId)}/refunds`,
+      {
+        method: 'POST',
+        headers: {
+          'x-client-id': cfg.appId,
+          'x-client-secret': cfg.secretKey,
+          'x-api-version': cfg.apiVersion,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({
+          refund_amount: amountInr,
+          refund_id: params.refundId.slice(0, 40),
+          refund_note: (params.refundNote || 'RideMitra Booking Cancellation Refund').slice(0, 120),
+          refund_speed: 'STANDARD',
+        }),
+      }
+    );
+
+    const data = (await res.json().catch(() => ({}))) as {
+      cf_refund_id?: string | number;
+      refund_id?: string;
+      refund_status?: string;
+      refund_arn?: string;
+      message?: string;
+    };
+
+    if (!res.ok) {
+      return {
+        ok: false,
+        cfRefundId: '',
+        refundStatus: `HTTP_${res.status}`,
+        refundReference: '',
+        message: data.message || `Cashfree refund failed (HTTP ${res.status}).`,
+      };
+    }
+
+    return {
+      ok: true,
+      cfRefundId: String(data.cf_refund_id || ''),
+      refundStatus: String(data.refund_status || 'PENDING'),
+      refundReference: String(data.refund_arn || data.cf_refund_id || params.refundId),
+      message: data.message || 'Refund initiated via Cashfree PG.',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      cfRefundId: '',
+      refundStatus: 'NETWORK_ERROR',
+      refundReference: '',
+      message: err instanceof Error ? err.message : 'Network error initiating Cashfree refund.',
+    };
+  }
+}
+
