@@ -38,11 +38,11 @@ export function InfoPage({ page }: { page: AppPage; onNavigate?: (p: AppPage) =>
             },
             {
               step: '02. Reserve Seat & Unlock Driver Contact',
-              desc: 'Reserve your seat with zero upfront charge. As soon as the driver accepts your request, the driver mobile number unlocks. Full fare payment via Cashfree PG opens only once the trip starts.',
+              desc: 'Reserve your seat with zero upfront charge. As soon as the driver accepts your request, the driver mobile number unlocks. Full fare payment via Cashfree PG opens only once the driver marks the trip completed.',
             },
             {
               step: '03. Complete & Auto-Settle Bank Payout',
-              desc: 'Pay securely through Cashfree Payment Gateway after the trip starts. Upon trip completion, 10% platform commission per person is deducted and 90% net earnings are released to the driver bank account (or by End of Day).',
+              desc: 'Pay securely through Cashfree Payment Gateway after trip completion. Instant Realtime confirmation notifies the driver, 10% platform commission per person is reconciled, and 90% net earnings are released to the driver bank account (or by End of Day).',
             },
           ].map((s) => (
             <div key={s.step} className="bg-white rounded-2xl border border-slate-200 p-6 space-y-2">

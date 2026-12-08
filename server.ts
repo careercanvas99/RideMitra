@@ -26,6 +26,10 @@ import {
   rideStops,
   rides,
   rideLiveLocations,
+  ridePayments,
+  ridePaymentNotifications,
+  ridePaymentWebhookEvents,
+  ridePaymentAuditLogs,
   sosAlerts,
   supportTickets,
   teamRoles,
@@ -3496,7 +3500,7 @@ export async function createExpressApp(options?: {
         let walletAfter = null;
         const payoutIdsToRelease: string[] = [];
 
-        // Notify confirmed riders when trip starts so Cashfree full fare payment unlocks
+        // Notify confirmed riders when trip starts; payment unlocks ONLY after trip completion
         if (status === 'active' && currentRide.status !== 'active') {
           const rideBookings = await tx.select().from(bookings).where(eq(bookings.rideId, rideId));
           for (const b of rideBookings) {
@@ -3508,10 +3512,10 @@ export async function createExpressApp(options?: {
             if (paxProf && b.paymentStatus !== 'cashfree_paid') {
               await tx.insert(notifications).values({
                 profileId: paxProf.profileId,
-                title: 'Trip Started — Pay Full Fare via Cashfree',
-                body: `Your driver has started ${saved.originCity} → ${saved.destinationCity}. Open Passenger Hub to pay the full fare (₹${(
+                title: 'Trip Started — Pay After Trip Completion',
+                body: `Your driver has started ${saved.originCity} → ${saved.destinationCity}. Once your driver marks the trip as completed, the PAY NOW button will appear in Passenger Hub (₹${(
                   b.totalPayablePaise / 100
-                ).toFixed(0)}) via Cashfree PG.`,
+                ).toFixed(0)}).`,
                 category: 'payment',
                 link: '/passenger',
               });
@@ -3842,15 +3846,16 @@ export async function createExpressApp(options?: {
         });
       }
 
-      // Booking full fare payment initiation (STRICT RULE: rider CANNOT pay before the trip starts)
+      // Booking full fare payment initiation (STRICT RULE: rider CANNOT pay before the trip is marked completed)
       if (typeof body.bookingId !== 'string' || !body.bookingId.trim()) {
         return res.status(400).json({
           error:
-            'Rider cannot pay before the trip starts. Book your seat first and pay full fare once the driver accepts and starts the trip.',
+            'Rider cannot pay before trip completion. Book your seat first and pay once the driver completes the trip.',
         });
       }
 
       const txResult = await db.transaction(async (tx) => {
+        await tx.execute(sql`SELECT id FROM bookings WHERE id = ${body.bookingId!.trim()} FOR UPDATE`);
         const [existingBooking] = await tx
           .select()
           .from(bookings)
@@ -3868,11 +3873,19 @@ export async function createExpressApp(options?: {
           throw new Error('ALREADY_PAID');
         }
 
+        const [existingRidePayment] = await tx
+          .select()
+          .from(ridePayments)
+          .where(eq(ridePayments.bookingId, existingBooking.id));
+        if (existingRidePayment?.paymentStatus === 'successful') {
+          throw new Error('ALREADY_PAID');
+        }
+
         const [ride] = await tx.select().from(rides).where(eq(rides.id, existingBooking.rideId));
         if (!ride) throw new Error('RIDE_NOT_FOUND');
         if (ride.status === 'cancelled') throw new Error('RIDE_UNAVAILABLE');
-        if (ride.status === 'scheduled') {
-          throw new Error('TRIP_NOT_STARTED');
+        if (ride.status !== 'completed') {
+          throw new Error('TRIP_NOT_COMPLETED');
         }
 
         const orderId = `RM_CF_${Date.now().toString(36).toUpperCase()}_${crypto
@@ -3906,6 +3919,41 @@ export async function createExpressApp(options?: {
             collectedByDriver: false,
             verifiedServerSide: false,
             isDemo: false,
+          });
+        }
+
+        const [drvProf] = await tx
+          .select()
+          .from(driverProfiles)
+          .where(eq(driverProfiles.id, ride.driverProfileId));
+        const [drvUser] = drvProf
+          ? await tx.select().from(profiles).where(eq(profiles.id, drvProf.profileId))
+          : [undefined];
+        const driverAuthUid = drvUser?.uid || drvProf?.profileId || ctx.uid;
+        const exactAmountStr = (existingBooking.totalPayablePaise / 100).toFixed(2);
+
+        if (existingRidePayment) {
+          await tx
+            .update(ridePayments)
+            .set({
+              paymentStatus: 'processing',
+              paymentMethod: 'cashfree',
+              gatewayName: 'cashfree',
+              gatewayOrderId: orderId,
+              updatedAt: new Date(),
+            })
+            .where(eq(ridePayments.id, existingRidePayment.id));
+        } else {
+          await tx.insert(ridePayments).values({
+            bookingId: existingBooking.id,
+            passengerId: ctx.uid,
+            driverId: driverAuthUid,
+            amount: exactAmountStr,
+            currency: 'INR',
+            paymentMethod: 'cashfree',
+            paymentStatus: 'processing',
+            gatewayName: 'cashfree',
+            gatewayOrderId: orderId,
           });
         }
 
@@ -3970,14 +4018,14 @@ export async function createExpressApp(options?: {
           error: 'Driver must accept your booking request before you can proceed to payment.',
         });
       }
-      if (msg === 'TRIP_NOT_STARTED') {
+      if (msg === 'TRIP_NOT_COMPLETED' || msg === 'TRIP_NOT_STARTED') {
         return res.status(400).json({
           error:
-            'Rider cannot pay before the trip starts. Full Cashfree payment unlocks once the driver starts the trip.',
+            'Payment becomes available only after the driver marks the trip as completed. Passengers cannot pay before trip completion.',
         });
       }
       if (msg === 'ALREADY_PAID') {
-        return res.status(409).json({ error: 'This booking is already paid via Cashfree PG.' });
+        return res.status(409).json({ error: 'This booking is already paid successfully.' });
       }
       if (msg === 'RIDE_UNAVAILABLE') {
         return res.status(400).json({ error: 'This ride has been cancelled.' });
@@ -4139,7 +4187,11 @@ export async function createExpressApp(options?: {
         .select()
         .from(payments)
         .where(eq(payments.paymentRef, orderId.trim()));
-      const targetBookingId = bookingId || payRow?.bookingId;
+      const [rpByOrder] = await db
+        .select()
+        .from(ridePayments)
+        .where(eq(ridePayments.gatewayOrderId, orderId.trim()));
+      const targetBookingId = bookingId || payRow?.bookingId || rpByOrder?.bookingId;
       if (!targetBookingId) {
         return res.status(404).json({ error: 'Booking payment record not found.' });
       }
@@ -4152,6 +4204,22 @@ export async function createExpressApp(options?: {
         return res.status(403).json({ error: 'Not authorized to verify this booking payment.' });
       }
 
+      const [existingRidePayment] = await db
+        .select()
+        .from(ridePayments)
+        .where(eq(ridePayments.bookingId, existingBooking.id));
+      if (existingRidePayment?.paymentStatus === 'successful') {
+        return res.json({
+          verified: true,
+          alreadyVerified: true,
+          purpose: 'booking',
+          booking: existingBooking,
+          payment: payRow || null,
+          ridePayment: existingRidePayment,
+          cashfreeDetails: payRow?.rawPayload || {},
+        });
+      }
+
       const verifyRes = await verifyCashfreeOrder({
         orderId: orderId.trim(),
         txnToken,
@@ -4161,23 +4229,35 @@ export async function createExpressApp(options?: {
       });
 
       if (!verifyRes.verified) {
+        if (['FAILED', 'USER_DROPPED', 'VOID', 'EXPIRED', 'TERMINATED'].includes(verifyRes.details.respCode)) {
+          await db
+            .update(ridePayments)
+            .set({ paymentStatus: 'failed', updatedAt: new Date() })
+            .where(
+              and(
+                eq(ridePayments.bookingId, existingBooking.id),
+                sql`${ridePayments.paymentStatus} <> 'successful'`
+              )
+            );
+        }
         return res.status(402).json({
           verified: false,
           error: verifyRes.details.respMsg || 'Cashfree payment has not completed yet.',
           booking: existingBooking,
           payment: payRow || null,
+          ridePayment: existingRidePayment || null,
           cashfreeDetails: verifyRes.details,
         });
       }
 
       const txSaved = await db.transaction(async (tx) => {
+        await tx.execute(sql`SELECT id FROM bookings WHERE id = ${existingBooking.id} FOR UPDATE`);
         const [ride] = await tx.select().from(rides).where(eq(rides.id, existingBooking.rideId));
-        const nextBookingStatus =
-          ride?.status === 'completed'
-            ? 'completed'
-            : ['confirmed', 'completed'].includes(existingBooking.bookingStatus)
-            ? existingBooking.bookingStatus
-            : 'confirmed';
+        if (!ride || ride.status !== 'completed') {
+          throw new Error('TRIP_NOT_COMPLETED');
+        }
+
+        const nextBookingStatus = 'completed';
 
         const [updatedBooking] = await tx
           .update(bookings)
@@ -4209,76 +4289,99 @@ export async function createExpressApp(options?: {
           .where(eq(payments.bookingId, updatedBooking.id))
           .returning();
 
+        const [drv] = await tx
+          .select()
+          .from(driverProfiles)
+          .where(eq(driverProfiles.id, ride.driverProfileId));
+        const [drvUser] = drv
+          ? await tx.select().from(profiles).where(eq(profiles.id, drv.profileId))
+          : [undefined];
+        const driverAuthUid = drvUser?.uid || drv?.profileId || ctx.uid;
+
+        const [lockedRp] = await tx
+          .select()
+          .from(ridePayments)
+          .where(eq(ridePayments.bookingId, updatedBooking.id));
+
+        let savedRidePayment = lockedRp;
+        if (lockedRp) {
+          if (lockedRp.paymentStatus !== 'successful') {
+            const [updRp] = await tx
+              .update(ridePayments)
+              .set({
+                paymentStatus: 'successful',
+                paymentMethod: String(verifyRes.details.paymentMode || 'cashfree').toLowerCase(),
+                gatewayName: 'cashfree',
+                gatewayOrderId: verifyRes.details.orderId,
+                gatewayPaymentId: verifyRes.details.txnId,
+                gatewayTransactionId: verifyRes.details.bankTxnId || verifyRes.details.txnId,
+                paidAt: new Date(),
+                updatedAt: new Date(),
+              })
+              .where(eq(ridePayments.id, lockedRp.id))
+              .returning();
+            savedRidePayment = updRp;
+          }
+        } else {
+          const [insRp] = await tx
+            .insert(ridePayments)
+            .values({
+              bookingId: updatedBooking.id,
+              passengerId: ctx.uid,
+              driverId: driverAuthUid,
+              amount: (updatedBooking.totalPayablePaise / 100).toFixed(2),
+              currency: 'INR',
+              paymentMethod: String(verifyRes.details.paymentMode || 'cashfree').toLowerCase(),
+              paymentStatus: 'successful',
+              gatewayName: 'cashfree',
+              gatewayOrderId: verifyRes.details.orderId,
+              gatewayPaymentId: verifyRes.details.txnId,
+              gatewayTransactionId: verifyRes.details.bankTxnId || verifyRes.details.txnId,
+              paidAt: new Date(),
+            })
+            .returning();
+          savedRidePayment = insRp;
+        }
+
         let payoutIdToRelease: string | null = null;
-        if (ride) {
-          const [drv] = await tx
-            .select()
-            .from(driverProfiles)
-            .where(eq(driverProfiles.id, ride.driverProfileId));
-          if (drv) {
-            await tx.insert(notifications).values({
-              profileId: drv.profileId,
-              title: 'Full Trip Fare Paid via Cashfree',
-              body: `${ctx.fullName} paid ₹${(updatedBooking.totalPayablePaise / 100).toFixed(
-                0
-              )} via Cashfree PG (${verifyRes.details.paymentMode}) · Order ${verifyRes.details.orderId}.`,
-              category: 'payment',
-              link: '/driver',
-            });
-          }
-
+        if (drv) {
           await tx.insert(notifications).values({
-            profileId: ctx.profileId,
-            title: 'Full Fare Paid via Cashfree PG',
-            body: `Paid ₹${(updatedBooking.totalPayablePaise / 100).toFixed(0)} for ${ride.originCity} to ${
-              ride.destinationCity
-            }. Cashfree Payment ID: ${verifyRes.details.txnId}.`,
+            profileId: drv.profileId,
+            title: 'Payment Received Successfully!',
+            body: `₹${(updatedBooking.totalPayablePaise / 100).toFixed(0)} received from ${ctx.fullName} for booking #${updatedBooking.id
+              .slice(0, 8)
+              .toUpperCase()}.`,
             category: 'payment',
-            link: '/passenger',
+            link: '/driver',
           });
+        }
 
-          if (ride.status === 'completed') {
-            const [existingPayout] = await tx
-              .select()
-              .from(driverPayouts)
-              .where(eq(driverPayouts.bookingId, updatedBooking.id));
-            if (existingPayout) {
-              await tx
-                .update(driverPayouts)
-                .set({
-                  payoutStatus: 'ready_for_release',
-                  payoutDueAt: existingPayout.payoutDueAt || getEndOfIstDayDate(new Date()),
-                  upiOrBankRef: verifyRes.details.bankTxnId || verifyRes.details.txnId,
-                  failureReason: '',
-                  updatedAt: new Date(),
-                })
-                .where(eq(driverPayouts.id, existingPayout.id));
-              payoutIdToRelease = existingPayout.id;
-            } else {
-              const [createdPayout] = await tx
-                .insert(driverPayouts)
-                .values({
-                  driverProfileId: ride.driverProfileId,
-                  bookingId: updatedBooking.id,
-                  rideId: ride.id,
-                  grossPaise: updatedBooking.subtotalPaise,
-                  commissionDeductedPaise: updatedBooking.adminCommissionPaise,
-                  netPayoutPaise: updatedBooking.driverNetPaise,
-                  payoutStatus: 'ready_for_release',
-                  payoutDueAt: getEndOfIstDayDate(new Date()),
-                  payoutMethod: 'bank_transfer',
-                  beneficiaryName: drv?.bankAccountHolderName || '',
-                  bankAccountMasked: drv?.bankAccountNumber
-                    ? maskCredential(drv.bankAccountNumber, 2, 4)
-                    : '',
-                  bankIfscCode: drv?.bankIfscCode || '',
-                  upiOrBankRef: verifyRes.details.bankTxnId || verifyRes.details.txnId,
-                  isDemo: updatedBooking.isDemo,
-                })
-                .returning();
-              payoutIdToRelease = createdPayout?.id || null;
-            }
-          }
+        await tx.insert(notifications).values({
+          profileId: ctx.profileId,
+          title: 'Payment Successful',
+          body: `Paid ₹${(updatedBooking.totalPayablePaise / 100).toFixed(0)} for ${ride.originCity} to ${
+            ride.destinationCity
+          }. Transaction ID: ${verifyRes.details.txnId}.`,
+          category: 'payment',
+          link: '/passenger',
+        });
+
+        const [existingPayout] = await tx
+          .select()
+          .from(driverPayouts)
+          .where(eq(driverPayouts.bookingId, updatedBooking.id));
+        if (existingPayout) {
+          await tx
+            .update(driverPayouts)
+            .set({
+              payoutStatus: 'ready_for_release',
+              payoutDueAt: existingPayout.payoutDueAt || getEndOfIstDayDate(new Date()),
+              upiOrBankRef: verifyRes.details.bankTxnId || verifyRes.details.txnId,
+              failureReason: '',
+              updatedAt: new Date(),
+            })
+            .where(eq(driverPayouts.id, existingPayout.id));
+          payoutIdToRelease = existingPayout.id;
         }
 
         await writeAuditLog(
@@ -4292,13 +4395,21 @@ export async function createExpressApp(options?: {
             details: {
               bookingId: updatedBooking.id,
               rideId: updatedBooking.rideId,
+              ridePaymentId: savedRidePayment?.id,
+              receiptNumber: savedRidePayment?.receiptNumber,
               ...verifyRes.details,
             },
           },
           tx
         );
 
-        return { booking: updatedBooking, payment: updatedPayment, ride, payoutIdToRelease };
+        return {
+          booking: updatedBooking,
+          payment: updatedPayment,
+          ridePayment: savedRidePayment,
+          ride,
+          payoutIdToRelease,
+        };
       });
 
       if (txSaved.payoutIdToRelease) {
@@ -4310,8 +4421,8 @@ export async function createExpressApp(options?: {
 
       void sendBookingLifecycleEmails({
         bookingId: txSaved.booking.id,
-        riderTitle: 'Full Fare Paid via Cashfree PG',
-        driverTitle: 'Rider Completed Full Fare Payment via Cashfree PG',
+        riderTitle: 'Payment Successful — RideMitra Receipt',
+        driverTitle: 'Payment Received Successfully via Cashfree PG',
         paymentRef: verifyRes.details.orderId,
         txnId: verifyRes.details.txnId,
       });
@@ -4321,16 +4432,22 @@ export async function createExpressApp(options?: {
         purpose: 'booking',
         booking: txSaved.booking,
         payment: txSaved.payment,
+        ridePayment: txSaved.ridePayment,
         ride: txSaved.ride,
         cashfreeDetails: verifyRes.details,
       });
     } catch (err) {
+      if (err instanceof Error && err.message === 'TRIP_NOT_COMPLETED') {
+        return res.status(400).json({
+          error: 'Payment can only be verified after the trip is marked completed.',
+        });
+      }
       console.error('Cashfree verify error:', err);
       res.status(500).json({ error: 'Failed to verify Cashfree payment' });
     }
   });
 
-  app.post('/api/payments/cashfree/webhook', async (req, res) => {
+  const handleCashfreeWebhookRequest = async (req: express.Request, res: express.Response) => {
     try {
       const cfg = await getCashfreeCredentials();
       const rawBody = (req as express.Request & { rawBody?: string }).rawBody || JSON.stringify(req.body || {});
@@ -4350,6 +4467,7 @@ export async function createExpressApp(options?: {
       }
 
       const event = req.body as {
+        event_id?: string;
         type?: string;
         data?: {
           order?: { order_id?: string; order_amount?: number };
@@ -4357,6 +4475,7 @@ export async function createExpressApp(options?: {
             cf_payment_id?: string | number;
             payment_status?: string;
             payment_group?: string;
+            payment_amount?: number;
             bank_reference?: string;
             payment_message?: string;
             payment_time?: string;
@@ -4364,75 +4483,187 @@ export async function createExpressApp(options?: {
         };
       };
 
-      const orderId = event.data?.order?.order_id;
+      const orderId = String(event.data?.order?.order_id || '').trim();
+      const cfPaymentId = String(event.data?.payment?.cf_payment_id || '').trim();
+      const bankRef = String(event.data?.payment?.bank_reference || '').trim();
       const paymentStatus = String(event.data?.payment?.payment_status || '').toUpperCase();
-      if (!orderId || paymentStatus !== 'SUCCESS') {
+      const eventType = String(event.type || 'PAYMENT_WEBHOOK');
+      const paidAmountInr = Number(event.data?.payment?.payment_amount || event.data?.order?.order_amount || 0);
+      const gatewayEventId = String(
+        event.event_id ||
+          `${eventType}:${orderId || 'no_order'}:${cfPaymentId || 'no_pay'}:${paymentStatus || 'unknown'}`
+      );
+
+      // Idempotent deduplication check
+      const [existingEvt] = await db
+        .select()
+        .from(ridePaymentWebhookEvents)
+        .where(eq(ridePaymentWebhookEvents.gatewayEventId, gatewayEventId));
+      if (existingEvt && existingEvt.processingStatus === 'processed') {
+        return res.json({ ok: true, duplicate: true, eventId: gatewayEventId });
+      }
+
+      const [webhookEvt] = await db
+        .insert(ridePaymentWebhookEvents)
+        .values({
+          gatewayName: 'cashfree',
+          gatewayEventId,
+          gatewayPaymentId: cfPaymentId || null,
+          eventType,
+          processingStatus: 'received',
+          payload: event as unknown as Record<string, unknown>,
+        })
+        .onConflictDoNothing()
+        .returning();
+
+      const [payRow] = orderId
+        ? await db.select().from(payments).where(eq(payments.paymentRef, orderId))
+        : [undefined];
+      const [rpRow] = orderId
+        ? await db.select().from(ridePayments).where(eq(ridePayments.gatewayOrderId, orderId))
+        : [undefined];
+
+      const targetBookingId = rpRow?.bookingId || payRow?.bookingId;
+      if (!orderId || !targetBookingId) {
+        if (webhookEvt?.id) {
+          await db
+            .update(ridePaymentWebhookEvents)
+            .set({ processingStatus: 'ignored', processedAt: new Date() })
+            .where(eq(ridePaymentWebhookEvents.id, webhookEvt.id));
+        }
         return res.json({ ok: true, ignored: true });
       }
 
-      const [payRow] = await db.select().from(payments).where(eq(payments.paymentRef, orderId));
-      if (!payRow) return res.json({ ok: true, ignored: true });
+      if (['FAILED', 'USER_DROPPED', 'CANCELLED'].includes(paymentStatus)) {
+        await db
+          .update(ridePayments)
+          .set({ paymentStatus: 'failed', updatedAt: new Date() })
+          .where(
+            and(
+              eq(ridePayments.bookingId, targetBookingId),
+              sql`${ridePayments.paymentStatus} <> 'successful'`
+            )
+          );
+        if (webhookEvt?.id) {
+          await db
+            .update(ridePaymentWebhookEvents)
+            .set({ processingStatus: 'processed', processedAt: new Date() })
+            .where(eq(ridePaymentWebhookEvents.id, webhookEvt.id));
+        }
+        return res.json({ ok: true, status: 'failed' });
+      }
+
+      if (paymentStatus !== 'SUCCESS') {
+        if (webhookEvt?.id) {
+          await db
+            .update(ridePaymentWebhookEvents)
+            .set({ processingStatus: 'ignored', processedAt: new Date() })
+            .where(eq(ridePaymentWebhookEvents.id, webhookEvt.id));
+        }
+        return res.json({ ok: true, ignored: true });
+      }
 
       const payoutIdToRelease = await db.transaction(async (tx) => {
-        const [booking] = await tx.select().from(bookings).where(eq(bookings.id, payRow.bookingId));
+        await tx.execute(sql`SELECT id FROM bookings WHERE id = ${targetBookingId} FOR UPDATE`);
+        const [booking] = await tx.select().from(bookings).where(eq(bookings.id, targetBookingId));
         if (!booking) return null;
+
+        const expectedInr = Number((booking.totalPayablePaise / 100).toFixed(2));
+        if (paidAmountInr > 0 && paidAmountInr + 0.01 < expectedInr) {
+          throw new Error('WEBHOOK_AMOUNT_MISMATCH');
+        }
+
+        const [ride] = await tx.select().from(rides).where(eq(rides.id, booking.rideId));
+        if (!ride || ride.status !== 'completed') {
+          return null;
+        }
+
         await tx
           .update(bookings)
           .set({ paymentMethod: 'cashfree', paymentStatus: 'cashfree_paid', updatedAt: new Date() })
           .where(eq(bookings.id, booking.id));
 
-        await tx
-          .update(payments)
-          .set({
-            status: 'cashfree_paid',
-            utrReference: String(
-              event.data?.payment?.bank_reference || event.data?.payment?.cf_payment_id || ''
-            ),
-            verifiedServerSide: true,
-            rawPayload: {
-              orderId,
-              txnId: String(event.data?.payment?.cf_payment_id || ''),
-              bankTxnId: String(event.data?.payment?.bank_reference || ''),
-              paymentMode: String(event.data?.payment?.payment_group || 'UPI').toUpperCase(),
-              gatewayName: 'CASHFREE_WEBHOOK',
-              respCode: 'PAID',
-              respMsg: event.data?.payment?.payment_message || 'Verified via Cashfree Webhook',
-              txnDate: event.data?.payment?.payment_time || new Date().toISOString(),
-              mid: maskCredential(cfg.appId, 6, 4),
-              checksumVerified: true,
-              mode: cfg.environment,
-            },
-            updatedAt: new Date(),
-          })
-          .where(eq(payments.id, payRow.id));
+        if (payRow) {
+          await tx
+            .update(payments)
+            .set({
+              status: 'cashfree_paid',
+              utrReference: bankRef || cfPaymentId,
+              verifiedServerSide: true,
+              rawPayload: {
+                orderId,
+                txnId: cfPaymentId,
+                bankTxnId: bankRef,
+                paymentMode: String(event.data?.payment?.payment_group || 'UPI').toUpperCase(),
+                gatewayName: 'CASHFREE_WEBHOOK',
+                respCode: 'PAID',
+                respMsg: event.data?.payment?.payment_message || 'Verified via Cashfree Webhook',
+                txnDate: event.data?.payment?.payment_time || new Date().toISOString(),
+                mid: maskCredential(cfg.appId, 6, 4),
+                checksumVerified: true,
+                mode: cfg.environment,
+              },
+              updatedAt: new Date(),
+            })
+            .where(eq(payments.id, payRow.id));
+        }
 
-        const [ride] = await tx.select().from(rides).where(eq(rides.id, booking.rideId));
-        if (ride?.status === 'completed') {
-          const [existingPayout] = await tx
-            .select()
-            .from(driverPayouts)
-            .where(eq(driverPayouts.bookingId, booking.id));
-          if (existingPayout && !['released', 'paid'].includes(existingPayout.payoutStatus)) {
-            await tx
-              .update(driverPayouts)
-              .set({ payoutStatus: 'ready_for_release', updatedAt: new Date() })
-              .where(eq(driverPayouts.id, existingPayout.id));
-            return existingPayout.id;
-          }
+        const [existingRp] = await tx
+          .select()
+          .from(ridePayments)
+          .where(eq(ridePayments.bookingId, booking.id));
+
+        if (existingRp && existingRp.paymentStatus !== 'successful') {
+          await tx
+            .update(ridePayments)
+            .set({
+              paymentStatus: 'successful',
+              paymentMethod: String(event.data?.payment?.payment_group || 'cashfree').toLowerCase(),
+              gatewayOrderId: orderId,
+              gatewayPaymentId: cfPaymentId || orderId,
+              gatewayTransactionId: bankRef || cfPaymentId || orderId,
+              paidAt: event.data?.payment?.payment_time
+                ? new Date(event.data.payment.payment_time)
+                : new Date(),
+              updatedAt: new Date(),
+            })
+            .where(eq(ridePayments.id, existingRp.id));
+        }
+
+        const [existingPayout] = await tx
+          .select()
+          .from(driverPayouts)
+          .where(eq(driverPayouts.bookingId, booking.id));
+        if (existingPayout && !['released', 'paid'].includes(existingPayout.payoutStatus)) {
+          await tx
+            .update(driverPayouts)
+            .set({ payoutStatus: 'ready_for_release', updatedAt: new Date() })
+            .where(eq(driverPayouts.id, existingPayout.id));
+          return existingPayout.id;
         }
         return null;
       });
+
+      if (webhookEvt?.id) {
+        await db
+          .update(ridePaymentWebhookEvents)
+          .set({ processingStatus: 'processed', processedAt: new Date() })
+          .where(eq(ridePaymentWebhookEvents.id, webhookEvt.id));
+      }
 
       if (payoutIdToRelease) {
         await releaseDriverBankPayout(payoutIdToRelease);
       }
 
-      res.json({ ok: true });
+      res.json({ ok: true, eventId: gatewayEventId });
     } catch (err) {
       console.error('Cashfree webhook processing error:', err);
       res.status(500).json({ error: 'Webhook processing failed' });
     }
-  });
+  };
+
+  app.post('/api/payments/cashfree/webhook', handleCashfreeWebhookRequest);
+  app.post('/api/ride-payments/webhook', handleCashfreeWebhookRequest);
 
   app.post('/api/payments/cashfree/cancel', requireAuth, async (req: AuthRequest, res) => {
     try {
@@ -4449,12 +4680,239 @@ export async function createExpressApp(options?: {
           .update(payments)
           .set({ status: 'pending', updatedAt: new Date() })
           .where(eq(payments.bookingId, bookingId));
+
+        await tx
+          .update(ridePayments)
+          .set({ paymentStatus: 'pending', updatedAt: new Date() })
+          .where(
+            and(
+              eq(ridePayments.bookingId, bookingId),
+              eq(ridePayments.paymentStatus, 'processing')
+            )
+          );
       });
 
       res.json({ ok: true });
     } catch (err) {
       console.error('Cancel Cashfree checkout session error:', err);
       res.status(500).json({ error: 'Failed to update pending payment session' });
+    }
+  });
+
+  // Dedicated Post-Trip Ride Payments REST Endpoints (Mirrors Supabase Edge Functions)
+  app.get('/api/ride-payments/driver-history', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const ctx = req.authUser!;
+      const paymentRows = await db
+        .select()
+        .from(ridePayments)
+        .where(eq(ridePayments.driverId, ctx.uid))
+        .orderBy(desc(ridePayments.createdAt));
+
+      const bookingIds = paymentRows.map((p) => p.bookingId);
+      const bookingJoinRows =
+        bookingIds.length > 0
+          ? await db
+              .select({
+                booking: bookings,
+                ride: rides,
+                passenger: {
+                  fullName: profiles.fullName,
+                  avatarUrl: profiles.avatarUrl,
+                  city: profiles.city,
+                },
+              })
+              .from(bookings)
+              .innerJoin(rides, eq(bookings.rideId, rides.id))
+              .innerJoin(passengerProfiles, eq(bookings.passengerProfileId, passengerProfiles.id))
+              .innerJoin(profiles, eq(passengerProfiles.profileId, profiles.id))
+              .where(inArray(bookings.id, bookingIds))
+          : [];
+
+      const bookingMap = new Map(bookingJoinRows.map((r) => [r.booking.id, r]));
+      const notifs = await db
+        .select()
+        .from(ridePaymentNotifications)
+        .where(eq(ridePaymentNotifications.recipientId, ctx.uid))
+        .orderBy(desc(ridePaymentNotifications.createdAt))
+        .limit(30);
+
+      const items = paymentRows.map((p) => {
+        const bInfo = bookingMap.get(p.bookingId);
+        return {
+          ...p,
+          amountInr: Number(p.amount),
+          bookingShortId: p.bookingId.slice(0, 8).toUpperCase(),
+          passengerName: bInfo?.passenger.fullName || 'Passenger',
+          passengerAvatarUrl: bInfo?.passenger.avatarUrl || '',
+          passengerCity: bInfo?.passenger.city || '',
+          pickupStop: bInfo?.booking.pickupStop || bInfo?.ride.originCity || '',
+          dropoffStop: bInfo?.booking.dropoffStop || bInfo?.ride.destinationCity || '',
+          seatsBooked: bInfo?.booking.seatsBooked || 1,
+          tripOrigin: bInfo?.ride.originCity || '',
+          tripDestination: bInfo?.ride.destinationCity || '',
+          tripCompletedAt: bInfo?.ride.updatedAt || p.createdAt,
+        };
+      });
+
+      const totalReceivedInr = items
+        .filter((i) => i.paymentStatus === 'successful')
+        .reduce((s, i) => s + i.amountInr, 0);
+      const totalPendingInr = items
+        .filter((i) => ['pending', 'processing', 'failed'].includes(i.paymentStatus))
+        .reduce((s, i) => s + i.amountInr, 0);
+
+      res.json({
+        summary: {
+          totalTransactions: items.length,
+          successfulCount: items.filter((i) => i.paymentStatus === 'successful').length,
+          pendingCount: items.filter((i) => ['pending', 'processing', 'failed'].includes(i.paymentStatus)).length,
+          totalReceivedInr,
+          totalPendingInr,
+        },
+        payments: items,
+        notifications: notifs,
+      });
+    } catch (err) {
+      console.error('Driver payment history error:', err);
+      res.status(500).json({ error: 'Failed to load driver payment history' });
+    }
+  });
+
+  app.get('/api/ride-payments/passenger-history', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const ctx = req.authUser!;
+      const paymentRows = await db
+        .select()
+        .from(ridePayments)
+        .where(eq(ridePayments.passengerId, ctx.uid))
+        .orderBy(desc(ridePayments.createdAt));
+
+      const bookingIds = paymentRows.map((p) => p.bookingId);
+      const bookingJoinRows =
+        bookingIds.length > 0
+          ? await db
+              .select({
+                booking: bookings,
+                ride: rides,
+                vehicle: vehicles,
+                driver: {
+                  fullName: profiles.fullName,
+                  avatarUrl: profiles.avatarUrl,
+                },
+              })
+              .from(bookings)
+              .innerJoin(rides, eq(bookings.rideId, rides.id))
+              .innerJoin(vehicles, eq(rides.vehicleId, vehicles.id))
+              .innerJoin(driverProfiles, eq(rides.driverProfileId, driverProfiles.id))
+              .innerJoin(profiles, eq(driverProfiles.profileId, profiles.id))
+              .where(inArray(bookings.id, bookingIds))
+          : [];
+
+      const bookingMap = new Map(bookingJoinRows.map((r) => [r.booking.id, r]));
+      const notifs = await db
+        .select()
+        .from(ridePaymentNotifications)
+        .where(eq(ridePaymentNotifications.recipientId, ctx.uid))
+        .orderBy(desc(ridePaymentNotifications.createdAt))
+        .limit(30);
+
+      const items = paymentRows.map((p) => {
+        const bInfo = bookingMap.get(p.bookingId);
+        return {
+          ...p,
+          amountInr: Number(p.amount),
+          bookingShortId: p.bookingId.slice(0, 8).toUpperCase(),
+          driverName: bInfo?.driver.fullName || 'Driver',
+          driverAvatarUrl: bInfo?.driver.avatarUrl || '',
+          vehicleDetails: bInfo?.vehicle
+            ? `${bInfo.vehicle.makeModel} (${bInfo.vehicle.color} · ${bInfo.vehicle.registrationNumber})`
+            : 'Verified RideMitra Vehicle',
+          pickupStop: bInfo?.booking.pickupStop || bInfo?.ride.originCity || '',
+          dropoffStop: bInfo?.booking.dropoffStop || bInfo?.ride.destinationCity || '',
+          seatsBooked: bInfo?.booking.seatsBooked || 1,
+          tripOrigin: bInfo?.ride.originCity || '',
+          tripDestination: bInfo?.ride.destinationCity || '',
+          tripCompletedAt: bInfo?.ride.updatedAt || p.createdAt,
+        };
+      });
+
+      const totalPaidInr = items
+        .filter((i) => i.paymentStatus === 'successful')
+        .reduce((s, i) => s + i.amountInr, 0);
+      const totalDueInr = items
+        .filter((i) => ['pending', 'processing', 'failed'].includes(i.paymentStatus))
+        .reduce((s, i) => s + i.amountInr, 0);
+
+      res.json({
+        summary: {
+          totalTransactions: items.length,
+          successfulCount: items.filter((i) => i.paymentStatus === 'successful').length,
+          pendingCount: items.filter((i) => ['pending', 'processing', 'failed'].includes(i.paymentStatus)).length,
+          totalPaidInr,
+          totalDueInr,
+        },
+        payments: items,
+        notifications: notifs,
+      });
+    } catch (err) {
+      console.error('Passenger payment history error:', err);
+      res.status(500).json({ error: 'Failed to load passenger payment history' });
+    }
+  });
+
+  app.post('/api/ride-payments/notifications/read', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const ctx = req.authUser!;
+      const { notificationId } = req.body as { notificationId?: string };
+      if (notificationId) {
+        await db
+          .update(ridePaymentNotifications)
+          .set({ isRead: true })
+          .where(
+            and(
+              eq(ridePaymentNotifications.id, notificationId),
+              eq(ridePaymentNotifications.recipientId, ctx.uid)
+            )
+          );
+      } else {
+        await db
+          .update(ridePaymentNotifications)
+          .set({ isRead: true })
+          .where(eq(ridePaymentNotifications.recipientId, ctx.uid));
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Mark ride payment notifications read error:', err);
+      res.status(500).json({ error: 'Failed to mark notifications read' });
+    }
+  });
+
+  app.get('/api/ride-payments/:bookingId', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const ctx = req.authUser!;
+      const bookingId = req.params.bookingId;
+      const [rp] = await db
+        .select()
+        .from(ridePayments)
+        .where(eq(ridePayments.bookingId, bookingId));
+      if (!rp) return res.status(404).json({ error: 'Ride payment not found.' });
+
+      const isAdmin = ctx.roles.includes('super_admin');
+      if (rp.passengerId !== ctx.uid && rp.driverId !== ctx.uid && !isAdmin) {
+        return res.status(403).json({ error: 'Forbidden' });
+      }
+
+      const logs = await db
+        .select()
+        .from(ridePaymentAuditLogs)
+        .where(eq(ridePaymentAuditLogs.paymentId, rp.id))
+        .orderBy(desc(ridePaymentAuditLogs.createdAt));
+
+      res.json({ payment: rp, auditLogs: logs });
+    } catch (err) {
+      console.error('Get ride payment error:', err);
+      res.status(500).json({ error: 'Failed to load ride payment' });
     }
   });
 
@@ -4799,7 +5257,7 @@ export async function createExpressApp(options?: {
             verifiedServerSide: false,
             rawPayload: {
               orderId,
-              respMsg: 'Seat reserved · Pay via Cashfree after trip starts',
+              respMsg: 'Seat reserved · Pay via Cashfree after trip completion',
               txnAmountPaise: calc.commissionableAmountPaise,
             },
             isDemo: false,
@@ -4822,7 +5280,7 @@ export async function createExpressApp(options?: {
               : 'New Seat Booking Request',
             body: `${ctx.fullName} reserved ${requestedSeats} seat(s) on ${ride.originCity} → ${
               ride.destinationCity
-            } (₹${(calc.commissionableAmountPaise / 100).toFixed(0)} · Cashfree payment opens after trip starts).`,
+            } (₹${(calc.commissionableAmountPaise / 100).toFixed(0)} · Payable after trip completion).`,
             category: 'booking',
             link: '/driver',
           });
@@ -4834,8 +5292,8 @@ export async function createExpressApp(options?: {
           body: ride.instantBook
             ? `Your seat on ${ride.originCity} → ${ride.destinationCity} is confirmed. Driver: ${
                 drvUser?.fullName || 'Driver'
-              } (${drvUser?.phone || 'Phone shared in Passenger Hub'}). Full Cashfree payment unlocks once trip starts.`
-            : `Seat request sent for ${ride.originCity} → ${ride.destinationCity}. Driver mobile number will appear once accepted, and Cashfree payment opens after trip starts.`,
+              } (${drvUser?.phone || 'Phone shared in Passenger Hub'}). Payment unlocks once the trip is completed.`
+            : `Seat request sent for ${ride.originCity} → ${ride.destinationCity}. Driver mobile number will appear once accepted, and payment opens after trip completion.`,
           category: 'booking',
           link: '/passenger',
         });
@@ -4846,7 +5304,7 @@ export async function createExpressApp(options?: {
       void sendBookingLifecycleEmails({
         bookingId: txResult.booking.id,
         riderTitle: txResult.ride.instantBook
-          ? 'Seat Confirmed — Pay After Trip Starts'
+          ? 'Seat Confirmed — Pay After Trip Completion'
           : 'Seat Request Sent — Awaiting Driver Acceptance',
         driverTitle: txResult.ride.instantBook
           ? 'Instant Seat Confirmed'
@@ -4909,21 +5367,23 @@ export async function createExpressApp(options?: {
         .orderBy(desc(bookings.createdAt));
 
       const bookingIds = rows.map((r) => r.booking.id);
-      const payRows =
+      const [payRows, ridePayRows, refundRows] =
         bookingIds.length > 0
-          ? await db.select().from(payments).where(inArray(payments.bookingId, bookingIds))
-          : [];
-      const payMap = new Map(payRows.map((p) => [p.bookingId, p]));
+          ? await Promise.all([
+              db.select().from(payments).where(inArray(payments.bookingId, bookingIds)),
+              db.select().from(ridePayments).where(inArray(ridePayments.bookingId, bookingIds)),
+              db.select().from(refunds).where(inArray(refunds.bookingId, bookingIds)),
+            ])
+          : [[], [], []];
 
-      const refundRows =
-        bookingIds.length > 0
-          ? await db.select().from(refunds).where(inArray(refunds.bookingId, bookingIds))
-          : [];
+      const payMap = new Map(payRows.map((p) => [p.bookingId, p]));
+      const ridePayMap = new Map(ridePayRows.map((rp) => [rp.bookingId, rp]));
       const refundMap = new Map(refundRows.map((rf) => [rf.bookingId, rf]));
 
       const enriched = rows.map((r) => {
         const isAccepted =
           r.booking.bookingStatus === 'confirmed' || r.booking.bookingStatus === 'completed';
+        const rp = ridePayMap.get(r.booking.id) || null;
         return {
           ...r.booking,
           ride: {
@@ -4944,6 +5404,12 @@ export async function createExpressApp(options?: {
             },
           },
           payment: payMap.get(r.booking.id) || null,
+          ridePayment: rp
+            ? {
+                ...rp,
+                amountInr: Number(rp.amount),
+              }
+            : null,
           refund: refundMap.get(r.booking.id) || null,
         };
       });

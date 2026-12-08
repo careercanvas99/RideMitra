@@ -36,6 +36,7 @@ function AppShell({
     adminUser,
     loading,
     recoveryMode,
+    authFetch,
     showToast,
     toasts,
     dismissToast,
@@ -45,11 +46,15 @@ function AppShell({
     const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
     const pageParam = params.get('page') || '';
     const trackToken = params.get('track') || '';
+    const cfOrderId = params.get('cf_order_id') || '';
     const isRecovery =
       params.get('type') === 'recovery' || hashParams.get('type') === 'recovery';
 
     let startPage: AppPage = 'home';
     if (trackToken) startPage = 'live-trip';
+    else if (cfOrderId) {
+      startPage = cfOrderId.startsWith('RM_CF_COMM_') ? 'driver' : 'passenger';
+    }
     else if (isRecovery || pageParam === 'reset-password') startPage = 'reset-password';
     else if (pageParam === 'forgot-password') startPage = 'forgot-password';
     else if (pageParam === 'register') startPage = 'register';
@@ -60,7 +65,7 @@ function AppShell({
     else if (pageParam === 'offer') startPage = 'offer';
     else if (pageParam === 'admin') startPage = 'admin';
 
-    return { startPage, trackToken };
+    return { startPage, trackToken, cfOrderId };
   });
 
   const [currentPage, setCurrentPage] = useState<AppPage>(initialUrlState.startPage);
@@ -74,17 +79,47 @@ function AppShell({
 
   const isSuperAdmin = Array.isArray(roles) && roles.includes('super_admin');
   const hasAdminAccess = Boolean(adminUser) || (Boolean(profile) && isSuperAdmin);
+  const verifiedReturnOrderRef = React.useRef<string>('');
 
   useEffect(() => {
     if (loading) return;
     if (
       window.location.search.includes('page=') ||
       window.location.search.includes('code=') ||
-      window.location.search.includes('type=')
+      window.location.search.includes('type=') ||
+      window.location.search.includes('cf_order_id=')
     ) {
       window.history.replaceState({}, '', window.location.pathname);
     }
   }, [loading]);
+
+  useEffect(() => {
+    const orderId = initialUrlState.cfOrderId;
+    if (loading || !authUser || !orderId || verifiedReturnOrderRef.current === orderId) return;
+    verifiedReturnOrderRef.current = orderId;
+    const purpose = orderId.startsWith('RM_CF_COMM_') ? 'driver_commission' : 'booking';
+    authFetch('/api/payments/cashfree/verify', {
+      method: 'POST',
+      body: JSON.stringify({ purpose, orderId }),
+    })
+      .then(async (res) => {
+        const d = await res.json().catch(() => ({}));
+        if (res.ok && d.verified) {
+          showToast(
+            `Payment verified! Transaction ID: ${d.cashfreeDetails?.txnId || orderId}`,
+            'success'
+          );
+        } else {
+          showToast(
+            d.error || 'Cashfree payment is still pending. Please verify from your dashboard.',
+            'info'
+          );
+        }
+      })
+      .catch(() => {
+        showToast('Could not auto-verify Cashfree return order. Click Verify Payment Status in your dashboard.', 'error');
+      });
+  }, [authFetch, authUser, initialUrlState.cfOrderId, loading, showToast]);
 
   useEffect(() => {
     if (loading) return;

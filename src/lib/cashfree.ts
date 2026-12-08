@@ -49,6 +49,20 @@ export function maskCredential(val: string, startChars = 6, endChars = 4): strin
   return `${clean.slice(0, startChars)}****${clean.slice(-endChars)}`;
 }
 
+function isPlaceholderCredential(val: string): boolean {
+  const clean = String(val || '').trim();
+  if (!clean) return true;
+  if (/^<.*>$/.test(clean)) return true;
+  const upper = clean.toUpperCase();
+  return (
+    upper.includes('CASHFREE_APP_ID') ||
+    upper.includes('CASHFREE_SECRET_KEY') ||
+    upper.includes('YOUR_APP_ID') ||
+    upper.includes('YOUR_SECRET_KEY') ||
+    upper === 'PLACEHOLDER'
+  );
+}
+
 export async function getCashfreeCredentials(): Promise<CashfreeCredentials> {
   let dbAppId = '';
   let dbSecretKey = '';
@@ -64,8 +78,10 @@ export async function getCashfreeCredentials(): Promise<CashfreeCredentials> {
       .limit(1);
 
     if (rows[0]) {
-      dbAppId = String(rows[0].appId || '').trim();
-      dbSecretKey = String(rows[0].secretKey || '').trim();
+      const candidateAppId = String(rows[0].appId || '').trim();
+      const candidateSecretKey = String(rows[0].secretKey || '').trim();
+      dbAppId = isPlaceholderCredential(candidateAppId) ? '' : candidateAppId;
+      dbSecretKey = isPlaceholderCredential(candidateSecretKey) ? '' : candidateSecretKey;
       dbEnv = String(rows[0].environment || '').trim().toLowerCase();
       dbApiVersion = String(rows[0].apiVersion || '').trim();
       dbActive = rows[0].isActive !== false;
@@ -257,6 +273,18 @@ export async function initiateCashfreeOrder(params: {
   const safeReturnUrl = params.callbackUrl.startsWith('https://')
     ? params.callbackUrl
     : `https://ridemitra.live/?cf_order_id=${encodeURIComponent(params.orderId)}`;
+  let safeNotifyUrl: string | undefined;
+  try {
+    const parsedUrl = new URL(safeReturnUrl);
+    if (
+      parsedUrl.protocol === 'https:' &&
+      !['localhost', '127.0.0.1'].includes(parsedUrl.hostname)
+    ) {
+      safeNotifyUrl = `${parsedUrl.origin}/api/ride-payments/webhook`;
+    }
+  } catch {
+    // ignore URL parse error
+  }
 
   const payload = {
     order_id: params.orderId,
@@ -270,6 +298,7 @@ export async function initiateCashfreeOrder(params: {
     },
     order_meta: {
       return_url: safeReturnUrl,
+      ...(safeNotifyUrl ? { notify_url: safeNotifyUrl } : {}),
     },
     order_note:
       params.description ||
@@ -309,8 +338,9 @@ export async function initiateCashfreeOrder(params: {
   const cfOrderId = String(orderJson.cf_order_id || '');
   const paymentSessionId = String(orderJson.payment_session_id);
 
-  // Create a Cashfree Hosted Payment Link (`payments.cashfree.com/links/...`)
-  // so payments can complete even if the current preview domain is not whitelisted for embedded modal checkout.
+  // Try Cashfree Hosted Payment Link first (`payments.cashfree.com/links/...`),
+  // then fall back to resolving the official Cashfree Hosted Checkout session URL (`api.cashfree.com/checkout/?pt=...`)
+  // so payments work even if the current preview domain is not whitelisted for embedded modal checkout.
   let paymentLinkUrl = '';
   try {
     const expiryIso = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
@@ -367,7 +397,37 @@ export async function initiateCashfreeOrder(params: {
       paymentLinkUrl = String(linkJson.link_url);
     }
   } catch {
-    // Non-fatal: PG order session is already created
+    // Non-fatal: fall through to session checkout resolver
+  }
+
+  if (!paymentLinkUrl && paymentSessionId) {
+    try {
+      const formBody = new URLSearchParams({
+        payment_session_id: paymentSessionId,
+        platform: 'js-c-3.0.0',
+        checkForPayFast: 'false',
+      });
+      const relayRes = await fetch(`${cfg.baseUrl}/view/sessions/checkout`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: formBody.toString(),
+      });
+      if (relayRes.ok) {
+        const html = await relayRes.text();
+        const psid = html.match(/id="cf-psid"[^>]*value='([^']+)'/)?.[1];
+        const ptn = html.match(/id="cf-psid-n"[^>]*value='([^']+)'/)?.[1];
+        const linkBase = html.match(/id="cf-link-n"[^>]*value='([^']+)'/)?.[1];
+        const chxRoute = html.match(/id="cf-chx-route"[^>]*value='([^']*)'/)?.[1] ?? '/';
+        const track = html.match(/id="cf_chx_form_submit_track"[^>]*value='([^']+)'/)?.[1];
+        if (psid && ptn && linkBase) {
+          const qs = new URLSearchParams({ pt: psid, ptn });
+          if (track) qs.set('cf_chx_form_submit_track', track);
+          paymentLinkUrl = `${linkBase}${chxRoute}?${qs.toString()}`;
+        }
+      }
+    } catch {
+      // Non-fatal: embedded SDK session is still available
+    }
   }
 
   const txnToken = signCashfreeSessionToken(

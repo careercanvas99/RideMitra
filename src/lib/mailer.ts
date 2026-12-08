@@ -400,7 +400,7 @@ export function buildRiderTripDetailsEmailContent(params: {
     `Departure: ${depIst}`,
     `Est. Arrival: ${arrIst}`,
     `Seats Booked: ${params.seatsBooked}`,
-    `Total Amount: ${amount} (INR) — Pay via Cashfree only after trip starts`,
+    `Total Amount: ${amount} (INR) — Pay via Cashfree only after trip completion`,
     params.paymentRef ? `Cashfree Order ID: ${params.paymentRef}` : '',
     params.txnId ? `Cashfree Payment ID: ${params.txnId}` : '',
     `Driver: ${params.driverName}`,

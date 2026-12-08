@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  Bell,
   Building2,
   Check,
   CheckCircle2,
@@ -12,6 +13,7 @@ import {
   IndianRupee,
   Navigation,
   Play,
+  Receipt,
   Repeat,
   ShieldAlert,
   ShieldCheck,
@@ -27,10 +29,14 @@ import {
   DRIVER_WARNING_MESSAGE,
   formatINR,
 } from '../lib/commission';
+import { supabase } from '../lib/supabaseClient';
 import {
   AppPage,
   DriverAccountStatus,
   DriverPayoutItem,
+  RidePaymentHistorySummary,
+  RidePaymentItem,
+  RidePaymentNotificationItem,
   TripwisePaymentsResponse,
 } from '../types/ridemitra';
 import {
@@ -190,14 +196,29 @@ function formatPayoutStatusLabel(status: string): string {
 }
 
 export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) => void }) {
-  const { profile, authFetch, refreshProfile, showToast } = useAuth();
+  const { authUser, profile, authFetch, refreshProfile, showToast } = useAuth();
   const [data, setData] = useState<DriverDashboardData | null>(null);
   const [walletData, setWalletData] = useState<DriverWalletData | null>(null);
   const [tripwiseData, setTripwiseData] = useState<TripwisePaymentsResponse | null>(null);
+  const [driverRidePayments, setDriverRidePayments] = useState<RidePaymentItem[]>([]);
+  const [driverPaySummary, setDriverPaySummary] = useState<RidePaymentHistorySummary | null>(null);
+  const [paymentNotifications, setPaymentNotifications] = useState<RidePaymentNotificationItem[]>([]);
+  const [realtimeLive, setRealtimeLive] = useState(false);
+  const [livePaymentAlert, setLivePaymentAlert] = useState<{
+    title: string;
+    message: string;
+    amountInr?: number;
+    passengerName?: string;
+    transactionRef?: string;
+    paidAt?: string;
+    notificationId?: string;
+  } | null>(null);
   const [tripwiseSearch, setTripwiseSearch] = useState('');
   const [tripwiseStatusFilter, setTripwiseStatusFilter] = useState('all');
   const [loading, setLoading] = useState(true);
-  const [activeTab, setActiveTab] = useState<'wallet' | 'tripwise' | 'rides' | 'documents'>('wallet');
+  const [activeTab, setActiveTab] = useState<
+    'earnings' | 'wallet' | 'tripwise' | 'rides' | 'documents'
+  >('earnings');
   const [walletStatusFilter, setWalletStatusFilter] = useState<
     'all' | 'pending' | 'payment_verification' | 'paid' | 'reversed'
   >('all');
@@ -269,13 +290,14 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
         q: tripwiseSearch.trim(),
       }).toString();
 
-      const [dashRes, walletRes, twRes, bankRes, docsRes, recRes] = await Promise.all([
+      const [dashRes, walletRes, twRes, bankRes, docsRes, recRes, rpRes] = await Promise.all([
         authFetch('/api/driver/dashboard'),
         authFetch('/api/driver/wallet'),
         authFetch(`/api/payments/tripwise?${qs}`),
         authFetch('/api/driver/bank-account'),
         authFetch('/api/driver/documents'),
         authFetch('/api/driver/recurring-rides'),
+        authFetch('/api/ride-payments/driver-history'),
       ]);
       if (dashRes.ok) {
         const dashJson: DriverDashboardData = await dashRes.json();
@@ -317,6 +339,12 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
         const recJson = await recRes.json();
         setRecurringSeries(recJson.series || []);
       }
+      if (rpRes.ok) {
+        const rpJson = await rpRes.json();
+        setDriverRidePayments(rpJson.payments || []);
+        setDriverPaySummary(rpJson.summary || null);
+        setPaymentNotifications(rpJson.notifications || []);
+      }
     } catch (err) {
       console.error('Failed to load driver dashboard:', err);
     } finally {
@@ -327,6 +355,87 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
   useEffect(() => {
     loadDashboard();
   }, [loadDashboard]);
+
+  // Live Supabase Realtime listener for passenger post-trip payments & notifications
+  useEffect(() => {
+    const client = supabase;
+    const uid = authUser?.id || profile?.uid;
+    if (!client || !uid) return;
+
+    const channel = client
+      .channel(`driver-ride-payments-${uid}`)
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'ride_payments',
+          filter: `driver_id=eq.${uid}`,
+        },
+        (payload) => {
+          const nextRow = payload.new as
+            | {
+                payment_status?: string;
+                amount?: string | number;
+                gateway_transaction_id?: string | null;
+                gateway_payment_id?: string | null;
+                paid_at?: string | null;
+                booking_id?: string;
+              }
+            | undefined;
+          const prevRow = payload.old as { payment_status?: string } | undefined;
+          if (nextRow?.payment_status === 'successful' && prevRow?.payment_status !== 'successful') {
+            showToast(
+              `Payment Received Successfully! ₹${Number(nextRow.amount || 0).toLocaleString('en-IN')} confirmed.`,
+              'success'
+            );
+          }
+          loadDashboard();
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: 'INSERT',
+          schema: 'public',
+          table: 'ride_payment_notifications',
+          filter: `recipient_id=eq.${uid}`,
+        },
+        (payload) => {
+          const notif = payload.new as
+            | {
+                id?: string;
+                notification_type?: string;
+                notification_title?: string;
+                notification_message?: string;
+                title?: string;
+                message?: string;
+                created_at?: string;
+              }
+            | undefined;
+          const title = notif?.notification_title || notif?.title || 'Payment Received Successfully!';
+          const message = notif?.notification_message || notif?.message;
+          if (message) {
+            setLivePaymentAlert({
+              title,
+              message,
+              paidAt: notif?.created_at,
+              notificationId: notif?.id,
+            });
+            showToast(message, 'success');
+          }
+          loadDashboard();
+        }
+      )
+      .subscribe((status) => {
+        setRealtimeLive(status === 'SUBSCRIBED');
+      });
+
+    return () => {
+      setRealtimeLive(false);
+      client.removeChannel(channel);
+    };
+  }, [authUser?.id, loadDashboard, profile?.uid, showToast]);
 
   // Broadcast live GPS telemetry when driver enables Live GPS Broadcast on an active ride
   useEffect(() => {
@@ -496,6 +605,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
         orderId: d.orderId,
         cfOrderId: d.cfOrderId,
         paymentSessionId: d.paymentSessionId,
+        paymentLinkUrl: d.paymentLinkUrl,
         txnToken: d.txnToken,
         mid: d.mid,
         env: d.env,
@@ -547,10 +657,10 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
       }
       showToast(
         status === 'completed'
-          ? 'Trip completed! 10% commission recorded & 90% driver bank payouts queued/released.'
+          ? 'Trip completed! Passengers can now complete payment via Cashfree PG.'
           : status === 'cancelled'
           ? 'Ride cancelled cleanly with ₹0 commission.'
-          : 'Trip started! Riders can now pay full fare via Cashfree PG.',
+          : 'Trip started! Live GPS enabled — payment unlocks once trip is marked completed.',
         'success'
       );
       await Promise.all([loadDashboard(), refreshProfile()]);
@@ -759,6 +869,25 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
         <button
           type="button"
           role="tab"
+          aria-selected={activeTab === 'earnings'}
+          onClick={() => setActiveTab('earnings')}
+          className={`px-4 py-2 rounded-lg text-xs font-semibold whitespace-nowrap inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+            activeTab === 'earnings'
+              ? 'bg-white text-[#14213D] shadow-sm'
+              : 'text-slate-600 hover:text-[#14213D]'
+          }`}
+        >
+          <IndianRupee className="w-3.5 h-3.5 text-[#20A66A]" />
+          <span>Payments &amp; Earnings ({driverRidePayments.length})</span>
+          {paymentNotifications.filter((n) => !n.isRead).length > 0 && (
+            <span className="font-mono text-[11px] font-bold text-[#20A66A]">
+              · {paymentNotifications.filter((n) => !n.isRead).length} new
+            </span>
+          )}
+        </button>
+        <button
+          type="button"
+          role="tab"
           aria-selected={activeTab === 'wallet'}
           onClick={() => setActiveTab('wallet')}
           className={`px-4 py-2 rounded-lg text-xs font-semibold whitespace-nowrap inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
@@ -817,6 +946,79 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
           <span>Documents &amp; Reviews ({driverDocs.length})</span>
         </button>
       </div>
+
+      {/* Live Realtime Payment Received Notification Banner */}
+      {(() => {
+        const unreadNotif = paymentNotifications.find((n) => !n.isRead);
+        const latestSuccess = driverRidePayments.find((p) => p.paymentStatus === 'successful');
+        const activeBanner = livePaymentAlert
+          ? livePaymentAlert
+          : unreadNotif
+          ? {
+              title: unreadNotif.notificationTitle || unreadNotif.title || 'Payment Received Successfully!',
+              message: unreadNotif.notificationMessage || unreadNotif.message || '',
+              paidAt: unreadNotif.createdAt,
+              notificationId: unreadNotif.id,
+              amountInr: latestSuccess?.amountInr,
+              passengerName: latestSuccess?.passengerName,
+              transactionRef:
+                latestSuccess?.gatewayTransactionId ||
+                latestSuccess?.gatewayPaymentId ||
+                latestSuccess?.gatewayOrderId ||
+                undefined,
+            }
+          : null;
+        if (!activeBanner) return null;
+        return (
+          <div className="rounded-2xl border border-emerald-300 bg-emerald-50 p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="flex items-start gap-3">
+              <div className="w-9 h-9 rounded-full bg-[#20A66A] text-white flex items-center justify-center shrink-0">
+                <CheckCircle2 className="w-5 h-5" />
+              </div>
+              <div className="space-y-1">
+                <div className="text-sm font-extrabold text-[#0B7A53]">
+                  {activeBanner.title}
+                </div>
+                <p className="text-xs sm:text-sm font-medium text-[#14213D]">
+                  {activeBanner.message}
+                </p>
+                <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-600 tabular-nums">
+                  {activeBanner.passengerName && (
+                    <span>Passenger: {activeBanner.passengerName}</span>
+                  )}
+                  {activeBanner.transactionRef && (
+                    <span className="font-mono">Txn Ref: {activeBanner.transactionRef}</span>
+                  )}
+                  {activeBanner.paidAt && (
+                    <span>
+                      {new Date(activeBanner.paidAt).toLocaleString('en-IN', {
+                        dateStyle: 'medium',
+                        timeStyle: 'short',
+                      })}
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={async () => {
+                setLivePaymentAlert(null);
+                if (activeBanner.notificationId) {
+                  await authFetch('/api/ride-payments/notifications/read', {
+                    method: 'POST',
+                    body: JSON.stringify({ notificationId: activeBanner.notificationId }),
+                  });
+                  loadDashboard();
+                }
+              }}
+              className="px-3.5 py-2 rounded-xl border border-emerald-300 bg-white hover:bg-emerald-100 text-[#0B7A53] text-xs font-bold shrink-0 cursor-pointer"
+            >
+              Mark Read
+            </button>
+          </div>
+        );
+      })()}
 
       {/* Compliance & Restriction Alerts */}
       {accountStatus === 'temporarily_restricted' && (
@@ -881,6 +1083,241 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
               Pay {formatINR(pendingPaise)} via Cashfree PG
             </button>
           )}
+        </div>
+      )}
+
+      {/* TAB: PAYMENTS & EARNINGS (LIVE REALTIME POST-TRIP LEDGER) */}
+      {activeTab === 'earnings' && (
+        <div className="space-y-5">
+          {/* Summary Metrics */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="bg-white rounded-2xl border border-slate-200 p-4">
+              <div className="text-[11px] font-semibold text-slate-500">
+                Total Payments Received
+              </div>
+              <div className="text-2xl font-extrabold font-mono tabular-nums text-[#20A66A] mt-1">
+                ₹{Number(driverPaySummary?.totalReceivedInr || 0).toLocaleString('en-IN')}
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                {driverPaySummary?.successfulCount || 0} verified transaction(s)
+              </div>
+            </div>
+
+            <div className="bg-white rounded-2xl border border-slate-200 p-4">
+              <div className="text-[11px] font-semibold text-slate-500">
+                Pending Passenger Payments
+              </div>
+              <div className="text-2xl font-extrabold font-mono tabular-nums text-amber-700 mt-1">
+                ₹{Number(driverPaySummary?.totalPendingInr || 0).toLocaleString('en-IN')}
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                {driverPaySummary?.pendingCount || 0} completed trip(s) awaiting payment
+              </div>
+            </div>
+
+            <div className="bg-white rounded-2xl border border-slate-200 p-4">
+              <div className="text-[11px] font-semibold text-slate-500">
+                Completed Trip Records
+              </div>
+              <div className="text-2xl font-extrabold font-mono tabular-nums text-[#14213D] mt-1">
+                {driverPaySummary?.totalTransactions || driverRidePayments.length}
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                Auto-created upon trip completion
+              </div>
+            </div>
+
+            <div className="bg-white rounded-2xl border border-slate-200 p-4">
+              <div className="text-[11px] font-semibold text-slate-500">
+                Live Payment Stream
+              </div>
+              <div className="text-sm font-bold text-[#14213D] mt-1.5 flex items-center gap-1.5">
+                <CheckCircle2
+                  className={`w-4 h-4 ${realtimeLive ? 'text-[#20A66A]' : 'text-slate-400'}`}
+                />
+                <span>{realtimeLive ? 'Supabase Realtime Active' : 'Syncing Updates'}</span>
+              </div>
+              <div className="text-[11px] text-slate-500 mt-1">
+                Only Cashfree-verified payments mark successful
+              </div>
+            </div>
+          </div>
+
+          {/* Driver Payments Table */}
+          <section className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Receipt className="w-4 h-4 text-[#20A66A]" />
+                <h2 className="text-base font-bold text-[#14213D]">
+                  Passenger Payments After Trip Completion ({driverRidePayments.length})
+                </h2>
+              </div>
+              {paymentNotifications.some((n) => !n.isRead) && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await authFetch('/api/ride-payments/notifications/read', {
+                      method: 'POST',
+                      body: JSON.stringify({}),
+                    });
+                    setLivePaymentAlert(null);
+                    loadDashboard();
+                  }}
+                  className="text-xs font-semibold text-[#20A66A] hover:underline cursor-pointer"
+                >
+                  Mark all notifications read
+                </button>
+              )}
+            </div>
+
+            {driverRidePayments.length === 0 ? (
+              <div className="rounded-xl border border-slate-200 bg-[#F8FAFC] p-6 text-center space-y-1.5">
+                <p className="text-sm font-semibold text-[#14213D]">
+                  No completed trip payment records yet
+                </p>
+                <p className="text-xs text-slate-500">
+                  Start your ride and click <strong>Mark Completed</strong> once passengers arrive. Payable entries appear here automatically and update live when passengers pay via Cashfree.
+                </p>
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs text-left">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-slate-500">
+                      <th className="py-2.5 pr-4">Passenger &amp; Booking ID</th>
+                      <th className="py-2.5 pr-4">Completed Trip Details</th>
+                      <th className="py-2.5 pr-4 text-right">Payable Amount</th>
+                      <th className="py-2.5 pr-4">Payment Status</th>
+                      <th className="py-2.5 pr-4">Received Date &amp; Time</th>
+                      <th className="py-2.5">Transaction Reference &amp; Receipt</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {driverRidePayments.map((rp) => {
+                      const isPaid = rp.paymentStatus === 'successful';
+                      const shortBookingId = rp.bookingShortId || rp.bookingId.slice(0, 8).toUpperCase();
+                      const txnRef =
+                        rp.gatewayTransactionId || rp.gatewayPaymentId || rp.gatewayOrderId || '—';
+                      return (
+                        <tr key={rp.id}>
+                          <td className="py-3 pr-4">
+                            <div className="flex items-center gap-2.5">
+                              {rp.passengerAvatarUrl ? (
+                                <img
+                                  src={rp.passengerAvatarUrl}
+                                  alt={rp.passengerName || 'Passenger'}
+                                  className="w-8 h-8 rounded-full object-cover border border-slate-200 shrink-0"
+                                />
+                              ) : (
+                                <div className="w-8 h-8 rounded-full bg-[#14213D] text-white text-[11px] font-bold flex items-center justify-center shrink-0">
+                                  {(rp.passengerName || 'P').slice(0, 2).toUpperCase()}
+                                </div>
+                              )}
+                              <div>
+                                <div className="font-bold text-[#14213D]">
+                                  {rp.passengerName || 'Passenger'}
+                                </div>
+                                <div className="text-[11px] font-mono text-slate-500">
+                                  Booking #{shortBookingId}
+                                </div>
+                              </div>
+                            </div>
+                          </td>
+                          <td className="py-3 pr-4">
+                            <div className="font-semibold text-[#14213D]">
+                              {rp.tripOrigin || rp.pickupStop} → {rp.tripDestination || rp.dropoffStop}
+                            </div>
+                            <div className="text-[11px] text-slate-500 tabular-nums">
+                              {rp.seatsBooked || 1} seat(s) · {rp.pickupStop} → {rp.dropoffStop}
+                              {rp.tripCompletedAt
+                                ? ` · Completed ${new Date(rp.tripCompletedAt).toLocaleString('en-IN', {
+                                    dateStyle: 'short',
+                                    timeStyle: 'short',
+                                  })}`
+                                : ''}
+                            </div>
+                          </td>
+                          <td className="py-3 pr-4 text-right font-mono tabular-nums font-extrabold text-[#14213D]">
+                            ₹{Number(rp.amountInr || rp.amount).toLocaleString('en-IN')}
+                          </td>
+                          <td className="py-3 pr-4">
+                            {isPaid ? (
+                              <span className="inline-flex items-center gap-1.5 font-bold text-[#0B7A53]">
+                                <CheckCircle2 className="w-3.5 h-3.5 text-[#20A66A] shrink-0" />
+                                <span>Payment Received</span>
+                              </span>
+                            ) : (
+                              <span
+                                className={`font-semibold capitalize ${
+                                  rp.paymentStatus === 'failed'
+                                    ? 'text-red-700'
+                                    : rp.paymentStatus === 'processing'
+                                    ? 'text-sky-700'
+                                    : 'text-amber-700'
+                                }`}
+                              >
+                                {rp.paymentStatus}
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-3 pr-4 text-slate-600 tabular-nums whitespace-nowrap">
+                            {isPaid && rp.paidAt
+                              ? new Date(rp.paidAt).toLocaleString('en-IN', {
+                                  dateStyle: 'medium',
+                                  timeStyle: 'short',
+                                })
+                              : 'Awaiting Payment'}
+                          </td>
+                          <td className="py-3 font-mono text-[11px]">
+                            <div className="font-semibold text-[#14213D]">
+                              {isPaid ? txnRef : 'Pending Cashfree Verification'}
+                            </div>
+                            {rp.receiptNumber && (
+                              <div className="text-slate-500">Receipt: {rp.receiptNumber}</div>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {/* Recent Verified Payment Notifications Log */}
+            {paymentNotifications.length > 0 && (
+              <div className="pt-4 border-t border-slate-100 space-y-2">
+                <h3 className="text-xs font-bold text-[#14213D] flex items-center gap-1.5">
+                  <Bell className="w-3.5 h-3.5 text-[#20A66A]" />
+                  <span>Verified Payment Notifications ({paymentNotifications.length})</span>
+                </h3>
+                <div className="divide-y divide-slate-100">
+                  {paymentNotifications.slice(0, 6).map((pn) => (
+                    <div
+                      key={pn.id}
+                      className="py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="flex items-center gap-2">
+                        <CheckCircle2 className="w-3.5 h-3.5 text-[#20A66A] shrink-0" />
+                        <span className="font-semibold text-[#14213D]">
+                          {pn.notificationTitle || pn.title}:
+                        </span>
+                        <span className="text-slate-600">
+                          {pn.notificationMessage || pn.message}
+                        </span>
+                      </div>
+                      <span className="text-[11px] text-slate-400 tabular-nums">
+                        {new Date(pn.createdAt).toLocaleString('en-IN', {
+                          dateStyle: 'short',
+                          timeStyle: 'short',
+                        })}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </section>
         </div>
       )}
 

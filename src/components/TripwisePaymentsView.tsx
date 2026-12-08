@@ -18,16 +18,20 @@ interface TripwisePaymentsViewProps {
 export function formatCashfreeStatusLabel(status: string): string {
   switch (status) {
     case 'cashfree_paid':
-      return 'Cashfree PG Paid';
+    case 'successful':
+      return 'Payment Successful';
     case 'pending_trip_start':
-      return 'Pay After Trip Starts';
-    case 'cashfree_pending':
     case 'pending':
-      return 'Cashfree PG Pending';
+      return 'Pay After Trip Completion';
+    case 'cashfree_pending':
+    case 'processing':
+      return 'Cashfree PG Processing';
     case 'failed':
       return 'Payment Failed';
     case 'refunded':
       return 'Refunded';
+    case 'cancelled':
+      return 'Cancelled';
     case 'cash_collected':
       return 'Cash Collected';
     case 'upi_paid':
@@ -92,7 +96,7 @@ export function TripwisePaymentsView({
             {role === 'passenger' ? 'Cashfree PG' : formatINR(summary.totalDriverNetPaise)}
           </div>
           <div className="text-[11px] text-slate-500 mt-0.5">
-            {role === 'passenger' ? 'Pay full fare after trip starts' : 'Released after trip completion / EOD'}
+            {role === 'passenger' ? 'Pay full fare after trip completion' : 'Released after trip completion / EOD'}
           </div>
         </div>
 
@@ -130,8 +134,8 @@ export function TripwisePaymentsView({
             className="h-9 px-3 rounded-xl border border-slate-200 bg-white text-xs font-medium"
           >
             <option value="all">All Payment Statuses</option>
-            <option value="cashfree_paid">Cashfree PG Paid</option>
-            <option value="pending_trip_start">Pay After Trip Starts</option>
+            <option value="cashfree_paid">Payment Successful</option>
+            <option value="pending_trip_start">Pay After Trip Completion</option>
             <option value="pending">Cashfree Pending</option>
             <option value="failed">Failed</option>
             <option value="refunded">Refunded</option>
@@ -256,11 +260,12 @@ export function TripwisePaymentsView({
                       const isPending =
                         p.paymentStatus === 'cashfree_pending' ||
                         p.paymentStatus === 'pending_trip_start' ||
-                        p.paymentStatus === 'pending';
+                        p.paymentStatus === 'pending' ||
+                        p.paymentStatus === 'failed';
                       const canPayNow =
                         isPending &&
                         ['confirmed', 'completed'].includes(p.bookingStatus) &&
-                        ['active', 'completed'].includes(trip.rideStatus);
+                        trip.rideStatus === 'completed';
                       return (
                         <tr key={p.bookingId}>
                           <td className="py-3 pr-4">
@@ -274,7 +279,10 @@ export function TripwisePaymentsView({
                               {details?.orderId || '—'}
                             </div>
                             <div className="text-[11px] text-slate-500">
-                              {details?.txnId || 'Awaiting Trip Start'}
+                              {details?.txnId ||
+                                (trip.rideStatus === 'completed'
+                                  ? 'Ready for Cashfree Payment'
+                                  : 'Awaiting Trip Completion')}
                             </div>
                           </td>
                           <td className="py-3 pr-4 font-mono text-[#14213D]">
@@ -320,9 +328,9 @@ export function TripwisePaymentsView({
                               <button
                                 type="button"
                                 onClick={() => onPayPendingBooking(p.bookingId)}
-                                className="px-2.5 py-1 rounded-lg bg-[#20A66A] text-white font-semibold cursor-pointer"
+                                className="px-3 py-1 rounded-lg bg-[#20A66A] hover:bg-[#198e59] text-white font-bold cursor-pointer"
                               >
-                                Pay via Cashfree
+                                PAY NOW
                               </button>
                             )}
                             <button
@@ -347,7 +355,12 @@ export function TripwisePaymentsView({
 
       {inspectReceipt && (
         <CashfreeReceiptModal
+          bookingId={inspectReceipt.entry.bookingId}
           routeLabel={`${inspectReceipt.trip.originCity} → ${inspectReceipt.trip.destinationCity}`}
+          pickupStop={inspectReceipt.entry.pickupStop}
+          dropoffStop={inspectReceipt.entry.dropoffStop}
+          driverName={inspectReceipt.trip.driverName}
+          vehicleDetails={`${inspectReceipt.trip.vehicleModel} (${inspectReceipt.trip.registrationNumber})`}
           passengerName={inspectReceipt.entry.passengerName}
           amountPaise={inspectReceipt.entry.amountPaise}
           driverNetPaise={inspectReceipt.entry.driverNetPaise}

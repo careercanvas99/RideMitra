@@ -102,8 +102,8 @@ export function BookingModal({ ride, onClose, onSuccess, onNavigate }: BookingMo
       setStep('done');
       showToast(
         ride.instantBook
-          ? 'Seat confirmed! Pay full fare via Cashfree after the trip starts.'
-          : 'Seat request sent! Driver mobile unlocks upon acceptance & payment opens after trip starts.',
+          ? 'Seat confirmed! Pay full fare via Cashfree after the driver completes the trip.'
+          : 'Seat request sent! Driver mobile unlocks upon acceptance & payment opens after trip completion.',
         'success'
       );
       onSuccess();
@@ -232,18 +232,18 @@ export function BookingModal({ ride, onClose, onSuccess, onNavigate }: BookingMo
                 </span>
               </div>
               <div className="pt-2 border-t border-slate-200 flex justify-between font-bold text-[#14213D] text-base">
-                <span>Due Now (Before Trip Starts)</span>
+                <span>Due Now (Before Trip Completes)</span>
                 <span className="font-mono tabular-nums text-[#20A66A]">₹0</span>
               </div>
               <div className="flex justify-between text-xs text-slate-600">
-                <span>Full Fare via Cashfree (Unlocks After Trip Starts)</span>
+                <span>Full Fare via Cashfree (Unlocks After Trip Completion)</span>
                 <span className="font-mono font-bold text-[#14213D]">
                   {formatINR(preview.commissionableAmountPaise)}
                 </span>
               </div>
             </div>
 
-            {/* Cashfree Post-Trip-Start Policy Box */}
+            {/* Cashfree Post-Trip-Completion Policy Box */}
             <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 p-3.5 space-y-1.5">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2 text-xs font-bold text-[#14213D]">
@@ -257,7 +257,7 @@ export function BookingModal({ ride, onClose, onSuccess, onNavigate }: BookingMo
               <p className="text-[11px] text-slate-600 flex items-start gap-1.5">
                 <Clock className="w-3.5 h-3.5 text-[#20A66A] shrink-0 mt-0.5" />
                 <span>
-                  You cannot pay before the trip starts. Reserve your seat now—the driver&apos;s mobile number unlocks as soon as the driver accepts, and full Cashfree payment opens once the trip starts.
+                  You cannot pay before the trip finishes. Reserve your seat now—the driver&apos;s mobile number unlocks as soon as the driver accepts, and full Cashfree payment opens once the driver marks the trip completed.
                 </span>
               </p>
             </div>
@@ -286,7 +286,7 @@ export function BookingModal({ ride, onClose, onSuccess, onNavigate }: BookingMo
               >
                 {submitting
                   ? 'Reserving Seat...'
-                  : 'Reserve Seat · Pay Full Fare After Trip Starts'}
+                  : 'Reserve Seat · Pay Full Fare After Trip Completion'}
               </button>
             )}
           </form>
@@ -298,7 +298,7 @@ export function BookingModal({ ride, onClose, onSuccess, onNavigate }: BookingMo
               <CheckCircle2 className="w-12 h-12 text-[#20A66A] mx-auto" />
               <h3 className="text-lg font-bold text-[#14213D]">
                 {bookedSummary.bookingStatus === 'confirmed'
-                  ? 'Seat Confirmed · Pay After Trip Starts'
+                  ? 'Seat Confirmed · Pay After Trip Completion'
                   : 'Booking Request Sent · Awaiting Driver'}
               </h3>
               <p className="text-xs text-slate-600">
@@ -330,7 +330,7 @@ export function BookingModal({ ride, onClose, onSuccess, onNavigate }: BookingMo
               <div className="px-3.5 py-2 flex justify-between">
                 <span className="text-slate-500">Payment Timing</span>
                 <span className="font-semibold text-amber-700">
-                  Unlocks Once Trip Starts
+                  Unlocks After Trip Completion
                 </span>
               </div>
               {bookedSummary.orderId && (
@@ -346,7 +346,7 @@ export function BookingModal({ ride, onClose, onSuccess, onNavigate }: BookingMo
             <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3 text-[11px] text-slate-700 flex items-start gap-2">
               <ShieldCheck className="w-4 h-4 text-[#20A66A] shrink-0 mt-0.5" />
               <span>
-                Open your <strong>Passenger Dashboard</strong> when the driver starts the trip to complete full Cashfree payment.
+                Open your <strong>Passenger Dashboard</strong> once the driver marks the trip completed to pay securely via Cashfree PG.
               </span>
             </div>
 

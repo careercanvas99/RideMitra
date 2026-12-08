@@ -5,6 +5,7 @@ import {
   index,
   integer,
   jsonb,
+  numeric,
   pgTable,
   text,
   timestamp,
@@ -597,6 +598,91 @@ export const tripShareLinks = pgTable(
     uniqueIndex('trip_share_links_token_uidx').on(t.shareToken),
     index('trip_share_links_ride_idx').on(t.rideId, t.isActive),
   ]
+);
+
+export const ridePayments = pgTable(
+  'ride_payments',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    bookingId: uuid('booking_id')
+      .references(() => bookings.id, { onDelete: 'cascade' })
+      .notNull()
+      .unique(),
+    passengerId: uuid('passenger_id').notNull(), // auth.users.id
+    driverId: uuid('driver_id').notNull(), // auth.users.id
+    amount: numeric('amount', { precision: 12, scale: 2 }).notNull(),
+    currency: text('currency').default('INR').notNull(),
+    paymentMethod: text('payment_method').default('cashfree').notNull(),
+    paymentStatus: text('payment_status').default('pending').notNull(),
+    gatewayName: text('gateway_name').default('cashfree').notNull(),
+    gatewayOrderId: text('gateway_order_id'),
+    gatewayPaymentId: text('gateway_payment_id'),
+    gatewayTransactionId: text('gateway_transaction_id'),
+    receiptNumber: text('receipt_number').unique(),
+    paidAt: timestamp('paid_at'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (t) => [
+    index('ride_payments_passenger_idx').on(t.passengerId, t.createdAt),
+    index('ride_payments_driver_idx').on(t.driverId, t.createdAt),
+    index('ride_payments_status_idx').on(t.paymentStatus, t.createdAt),
+  ]
+);
+
+export const ridePaymentNotifications = pgTable(
+  'ride_payment_notifications',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    paymentId: uuid('payment_id').references(() => ridePayments.id, { onDelete: 'cascade' }),
+    bookingId: uuid('booking_id')
+      .references(() => bookings.id, { onDelete: 'cascade' })
+      .notNull(),
+    recipientId: uuid('recipient_id').notNull(),
+    senderId: uuid('sender_id'),
+    notificationTitle: text('notification_title').notNull(),
+    notificationMessage: text('notification_message').notNull(),
+    notificationType: text('notification_type').default('payment_pending').notNull(),
+    isRead: boolean('is_read').default(false).notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (t) => [
+    index('ride_payment_notifications_recipient_idx').on(t.recipientId, t.isRead, t.createdAt),
+    index('ride_payment_notifications_booking_idx').on(t.bookingId, t.createdAt),
+  ]
+);
+
+export const ridePaymentWebhookEvents = pgTable(
+  'ride_payment_webhook_events',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    gatewayName: text('gateway_name').default('cashfree').notNull(),
+    gatewayEventId: text('gateway_event_id').notNull().unique(),
+    gatewayPaymentId: text('gateway_payment_id'),
+    eventType: text('event_type').notNull(),
+    processingStatus: text('processing_status').default('received').notNull(),
+    payload: jsonb('payload').$type<Record<string, unknown>>().default({}).notNull(),
+    processedAt: timestamp('processed_at'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (t) => [index('ride_payment_webhook_events_status_idx').on(t.processingStatus, t.createdAt)]
+);
+
+export const ridePaymentAuditLogs = pgTable(
+  'ride_payment_audit_logs',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    paymentId: uuid('payment_id')
+      .references(() => ridePayments.id, { onDelete: 'cascade' })
+      .notNull(),
+    action: text('action').notNull(),
+    previousStatus: text('previous_status'),
+    newStatus: text('new_status').notNull(),
+    performedBy: uuid('performed_by'),
+    metadata: jsonb('metadata').$type<Record<string, unknown>>().default({}).notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (t) => [index('ride_payment_audit_logs_payment_idx').on(t.paymentId, t.createdAt)]
 );
 
 // Relations

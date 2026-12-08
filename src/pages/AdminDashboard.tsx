@@ -5139,7 +5139,7 @@ export function AdminDashboard({
                   onChange={(e) => setEditBookingModal({ ...editBookingModal, paymentStatus: e.target.value })}
                   className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-sm"
                 >
-                  <option value="pending_trip_start">Pay After Trip Starts</option>
+                  <option value="pending_trip_start">Pay After Trip Completion</option>
                   <option value="cashfree_pending">Cashfree PG Pending</option>
                   <option value="cashfree_paid">Cashfree PG Paid</option>
                   <option value="cash_pending">Cash Pending</option>

@@ -160,6 +160,72 @@ export interface NotificationItem {
   createdAt: string;
 }
 
+export type RidePaymentStatus =
+  | 'pending'
+  | 'processing'
+  | 'successful'
+  | 'failed'
+  | 'refunded'
+  | 'cancelled';
+
+export interface RidePaymentItem {
+  id: string;
+  bookingId: string;
+  bookingShortId?: string;
+  passengerId: string;
+  driverId: string;
+  amount: string | number;
+  amountInr: number;
+  currency: string;
+  paymentMethod: string;
+  paymentStatus: RidePaymentStatus;
+  gatewayName: string;
+  gatewayOrderId?: string | null;
+  gatewayPaymentId?: string | null;
+  gatewayTransactionId?: string | null;
+  receiptNumber?: string | null;
+  paidAt?: string | null;
+  createdAt: string;
+  updatedAt: string;
+  passengerName?: string;
+  passengerAvatarUrl?: string;
+  passengerCity?: string;
+  driverName?: string;
+  driverAvatarUrl?: string;
+  vehicleDetails?: string;
+  pickupStop?: string;
+  dropoffStop?: string;
+  seatsBooked?: number;
+  tripOrigin?: string;
+  tripDestination?: string;
+  tripCompletedAt?: string | null;
+}
+
+export interface RidePaymentHistorySummary {
+  totalTransactions: number;
+  successfulCount: number;
+  pendingCount: number;
+  totalReceivedInr?: number;
+  totalPendingInr?: number;
+  totalPaidInr?: number;
+  totalDueInr?: number;
+}
+
+export interface RidePaymentNotificationItem {
+  id: string;
+  paymentId?: string | null;
+  bookingId: string;
+  recipientId: string;
+  senderId?: string | null;
+  notificationTitle: string;
+  notificationMessage: string;
+  title?: string;
+  message?: string;
+  notificationType: string;
+  isRead: boolean;
+  createdAt: string;
+}
+
 export interface CashfreeDetails {
   orderId: string;
   cfOrderId?: string;
