@@ -261,6 +261,7 @@ export function TripwisePaymentsView({
                         p.paymentStatus === 'cashfree_pending' ||
                         p.paymentStatus === 'pending_trip_start' ||
                         p.paymentStatus === 'pending' ||
+                        p.paymentStatus === 'processing' ||
                         p.paymentStatus === 'failed';
                       const canPayNow =
                         isPending &&

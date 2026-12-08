@@ -2195,8 +2195,14 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
             );
             await Promise.all([loadDashboard(), refreshProfile()]);
           }}
-          onClose={() => {
+          onClose={(reason, failureInfo) => {
             setCashfreeCommInit(null);
+            if (reason === 'failed' && failureInfo) {
+              showToast(
+                'Payment Failed: commission payment was not completed within 30 seconds. Your balance remains pending and ready to pay.',
+                'error'
+              );
+            }
           }}
         />
       )}

@@ -122,6 +122,13 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
   // Cashfree checkout & receipt inspection state
   const [cashfreeInit, setCashfreeInit] = useState<CashfreeInitPayload | null>(null);
   const [cashfreeTitle, setCashfreeTitle] = useState('');
+  const [failedPaymentModal, setFailedPaymentModal] = useState<{
+    bookingId?: string;
+    title: string;
+    orderId: string;
+    amountPaise: number;
+    message: string;
+  } | null>(null);
   const [inspectReceipt, setInspectReceipt] = useState<PassengerBookingItem | null>(null);
 
   // Profile form state
@@ -698,7 +705,7 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 {ridePaymentsHistory.map((rp) => {
                   const isSuccessful = rp.paymentStatus === 'successful';
-                  const isProcessing = rp.paymentStatus === 'processing';
+                  const isActiveCheckout = Boolean(cashfreeInit && cashfreeInit.bookingId === rp.bookingId);
                   const matchingBooking = bookings.find((b) => b.id === rp.bookingId);
                   const shortId = rp.bookingShortId || rp.bookingId.slice(0, 8).toUpperCase();
                   const txnId = rp.gatewayTransactionId || rp.gatewayPaymentId || rp.gatewayOrderId || '—';
@@ -834,7 +841,7 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                       ) : (
                         <button
                           type="button"
-                          disabled={isProcessing}
+                          disabled={isActiveCheckout}
                           onClick={() =>
                             handlePayPendingBooking(
                               rp.bookingId,
@@ -845,8 +852,10 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                         >
                           <CreditCard className="w-4 h-4" />
                           <span>
-                            {isProcessing
-                              ? 'Payment Processing — Verify in Checkout'
+                            {isActiveCheckout
+                              ? 'Payment Processing — Complete in Checkout'
+                              : rp.paymentStatus === 'failed'
+                              ? `Retry Payment · PAY NOW · ₹${Number(rp.amountInr || rp.amount).toLocaleString('en-IN')}`
                               : `PAY NOW · ₹${Number(rp.amountInr || rp.amount).toLocaleString('en-IN')}`}
                           </span>
                         </button>
@@ -899,11 +908,12 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                     const isTripCompleted = b.ride?.status === 'completed';
                     const isCashfreePaid =
                       rp?.paymentStatus === 'successful' || b.paymentStatus === 'cashfree_paid';
-                    const isProcessing = rp?.paymentStatus === 'processing';
+                    const isActiveCheckout = Boolean(cashfreeInit && cashfreeInit.bookingId === b.id);
                     const isPendingPayment =
                       !isCashfreePaid &&
                       (rp?.paymentStatus === 'pending' ||
                         rp?.paymentStatus === 'failed' ||
+                        rp?.paymentStatus === 'processing' ||
                         b.paymentStatus === 'pending_trip_start' ||
                         b.paymentStatus === 'cashfree_pending' ||
                         b.paymentStatus === 'pending');
@@ -911,7 +921,7 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                       isAccepted &&
                       isTripCompleted &&
                       !isCashfreePaid &&
-                      !isProcessing &&
+                      !isActiveCheckout &&
                       b.bookingStatus !== 'cancelled' &&
                       b.bookingStatus !== 'rejected';
 
@@ -1057,7 +1067,11 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                                   <span className="text-slate-500 block">Payment Method &amp; Status</span>
                                   <span className="font-semibold text-[#14213D] uppercase">
                                     {(rp?.paymentMethod || b.paymentMethod || 'Cashfree PG').toUpperCase()} ·{' '}
-                                    {isCashfreePaid ? 'SUCCESSFUL' : rp?.paymentStatus || 'PENDING'}
+                                    {isCashfreePaid
+                                      ? 'SUCCESSFUL'
+                                      : rp?.paymentStatus === 'failed'
+                                      ? 'FAILED · RETRY'
+                                      : 'PENDING'}
                                   </span>
                                 </div>
                               </div>
@@ -1132,8 +1146,10 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                                   >
                                     <CreditCard className="w-4 h-4" />
                                     <span>
-                                      {isProcessing
+                                      {isActiveCheckout
                                         ? 'Payment Processing...'
+                                        : rp?.paymentStatus === 'failed'
+                                        ? `Retry PAY NOW · ${formatINR(b.totalPayablePaise)}`
                                         : `PAY NOW · ${formatINR(b.totalPayablePaise)}`}
                                     </span>
                                   </button>
@@ -1562,14 +1578,92 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
           title={cashfreeTitle}
           onSuccess={({ cashfreeDetails }) => {
             setCashfreeInit(null);
+            setFailedPaymentModal(null);
             showToast(`Payment verified! Transaction ID: ${cashfreeDetails.txnId}`, 'success');
             loadData();
           }}
-          onClose={() => {
+          onClose={(reason, failureInfo) => {
+            const activeTitle = cashfreeTitle;
             setCashfreeInit(null);
+            if (reason === 'failed' && failureInfo) {
+              setFailedPaymentModal({
+                bookingId: failureInfo.bookingId,
+                title: activeTitle || 'Trip Payment',
+                orderId: failureInfo.orderId,
+                amountPaise: failureInfo.amountPaise,
+                message: failureInfo.message,
+              });
+              showToast('Payment failed: not completed within 30 seconds.', 'error');
+            }
             loadData();
           }}
         />
+      )}
+
+      {/* 30-Second Timeout Payment Failed Popup */}
+      {failedPaymentModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-red-200 shadow-2xl w-full max-w-md overflow-hidden">
+            <div className="bg-red-600 text-white px-5 py-4 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <XCircle className="w-5 h-5" />
+                <h3 className="text-base font-bold">Payment Failed</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setFailedPaymentModal(null)}
+                aria-label="Close failed payment popup"
+                className="p-1 rounded-lg hover:bg-white/10 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-4 text-xs">
+              <div className="rounded-xl bg-red-50 border border-red-200 p-3.5 text-red-900 space-y-1">
+                <div className="font-bold text-sm">Transaction Timed Out (30s)</div>
+                <p className="leading-relaxed">{failedPaymentModal.message}</p>
+              </div>
+              <div className="rounded-xl bg-[#F8FAFC] border border-slate-200 p-3.5 flex items-center justify-between">
+                <div>
+                  <div className="text-slate-500">Order Reference</div>
+                  <div className="font-mono font-semibold text-[#14213D]">
+                    {failedPaymentModal.orderId}
+                  </div>
+                </div>
+                <div className="text-right">
+                  <div className="text-slate-500">Pending Amount</div>
+                  <div className="text-lg font-extrabold font-mono tabular-nums text-[#14213D]">
+                    {formatINR(failedPaymentModal.amountPaise)}
+                  </div>
+                </div>
+              </div>
+              <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
+                {failedPaymentModal.bookingId && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const targetId = failedPaymentModal.bookingId!;
+                      const targetTitle = failedPaymentModal.title;
+                      setFailedPaymentModal(null);
+                      handlePayPendingBooking(targetId, targetTitle);
+                    }}
+                    className="flex-1 h-11 rounded-xl bg-[#20A66A] hover:bg-[#198e59] text-white font-extrabold text-sm inline-flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <CreditCard className="w-4 h-4" />
+                    <span>PAY NOW · {formatINR(failedPaymentModal.amountPaise)}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setFailedPaymentModal(null)}
+                  className="px-4 h-11 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-[#14213D] font-bold text-xs cursor-pointer"
+                >
+                  Show Pending Payment
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Receipt Inspection Modal */}

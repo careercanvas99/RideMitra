@@ -4665,11 +4665,33 @@ export async function createExpressApp(options?: {
   app.post('/api/payments/cashfree/webhook', handleCashfreeWebhookRequest);
   app.post('/api/ride-payments/webhook', handleCashfreeWebhookRequest);
 
+  const expireStaleProcessingRidePayments = async () => {
+    try {
+      const cutoff = new Date(Date.now() - 30 * 1000);
+      await db
+        .update(ridePayments)
+        .set({ paymentStatus: 'pending', updatedAt: new Date() })
+        .where(
+          and(
+            eq(ridePayments.paymentStatus, 'processing'),
+            lte(ridePayments.updatedAt, cutoff)
+          )
+        );
+    } catch {
+      // Non-fatal cleanup
+    }
+  };
+
   app.post('/api/payments/cashfree/cancel', requireAuth, async (req: AuthRequest, res) => {
     try {
       const ctx = req.authUser!;
-      const { bookingId } = req.body as { bookingId?: string };
+      const { bookingId, reason } = req.body as {
+        bookingId?: string;
+        reason?: 'cancelled' | 'timeout';
+      };
       if (!bookingId) return res.status(400).json({ error: 'Booking ID required.' });
+
+      const nextStatus = reason === 'timeout' ? 'failed' : 'pending';
 
       await db.transaction(async (tx) => {
         const [booking] = await tx.select().from(bookings).where(eq(bookings.id, bookingId));
@@ -4678,21 +4700,21 @@ export async function createExpressApp(options?: {
 
         await tx
           .update(payments)
-          .set({ status: 'pending', updatedAt: new Date() })
+          .set({ status: nextStatus, updatedAt: new Date() })
           .where(eq(payments.bookingId, bookingId));
 
         await tx
           .update(ridePayments)
-          .set({ paymentStatus: 'pending', updatedAt: new Date() })
+          .set({ paymentStatus: nextStatus, updatedAt: new Date() })
           .where(
             and(
               eq(ridePayments.bookingId, bookingId),
-              eq(ridePayments.paymentStatus, 'processing')
+              inArray(ridePayments.paymentStatus, ['processing', 'pending'])
             )
           );
       });
 
-      res.json({ ok: true });
+      res.json({ ok: true, status: nextStatus });
     } catch (err) {
       console.error('Cancel Cashfree checkout session error:', err);
       res.status(500).json({ error: 'Failed to update pending payment session' });
@@ -4703,6 +4725,7 @@ export async function createExpressApp(options?: {
   app.get('/api/ride-payments/driver-history', requireAuth, async (req: AuthRequest, res) => {
     try {
       const ctx = req.authUser!;
+      await expireStaleProcessingRidePayments();
       const paymentRows = await db
         .select()
         .from(ridePayments)
@@ -4782,6 +4805,7 @@ export async function createExpressApp(options?: {
   app.get('/api/ride-payments/passenger-history', requireAuth, async (req: AuthRequest, res) => {
     try {
       const ctx = req.authUser!;
+      await expireStaleProcessingRidePayments();
       const paymentRows = await db
         .select()
         .from(ridePayments)
@@ -4920,6 +4944,7 @@ export async function createExpressApp(options?: {
   app.get('/api/payments/tripwise', requireAuth, async (req: AuthRequest, res) => {
     try {
       const ctx = req.authUser!;
+      await expireStaleProcessingRidePayments();
       const requestedRole = String(req.query.role || 'auto').toLowerCase();
       const scope = String(req.query.scope || 'live_and_demo').toLowerCase();
       const statusFilter = String(req.query.status || 'all').toLowerCase();
@@ -5341,6 +5366,7 @@ export async function createExpressApp(options?: {
   app.get('/api/bookings/my', requireAuth, async (req: AuthRequest, res) => {
     try {
       const ctx = req.authUser!;
+      await expireStaleProcessingRidePayments();
       const rows = await db
         .select({
           booking: bookings,

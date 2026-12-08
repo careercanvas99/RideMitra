@@ -59,7 +59,15 @@ interface CashfreeCheckoutModalProps {
     payment?: any;
     ridePayment?: RidePaymentItem | null;
   }) => void;
-  onClose: (reason?: 'cancelled' | 'failed') => void;
+  onClose: (
+    reason?: 'cancelled' | 'failed',
+    failureInfo?: {
+      orderId: string;
+      bookingId?: string;
+      amountPaise: number;
+      message: string;
+    }
+  ) => void;
 }
 
 let cashfreeSdkLoadPromise: Promise<void> | null = null;
@@ -119,6 +127,8 @@ export function CashfreeCheckoutModal({
   const [infoMsg, setInfoMsg] = useState('');
   const [domainWhitelistBlocked, setDomainWhitelistBlocked] = useState(false);
   const [openedHostedLink, setOpenedHostedLink] = useState(false);
+  const [secondsLeft, setSecondsLeft] = useState(30);
+  const timedOutRef = React.useRef(false);
 
   useEffect(() => {
     let active = true;
@@ -264,12 +274,52 @@ export function CashfreeCheckoutModal({
     }
   };
 
+  // 30-second payment processing timer: if unpaid after 30s, verify once with Cashfree and show Payment Failed popup
+  useEffect(() => {
+    setSecondsLeft(30);
+    timedOutRef.current = false;
+    const interval = window.setInterval(() => {
+      setSecondsLeft((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(interval);
+  }, [initData.orderId]);
+
+  useEffect(() => {
+    if (secondsLeft > 0 || timedOutRef.current) return;
+    timedOutRef.current = true;
+    let active = true;
+    (async () => {
+      const paid = await verifyWithServer(true);
+      if (paid || !active) return;
+      if (initData.purpose === 'booking' && initData.bookingId) {
+        try {
+          await authFetch('/api/payments/cashfree/cancel', {
+            method: 'POST',
+            body: JSON.stringify({ bookingId: initData.bookingId, reason: 'timeout' }),
+          });
+        } catch {
+          // Ignore network error during timeout cleanup
+        }
+      }
+      if (!active) return;
+      onClose('failed', {
+        orderId: initData.orderId,
+        bookingId: initData.bookingId,
+        amountPaise: initData.amountPaise,
+        message: 'Payment was not completed within 30 seconds. You can retry payment anytime while the booking is pending.',
+      });
+    })();
+    return () => {
+      active = false;
+    };
+  }, [authFetch, initData.amountPaise, initData.bookingId, initData.orderId, initData.purpose, onClose, secondsLeft, verifyWithServer]);
+
   const handleClose = async () => {
     if (initData.purpose === 'booking' && initData.bookingId) {
       try {
         await authFetch('/api/payments/cashfree/cancel', {
           method: 'POST',
-          body: JSON.stringify({ bookingId: initData.bookingId }),
+          body: JSON.stringify({ bookingId: initData.bookingId, reason: 'cancelled' }),
         });
       } catch {
         // Ignore cleanup failure when modal closes
@@ -335,8 +385,17 @@ export function CashfreeCheckoutModal({
         <div className="p-5 space-y-4">
           <div className="flex items-center justify-between text-[11px] text-slate-500 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2">
             <span>Merchant: RideMitra Mobility India</span>
-            <span className="font-mono font-semibold text-[#14213D]">
-              {initData.mode === 'production' ? `LIVE · ${initData.mid}` : `SANDBOX · ${initData.mid}`}
+            <span className="font-mono font-semibold text-[#14213D] flex items-center gap-2">
+              <span>
+                {initData.mode === 'production' ? `LIVE · ${initData.mid}` : `SANDBOX · ${initData.mid}`}
+              </span>
+              <span
+                className={`tabular-nums font-bold ${
+                  secondsLeft <= 10 ? 'text-rose-600' : 'text-amber-700'
+                }`}
+              >
+                · {secondsLeft}s
+              </span>
             </span>
           </div>
 
