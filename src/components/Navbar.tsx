@@ -16,7 +16,7 @@ export function Navbar({ currentPage, currentAdminTab, onNavigate }: NavbarProps
   const isDriver = safeRoles.includes('driver');
   const isSignedIn = Boolean(authUser);
 
-  const accountTarget: AppPage = isSignedIn ? 'dashboard' : 'login';
+  const accountTarget: AppPage = isSignedIn ? (isDriver ? 'driver' : 'passenger') : 'login';
 
   const displayName = (
     adminUser?.fullName ||
@@ -95,14 +95,14 @@ export function Navbar({ currentPage, currentAdminTab, onNavigate }: NavbarProps
             {(isSignedIn || isAdmin) && (
               <button
                 type="button"
-                onClick={() => onNavigate(isDriver ? 'driver' : isSignedIn ? accountTarget : 'dashboard')}
+                onClick={() => onNavigate(isDriver ? 'driver' : 'passenger')}
                 className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors cursor-pointer ${
-                  ['dashboard', 'passenger', 'driver'].includes(currentPage)
+                  ['passenger', 'driver'].includes(currentPage)
                     ? 'border-blue-600 text-[#14213D] font-semibold'
                     : 'border-transparent text-slate-600 hover:text-[#14213D]'
                 }`}
               >
-                {isDriver ? 'Driver Hub' : 'User Dashboard'}
+                {isDriver ? 'Driver Hub' : 'Passenger Dashboard'}
               </button>
             )}
             {isAdmin && (
@@ -136,10 +136,10 @@ export function Navbar({ currentPage, currentAdminTab, onNavigate }: NavbarProps
             ) : isSignedIn ? (
               <button
                 type="button"
-                onClick={() => onNavigate(accountTarget)}
+                onClick={() => onNavigate('dashboard')}
                 className="px-3.5 py-2 text-sm font-semibold text-white bg-blue-600 rounded-xl hover:bg-blue-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer min-h-[40px]"
               >
-                {`${displayName} · Dashboard`}
+                {`${displayName} · Profile`}
               </button>
             ) : (
               <button

@@ -925,6 +925,7 @@ export async function createExpressApp(options?: {
         ok: true,
         userId: profileRow.id,
         email: cleanEmail,
+        redirectTo: isOwner ? 'admin' : 'passenger',
       });
     } catch (err) {
       console.error('Register account error:', err);

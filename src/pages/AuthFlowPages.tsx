@@ -19,20 +19,21 @@ import {
 import { AppPage } from '../types/ridemitra';
 
 export function LoginPage({ onNavigate }: { onNavigate: (page: AppPage) => void }) {
-  const { authUser, profile, adminUser, loading, loginWithPassword, supabaseConfigured } = useAuth();
+  const { authUser, profile, roles, adminUser, loading, loginWithPassword, supabaseConfigured } = useAuth();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [rememberMe, setRememberMe] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const isDriver = Array.isArray(roles) && roles.includes('driver');
 
   useEffect(() => {
     if (loading) return;
     if (authUser && profile) {
-      onNavigate(adminUser ? 'admin' : 'dashboard');
+      onNavigate(adminUser ? 'admin' : isDriver ? 'driver' : 'passenger');
     }
-  }, [adminUser, authUser, loading, onNavigate, profile]);
+  }, [adminUser, authUser, isDriver, loading, onNavigate, profile]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -57,7 +58,7 @@ export function LoginPage({ onNavigate }: { onNavigate: (page: AppPage) => void 
     setSubmitting(false);
 
     if (res.ok) {
-      onNavigate(res.redirectTo === 'admin' ? 'admin' : 'dashboard');
+      onNavigate(res.redirectTo && res.redirectTo !== 'login' ? res.redirectTo : 'passenger');
       return;
     }
 
@@ -212,7 +213,7 @@ export function RegisterPage({ onNavigate }: { onNavigate: (page: AppPage) => vo
 
   useEffect(() => {
     if (authUser && profile) {
-      onNavigate(adminUser ? 'admin' : 'dashboard');
+      onNavigate(adminUser ? 'admin' : 'passenger');
     }
   }, [adminUser, authUser, onNavigate, profile]);
 
@@ -263,7 +264,7 @@ export function RegisterPage({ onNavigate }: { onNavigate: (page: AppPage) => vo
       return;
     }
 
-    onNavigate(res.redirectTo === 'admin' ? 'admin' : 'dashboard');
+    onNavigate(res.redirectTo === 'admin' ? 'admin' : 'passenger');
   };
 
   return (
@@ -279,7 +280,7 @@ export function RegisterPage({ onNavigate }: { onNavigate: (page: AppPage) => vo
           </div>
           <h1 className="text-2xl font-bold tracking-tight text-[#14213D]">Create your account</h1>
           <p className="text-sm text-slate-600">
-            Sign up with your email address to book rides or offer carpool seats.
+            Sign up with any valid email address — instant activation with no admin approval required.
           </p>
         </div>
 

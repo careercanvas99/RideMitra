@@ -519,8 +519,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           showToast('Signed in to Administrator Console.', 'success');
           return { ok: true, redirectTo: 'admin' };
         }
+        const isDriverUser = Array.isArray(loaded.roles) && loaded.roles.includes('driver');
         showToast('Signed in successfully.', 'success');
-        return { ok: true, redirectTo: 'dashboard' };
+        return { ok: true, redirectTo: isDriverUser ? 'driver' : 'passenger' };
       } catch {
         return { ok: false, error: 'Unable to reach Supabase authentication service.' };
       }
@@ -600,12 +601,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           setSession(loginData.session);
           setAuthUser(loginData.user);
           const loaded = await refreshProfile(loginData.session.access_token);
-          showToast('Account created and activated!', 'success');
+          showToast('Account created and activated! Welcome to your Passenger Dashboard.', 'success');
           return {
             ok: true,
             email: cleanEmail,
             requiresEmailVerification: false,
-            redirectTo: loaded.adminUser ? 'admin' : 'dashboard',
+            redirectTo: loaded.adminUser ? 'admin' : 'passenger',
           };
         }
 
@@ -672,12 +673,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             }),
           }).catch(() => {});
           const loaded = await refreshProfile(activeSession.access_token);
-          showToast('Account created and activated!', 'success');
+          showToast('Account created and activated! Welcome to your Passenger Dashboard.', 'success');
           return {
             ok: true,
             email: cleanEmail,
             requiresEmailVerification: false,
-            redirectTo: loaded.adminUser ? 'admin' : 'dashboard',
+            redirectTo: loaded.adminUser ? 'admin' : 'passenger',
           };
         }
 
