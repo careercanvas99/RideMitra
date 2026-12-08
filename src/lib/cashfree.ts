@@ -402,6 +402,12 @@ export async function initiateCashfreeOrder(params: {
 
   if (!paymentLinkUrl && paymentSessionId) {
     try {
+      const extractHiddenInputValue = (html: string, id: string): string => {
+        const tagMatch = html.match(new RegExp(`<input[^>]*id=["']${id}["'][^>]*>`, 'i'));
+        if (!tagMatch) return '';
+        const valMatch = tagMatch[0].match(/value=["']([^"']*)["']/i);
+        return valMatch ? valMatch[1] : '';
+      };
       const formBody = new URLSearchParams({
         payment_session_id: paymentSessionId,
         platform: 'js-c-3.0.0',
@@ -414,11 +420,11 @@ export async function initiateCashfreeOrder(params: {
       });
       if (relayRes.ok) {
         const html = await relayRes.text();
-        const psid = html.match(/id="cf-psid"[^>]*value='([^']+)'/)?.[1];
-        const ptn = html.match(/id="cf-psid-n"[^>]*value='([^']+)'/)?.[1];
-        const linkBase = html.match(/id="cf-link-n"[^>]*value='([^']+)'/)?.[1];
-        const chxRoute = html.match(/id="cf-chx-route"[^>]*value='([^']*)'/)?.[1] ?? '/';
-        const track = html.match(/id="cf_chx_form_submit_track"[^>]*value='([^']+)'/)?.[1];
+        const psid = extractHiddenInputValue(html, 'cf-psid');
+        const ptn = extractHiddenInputValue(html, 'cf-psid-n');
+        const linkBase = extractHiddenInputValue(html, 'cf-link-n');
+        const chxRoute = extractHiddenInputValue(html, 'cf-chx-route') || '/';
+        const track = extractHiddenInputValue(html, 'cf_chx_form_submit_track');
         if (psid && ptn && linkBase) {
           const qs = new URLSearchParams({ pt: psid, ptn });
           if (track) qs.set('cf_chx_form_submit_track', track);

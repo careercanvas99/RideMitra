@@ -277,6 +277,18 @@ export function CashfreeCheckoutModal({
     onClose('cancelled');
   };
 
+  const isEmbeddedWhitelisted = React.useMemo(() => {
+    if (initData.mode === 'sandbox') return true;
+    if (typeof window === 'undefined') return false;
+    const host = window.location.hostname.toLowerCase();
+    const extra = String(import.meta.env.VITE_CASHFREE_WHITELISTED_DOMAINS || '')
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    return ['ridemitra.live', 'www.ridemitra.live', ...extra].includes(host);
+  }, [initData.mode]);
+
+  const useHostedCheckoutPrimary = Boolean(initData.paymentLinkUrl) && !isEmbeddedWhitelisted;
   const busy = openingCheckout || verifying;
 
   return (
@@ -373,28 +385,48 @@ export function CashfreeCheckoutModal({
           )}
 
           <div className="space-y-2.5 pt-1">
-            {!domainWhitelistBlocked && (
-              <button
-                type="button"
-                disabled={busy || !sdkReady}
-                onClick={handleLaunchCashfreeCheckout}
-                className="w-full h-11 rounded-xl bg-[#20A66A] hover:bg-[#198e59] disabled:opacity-60 text-white font-extrabold text-sm inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
+            {useHostedCheckoutPrimary && initData.paymentLinkUrl ? (
+              <a
+                href={initData.paymentLinkUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={() => {
+                  setOpenedHostedLink(true);
+                  setErrorMsg('');
+                  setInfoMsg(
+                    'Cashfree Checkout opened in a new tab. Complete your UPI, Card, or NetBanking payment there, then return here to auto-verify.'
+                  );
+                }}
+                className="w-full h-11 rounded-xl bg-[#20A66A] hover:bg-[#198e59] text-white font-extrabold text-sm inline-flex items-center justify-center gap-2 transition-colors"
               >
-                {openingCheckout ? (
-                  <>
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>Opening Cashfree Checkout...</span>
-                  </>
-                ) : (
-                  <>
-                    <CreditCard className="w-4 h-4" />
-                    <span>Pay {formatINR(initData.amountPaise)} via Cashfree</span>
-                  </>
-                )}
-              </button>
+                <CreditCard className="w-4 h-4" />
+                <span>Pay {formatINR(initData.amountPaise)} via Cashfree</span>
+                <ExternalLink className="w-3.5 h-3.5" />
+              </a>
+            ) : (
+              !domainWhitelistBlocked && (
+                <button
+                  type="button"
+                  disabled={busy || !sdkReady}
+                  onClick={handleLaunchCashfreeCheckout}
+                  className="w-full h-11 rounded-xl bg-[#20A66A] hover:bg-[#198e59] disabled:opacity-60 text-white font-extrabold text-sm inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                >
+                  {openingCheckout ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Opening Cashfree Checkout...</span>
+                    </>
+                  ) : (
+                    <>
+                      <CreditCard className="w-4 h-4" />
+                      <span>Pay {formatINR(initData.amountPaise)} via Cashfree</span>
+                    </>
+                  )}
+                </button>
+              )
             )}
 
-            {initData.paymentLinkUrl && !domainWhitelistBlocked && (
+            {initData.paymentLinkUrl && !domainWhitelistBlocked && !useHostedCheckoutPrimary && (
               <a
                 href={initData.paymentLinkUrl}
                 target="_blank"
