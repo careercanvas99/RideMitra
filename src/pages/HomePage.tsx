@@ -94,7 +94,7 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
               <div className="sm:col-span-6 min-w-0">
                 <LocationInput
                   label="Leaving From"
-                  placeholder="Delhi, Mumbai, Hyderabad..."
+                  placeholder="Hyderabad"
                   value={from}
                   onChange={handleFromChange}
                   onSelectLocation={(loc) => {
@@ -108,7 +108,7 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
               <div className="sm:col-span-6 min-w-0">
                 <LocationInput
                   label="Going To"
-                  placeholder="Jaipur, Pune, Bengaluru..."
+                  placeholder="Bengaluru"
                   value={to}
                   onChange={handleToChange}
                   onSelectLocation={(loc) => {

@@ -69,6 +69,7 @@ function AppShell({
   });
 
   const [currentPage, setCurrentPage] = useState<AppPage>(initialUrlState.startPage);
+  const [activeTrackToken, setActiveTrackToken] = useState<string>(initialUrlState.trackToken);
   const [adminRequestedTab, setAdminRequestedTab] = useState<AdminTab>('dashboard');
   const [searchParams, setSearchParams] = useState({
     from: '',
@@ -137,6 +138,19 @@ function AppShell({
     }
   }, [authUser, currentPage, hasAdminAccess, loading, profile, recoveryMode, showToast]);
 
+  useEffect(() => {
+    const onOpenLiveTrack = (ev: Event) => {
+      const token = (ev as CustomEvent<{ token?: string }>).detail?.token || '';
+      if (!token) return;
+      setActiveTrackToken(token);
+      setCurrentPage('live-trip');
+      window.history.pushState({}, '', `/?track=${encodeURIComponent(token)}`);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    };
+    window.addEventListener('ridemitra:open-live-track', onOpenLiveTrack);
+    return () => window.removeEventListener('ridemitra:open-live-track', onOpenLiveTrack);
+  }, []);
+
   const navigate = (page: AppPage, adminTab?: AdminTab) => {
     if (adminTab) {
       setAdminRequestedTab(adminTab);
@@ -152,6 +166,9 @@ function AppShell({
       setCurrentPage(authUser ? 'dashboard' : 'login');
       window.scrollTo({ top: 0, behavior: 'smooth' });
       return;
+    }
+    if (page !== 'live-trip' && window.location.search.includes('track=')) {
+      window.history.replaceState({}, '', window.location.pathname);
     }
     setCurrentPage(page);
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -237,7 +254,7 @@ function AppShell({
         )}
         {currentPage === 'live-trip' && (
           <LiveTripSharePage
-            shareToken={initialUrlState.trackToken}
+            shareToken={activeTrackToken}
             mapsEnabled={mapsEnabled}
             quotaExceeded={quotaExceeded}
             onNavigate={navigate}

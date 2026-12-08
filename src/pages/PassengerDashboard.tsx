@@ -8,6 +8,7 @@ import {
   Copy,
   CreditCard,
   Download,
+  ExternalLink,
   Flag,
   LifeBuoy,
   MapPin,
@@ -159,6 +160,7 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
   const [trackingBooking, setTrackingBooking] = useState<PassengerBookingItem | null>(null);
   const [liveLocation, setLiveLocation] = useState<LiveLocationPoint | null>(null);
   const [shareUrl, setShareUrl] = useState('');
+  const [shareToken, setShareToken] = useState('');
   const [sharingRideId, setSharingRideId] = useState<string | null>(null);
   const [sosBooking, setSosBooking] = useState<PassengerBookingItem | null>(null);
   const [sosMessage, setSosMessage] = useState('');
@@ -403,7 +405,9 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
         showToast(d.error || 'Could not generate live trip share link.', 'error');
         return;
       }
-      const link = d.shareUrl || `${window.location.origin}/?track=${d.share?.shareToken}`;
+      const token = String(d.shareToken || d.shareLink?.shareToken || d.share?.shareToken || '').trim();
+      const link = token ? `${window.location.origin}/?track=${encodeURIComponent(token)}` : d.shareUrl;
+      setShareToken(token);
       setShareUrl(link);
       try {
         await navigator.clipboard.writeText(link);
@@ -1733,7 +1737,7 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
               <h3 className="text-base font-bold text-[#14213D] flex items-center gap-2">
                 <Share2 className="w-4 h-4 text-[#20A66A]" /> Live Trip Share Link Ready
               </h3>
-              <button type="button" onClick={() => setShareUrl('')} className="p-1 cursor-pointer">
+              <button type="button" onClick={() => { setShareUrl(''); setShareToken(''); }} className="p-1 cursor-pointer">
                 <X className="w-4 h-4" />
               </button>
             </div>
@@ -1759,6 +1763,30 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
               >
                 <Copy className="w-3.5 h-3.5" /> Copy
               </button>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              {shareToken && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const tok = shareToken;
+                    setShareUrl('');
+                    setShareToken('');
+                    window.dispatchEvent(new CustomEvent('ridemitra:open-live-track', { detail: { token: tok } }));
+                  }}
+                  className="flex-1 px-4 py-2 rounded-xl bg-[#20A66A] hover:bg-[#198e59] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Navigation className="w-3.5 h-3.5" /> Open Live Track
+                </button>
+              )}
+              <a
+                href={shareUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex-1 px-4 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-[#14213D] text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+              >
+                <ExternalLink className="w-3.5 h-3.5" /> Open in New Tab
+              </a>
             </div>
           </div>
         </div>

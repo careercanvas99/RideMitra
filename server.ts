@@ -5786,11 +5786,20 @@ export async function createExpressApp(options?: {
   app.post('/api/trips/share', requireAuth, rateLimit(20, 60000), async (req: AuthRequest, res) => {
     try {
       const ctx = req.authUser!;
-      const { rideId, bookingId, recipientName, recipientPhone } = req.body as {
+      const {
+        rideId,
+        bookingId,
+        recipientName,
+        recipientPhone,
+        emergencyContactName,
+        emergencyContactPhone,
+      } = req.body as {
         rideId?: string;
         bookingId?: string;
         recipientName?: string;
         recipientPhone?: string;
+        emergencyContactName?: string;
+        emergencyContactPhone?: string;
       };
 
       if (!rideId) return res.status(400).json({ error: 'Ride ID is required.' });
@@ -5823,6 +5832,9 @@ export async function createExpressApp(options?: {
         Math.max(Date.now(), new Date(ride.estimatedArrivalTime).getTime()) + 12 * 3600000
       );
 
+      const finalRecipientName = (recipientName || emergencyContactName || '').trim().slice(0, 80);
+      const finalRecipientPhone = (recipientPhone || emergencyContactPhone || '').trim().slice(0, 24);
+
       const [link] = await db
         .insert(tripShareLinks)
         .values({
@@ -5830,16 +5842,23 @@ export async function createExpressApp(options?: {
           rideId: ride.id,
           bookingId: validBookingId,
           createdByProfileId: ctx.profileId,
-          recipientName: (recipientName || '').trim().slice(0, 80),
-          recipientPhone: (recipientPhone || '').trim().slice(0, 24),
+          recipientName: finalRecipientName,
+          recipientPhone: finalRecipientPhone,
           isActive: true,
           expiresAt,
         })
         .returning();
 
+      const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+      const host = String(req.get('host') || '');
+      const proto =
+        forwardedProto || (host.includes('localhost') || host.startsWith('127.0.0.1') ? req.protocol : 'https');
+
       res.status(201).json({
         shareLink: link,
-        shareUrl: `${req.protocol}://${req.get('host')}/?track=${encodeURIComponent(shareToken)}`,
+        share: link,
+        shareToken,
+        shareUrl: `${proto}://${host}/?track=${encodeURIComponent(shareToken)}`,
       });
     } catch (err) {
       console.error('Create trip share link error:', err);
@@ -5872,6 +5891,7 @@ export async function createExpressApp(options?: {
           vehicleType: vehicles.vehicleType,
           vehicleColor: vehicles.color,
           vehiclePlate: vehicles.registrationNumber,
+          vehicleVerificationStatus: vehicles.verificationStatus,
         })
         .from(rides)
         .innerJoin(driverProfiles, eq(rides.driverProfileId, driverProfiles.id))
@@ -5897,26 +5917,45 @@ export async function createExpressApp(options?: {
         .limit(1);
 
       res.json({
+        shareToken: link.shareToken,
+        emergencyContactName: link.recipientName || 'Trusted Emergency Contact',
+        expiresAt: link.expiresAt,
         sharedByFirstName: (creator?.fullName || 'Traveller').split(' ')[0],
         ride: {
           id: rideRow.ride.id,
           originCity: rideRow.ride.originCity,
+          originAddress: rideRow.ride.originAddress || rideRow.ride.originCity,
+          originLat: Number(rideRow.ride.originLat),
+          originLng: Number(rideRow.ride.originLng),
           destinationCity: rideRow.ride.destinationCity,
-          originLat: rideRow.ride.originLat,
-          originLng: rideRow.ride.originLng,
-          destinationLat: rideRow.ride.destinationLat,
-          destinationLng: rideRow.ride.destinationLng,
+          destinationAddress: rideRow.ride.destinationAddress || rideRow.ride.destinationCity,
+          destinationLat: Number(rideRow.ride.destinationLat),
+          destinationLng: Number(rideRow.ride.destinationLng),
           departureTime: rideRow.ride.departureTime,
           estimatedArrivalTime: rideRow.ride.estimatedArrivalTime,
           status: rideRow.ride.status,
-          driverFirstName: rideRow.driverName.split(' ')[0],
-          driverVerified: rideRow.driverLicenseStatus === 'verified',
-          vehicleLabel: `${rideRow.vehicleModel} (${rideRow.vehicleColor})`,
-          vehiclePlateMasked: rideRow.vehiclePlate
+        },
+        driver: {
+          firstName: (rideRow.driverName || 'Driver').split(' ')[0],
+          licenseVerified: rideRow.driverLicenseStatus === 'verified',
+        },
+        vehicle: {
+          makeModel: rideRow.vehicleModel || 'Registered Vehicle',
+          color: rideRow.vehicleColor || 'Standard',
+          maskedRegistration: rideRow.vehiclePlate
             ? `${rideRow.vehiclePlate.slice(0, 5)}••••${rideRow.vehiclePlate.slice(-2)}`
             : 'Registered Vehicle',
+          verified: rideRow.vehicleVerificationStatus === 'verified',
         },
-        liveLocation: liveLoc && liveLoc.isActive ? liveLoc : null,
+        liveLocation:
+          liveLoc && liveLoc.isActive
+            ? {
+                lat: Number(liveLoc.lat),
+                lng: Number(liveLoc.lng),
+                speedKmph: liveLoc.speedKmh ?? null,
+                recordedAt: liveLoc.recordedAt,
+              }
+            : null,
       });
     } catch (err) {
       console.error('Public live trip lookup error:', err);

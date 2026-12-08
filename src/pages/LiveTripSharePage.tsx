@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Car,
@@ -30,11 +30,11 @@ interface LiveTripData {
     estimatedArrivalTime: string;
     status: string;
   };
-  driver: {
+  driver?: {
     firstName: string;
     licenseVerified: boolean;
   };
-  vehicle: {
+  vehicle?: {
     makeModel: string;
     color: string;
     maskedRegistration: string;
@@ -63,6 +63,7 @@ export function LiveTripSharePage({
   const [trip, setTrip] = useState<LiveTripData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const rideStatusRef = useRef<string>('');
 
   const loadLiveTrip = useCallback(async () => {
     if (!shareToken) {
@@ -76,8 +77,10 @@ export function LiveTripSharePage({
       if (!res.ok) {
         setError(data.error || 'This live trip share link is expired or inactive.');
         setTrip(null);
+        rideStatusRef.current = '';
       } else {
         setTrip(data);
+        rideStatusRef.current = data?.ride?.status || '';
         setError('');
       }
     } catch {
@@ -88,14 +91,15 @@ export function LiveTripSharePage({
   }, [shareToken]);
 
   useEffect(() => {
+    setLoading(true);
     loadLiveTrip();
     const timer = setInterval(() => {
-      if (trip?.ride.status !== 'completed' && trip?.ride.status !== 'cancelled') {
+      if (rideStatusRef.current !== 'completed' && rideStatusRef.current !== 'cancelled') {
         loadLiveTrip();
       }
     }, 12000);
     return () => clearInterval(timer);
-  }, [loadLiveTrip, trip?.ride.status]);
+  }, [loadLiveTrip]);
 
   if (loading) {
     return (
@@ -127,6 +131,12 @@ export function LiveTripSharePage({
 
   const dep = new Date(trip.ride.departureTime);
   const eta = new Date(trip.ride.estimatedArrivalTime);
+  const driverFirstName = trip.driver?.firstName || 'Driver';
+  const driverLicenseVerified = Boolean(trip.driver?.licenseVerified);
+  const vehicleModel = trip.vehicle?.makeModel || 'Registered Vehicle';
+  const vehicleColor = trip.vehicle?.color || 'Standard';
+  const vehiclePlate = trip.vehicle?.maskedRegistration || 'Registered';
+  const vehicleVerified = Boolean(trip.vehicle?.verified);
 
   return (
     <div className="max-w-5xl mx-auto px-4 sm:px-6 py-8 pb-20 space-y-6">
@@ -169,21 +179,21 @@ export function LiveTripSharePage({
         <div className="lg:col-span-8 bg-white rounded-2xl border border-slate-200 p-4 space-y-3">
           <MapsView
             origin={{
-              lat: trip.ride.originLat,
-              lng: trip.ride.originLng,
+              lat: Number(trip.ride.originLat) || 17.385,
+              lng: Number(trip.ride.originLng) || 78.4867,
               label: trip.ride.originCity,
             }}
             destination={{
-              lat: trip.ride.destinationLat,
-              lng: trip.ride.destinationLng,
+              lat: Number(trip.ride.destinationLat) || 12.9716,
+              lng: Number(trip.ride.destinationLng) || 77.5946,
               label: trip.ride.destinationCity,
             }}
             driverMarker={
               trip.liveLocation
                 ? {
-                    lat: trip.liveLocation.lat,
-                    lng: trip.liveLocation.lng,
-                    label: `${trip.driver.firstName} · Live`,
+                    lat: Number(trip.liveLocation.lat),
+                    lng: Number(trip.liveLocation.lng),
+                    label: `${driverFirstName} · Live`,
                   }
                 : undefined
             }
@@ -193,7 +203,7 @@ export function LiveTripSharePage({
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
             {trip.liveLocation ? (
               <span className="font-mono tabular-nums text-[#20A66A] font-semibold">
-                Last GPS ping: {trip.liveLocation.lat.toFixed(4)}, {trip.liveLocation.lng.toFixed(4)} ·{' '}
+                Last GPS ping: {Number(trip.liveLocation.lat).toFixed(4)}, {Number(trip.liveLocation.lng).toFixed(4)} ·{' '}
                 {new Date(trip.liveLocation.recordedAt).toLocaleTimeString('en-IN')}
                 {trip.liveLocation.speedKmph ? ` · ${trip.liveLocation.speedKmph} km/h` : ''}
               </span>
@@ -212,18 +222,18 @@ export function LiveTripSharePage({
             </h2>
             <div className="text-xs space-y-2 text-slate-600">
               <div>
-                <span className="font-semibold text-[#14213D]">Driver:</span> {trip.driver.firstName}
+                <span className="font-semibold text-[#14213D]">Driver:</span> {driverFirstName}
               </div>
               <div>
-                <span className="font-semibold text-[#14213D]">Vehicle:</span> {trip.vehicle.makeModel} (
-                {trip.vehicle.color})
+                <span className="font-semibold text-[#14213D]">Vehicle:</span> {vehicleModel} (
+                {vehicleColor})
               </div>
               <div>
                 <span className="font-semibold text-[#14213D]">Plate:</span>{' '}
-                <span className="font-mono">{trip.vehicle.maskedRegistration}</span>
+                <span className="font-mono">{vehiclePlate}</span>
               </div>
               <div className="pt-1 flex items-center gap-1.5">
-                {trip.driver.licenseVerified ? (
+                {driverLicenseVerified ? (
                   <span className="text-[#20A66A] font-semibold inline-flex items-center gap-1">
                     <ShieldCheck className="w-3.5 h-3.5" /> Licence Verified
                   </span>
@@ -234,7 +244,7 @@ export function LiveTripSharePage({
                 )}
               </div>
               <div className="flex items-center gap-1.5">
-                {trip.vehicle.verified ? (
+                {vehicleVerified ? (
                   <span className="text-[#20A66A] font-semibold inline-flex items-center gap-1">
                     <CheckCircle2 className="w-3.5 h-3.5" /> RC Verified
                   </span>
@@ -251,9 +261,9 @@ export function LiveTripSharePage({
             <div className="font-bold text-[#14213D]">Shared With</div>
             <div>{trip.emergencyContactName || 'Trusted Emergency Contact'}</div>
             <div className="text-[11px] text-slate-500">
-              Pickup: {trip.ride.originAddress}
+              Pickup: {trip.ride.originAddress || trip.ride.originCity}
               <br />
-              Drop: {trip.ride.destinationAddress}
+              Drop: {trip.ride.destinationAddress || trip.ride.destinationCity}
             </div>
           </div>
         </div>

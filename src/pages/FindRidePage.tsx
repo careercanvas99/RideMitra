@@ -113,7 +113,7 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
         <div className="lg:col-span-3">
           <LocationInput
             label="Leaving From"
-            placeholder="Any city in India (e.g. Delhi, Mumbai)"
+            placeholder="Hyderabad"
             value={from}
             onChange={handleFromInput}
             onSelectLocation={(loc) => {
@@ -127,7 +127,7 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
         <div className="lg:col-span-3">
           <LocationInput
             label="Going To"
-            placeholder="Any destination (e.g. Jaipur, Bengaluru)"
+            placeholder="Bengaluru"
             value={to}
             onChange={handleToInput}
             onSelectLocation={(loc) => {
