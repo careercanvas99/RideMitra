@@ -96,14 +96,14 @@ export async function getCashfreeCredentials(): Promise<CashfreeCredentials> {
   const envAppId = (process.env.CASHFREE_APP_ID || '').trim();
   const envSecretKey = (process.env.CASHFREE_SECRET_KEY || '').trim();
   const envMode = (process.env.CASHFREE_ENV || '').trim().toLowerCase();
-  const envApiVersion = (process.env.CASHFREE_API_VERSION || '2023-08-01').trim();
+  const envApiVersion = (process.env.CASHFREE_API_VERSION || '2025-01-01').trim();
 
   const appId = dbAppId || envAppId;
   const secretKey = dbSecretKey || envSecretKey;
   const rawEnv = dbEnv || envMode || (secretKey.startsWith('cfsk_ma_prod_') ? 'production' : 'sandbox');
   const environment: 'production' | 'sandbox' =
     rawEnv === 'production' || rawEnv === 'prod' || rawEnv === 'live' ? 'production' : 'sandbox';
-  const apiVersion = dbApiVersion || envApiVersion || '2023-08-01';
+  const apiVersion = dbApiVersion || envApiVersion || '2025-01-01';
   const baseUrl =
     environment === 'production'
       ? 'https://api.cashfree.com/pg'

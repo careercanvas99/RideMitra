@@ -89,9 +89,9 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
             {/* Primary Search Form */}
             <form
               onSubmit={handleSubmit}
-              className="bg-white text-[#172033] rounded-2xl p-4 sm:p-5 shadow-lg grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3 items-end"
+              className="bg-white text-[#172033] rounded-2xl p-4 sm:p-5 shadow-lg grid grid-cols-1 sm:grid-cols-12 gap-3 items-end"
             >
-              <div className="lg:col-span-3">
+              <div className="sm:col-span-6 min-w-0">
                 <LocationInput
                   label="Leaving From"
                   placeholder="Delhi, Mumbai, Hyderabad..."
@@ -105,7 +105,7 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
                   mapsEnabled={mapsEnabled}
                 />
               </div>
-              <div className="lg:col-span-3">
+              <div className="sm:col-span-6 min-w-0">
                 <LocationInput
                   label="Going To"
                   placeholder="Jaipur, Pune, Bengaluru..."
@@ -118,7 +118,7 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
                   mapsEnabled={mapsEnabled}
                 />
               </div>
-              <div className="lg:col-span-2">
+              <div className="sm:col-span-4 min-w-0">
                 <label className="block text-xs font-semibold text-slate-600 mb-1.5">
                   Travel Date
                 </label>
@@ -128,11 +128,11 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
                     type="date"
                     value={date}
                     onChange={(e) => setDate(e.target.value)}
-                    className="w-full h-11 pl-9 pr-2 rounded-xl border border-slate-200 bg-white text-sm text-[#172033]"
+                    className="w-full h-11 pl-9 pr-2.5 rounded-xl border border-slate-200 bg-white text-sm text-[#172033]"
                   />
                 </div>
               </div>
-              <div className="lg:col-span-2">
+              <div className="sm:col-span-4 min-w-0">
                 <label className="block text-xs font-semibold text-slate-600 mb-1.5">
                   Passengers
                 </label>
@@ -141,7 +141,7 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
                   <select
                     value={seats}
                     onChange={(e) => setSeats(Number(e.target.value))}
-                    className="w-full h-11 pl-9 pr-2 rounded-xl border border-slate-200 bg-white text-sm font-medium text-[#172033]"
+                    className="w-full h-11 pl-9 pr-2.5 rounded-xl border border-slate-200 bg-white text-sm font-medium text-[#172033]"
                   >
                     {[1, 2, 3, 4].map((n) => (
                       <option key={n} value={n}>
@@ -151,10 +151,10 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
                   </select>
                 </div>
               </div>
-              <div className="sm:col-span-2 lg:col-span-2">
+              <div className="sm:col-span-4 min-w-0">
                 <button
                   type="submit"
-                  className="w-full h-11 rounded-xl bg-[#20A66A] hover:bg-[#1a8d59] text-white font-semibold text-sm transition-colors cursor-pointer whitespace-nowrap px-4"
+                  className="w-full h-11 rounded-xl bg-[#20A66A] hover:bg-[#1a8d59] text-white font-semibold text-sm transition-colors cursor-pointer whitespace-nowrap px-4 flex items-center justify-center"
                 >
                   Search Rides
                 </button>
@@ -331,7 +331,7 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
               <CheckCircle2 className="w-5 h-5 text-[#20A66A]" />
               <div className="font-semibold text-sm text-[#14213D]">Cashfree Payment Gateway</div>
               <p className="text-xs text-slate-500">
-                Pay full fare via Cashfree PG only after the trip starts, with 10% per-person commission and direct driver bank payouts.
+                Pay full fare via Cashfree PG only after the trip is completed, with 10% per-person commission and direct driver bank payouts.
               </p>
             </div>
           </div>

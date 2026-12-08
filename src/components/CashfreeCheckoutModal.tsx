@@ -46,6 +46,7 @@ export interface CashfreeInitPayload {
   amountPaise: number;
   amountInr: string;
   rideCount?: number;
+  apiVersion?: string;
 }
 
 interface CashfreeCheckoutModalProps {
@@ -476,7 +477,9 @@ export function CashfreeCheckoutModal({
 
           <div className="pt-2 border-t border-slate-100 flex items-center gap-1.5 text-[11px] text-slate-500">
             <ShieldCheck className="w-3.5 h-3.5 text-[#20A66A] shrink-0" />
-            <span>Cashfree PG v2023-08-01 server-side order &amp; signature verification</span>
+            <span>
+              Cashfree PG v{initData.apiVersion || '2025-01-01'} server-side order &amp; webhook signature verification
+            </span>
           </div>
         </div>
       </div>

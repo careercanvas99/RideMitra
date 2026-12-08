@@ -160,10 +160,10 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
             ))}
           </select>
         </div>
-        <div className="lg:col-span-2 flex gap-2">
+        <div className="sm:col-span-2 lg:col-span-2 flex gap-2 min-w-0">
           <button
             type="submit"
-            className="flex-1 h-11 rounded-xl bg-[#20A66A] hover:bg-[#1a8d59] text-white text-sm font-semibold cursor-pointer"
+            className="flex-1 min-w-0 h-11 px-3 rounded-xl bg-[#20A66A] hover:bg-[#1a8d59] text-white text-sm font-semibold cursor-pointer whitespace-nowrap"
           >
             Search
           </button>
@@ -183,7 +183,7 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
               setMinRating(0);
               setSortBy('departure_asc');
             }}
-            className="h-11 px-3 rounded-xl border border-slate-200 text-xs font-semibold text-slate-600 hover:bg-slate-50 cursor-pointer"
+            className="h-11 px-3 rounded-xl border border-slate-200 text-xs font-semibold text-slate-600 hover:bg-slate-50 cursor-pointer whitespace-nowrap shrink-0"
           >
             Reset
           </button>

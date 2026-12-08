@@ -51,6 +51,50 @@ export function InfoPage({ page }: { page: AppPage; onNavigate?: (p: AppPage) =>
             </div>
           ))}
         </div>
+
+        {/* Cashfree Hosted Checkout Payment Process Documentation */}
+        <section className="bg-white rounded-2xl border border-slate-200 p-6 sm:p-8 space-y-6">
+          <div className="space-y-1.5">
+            <h2 className="text-xl font-bold text-[#14213D]">
+              Cashfree Payment Process Documentation (Web Integration)
+            </h2>
+            <p className="text-sm text-slate-600 leading-relaxed">
+              RideMitra integrates Cashfree&apos;s prebuilt PCI-compliant Hosted Checkout supporting 120+ payment methods across UPI, UPI QR, Credit/Debit Cards, NetBanking, and Wallets. Payments are unlocked strictly after trip completion and verified server-side.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+            <div className="rounded-xl border border-slate-200 bg-[#F8FAFC] p-5 space-y-2">
+              <div className="text-xs font-bold uppercase tracking-wider text-[#20A66A]">
+                Step 1 · Server-Side
+              </div>
+              <h3 className="text-sm font-bold text-[#14213D]">Create Order</h3>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                After the driver marks the trip completed, the RideMitra backend creates a Cashfree order (POST /pg/orders, API v2025-01-01) using server-side credentials, generating an order_id, payment_session_id, and hosted checkout session URL with signed return_url and webhook notify_url.
+              </p>
+            </div>
+
+            <div className="rounded-xl border border-slate-200 bg-[#F8FAFC] p-5 space-y-2">
+              <div className="text-xs font-bold uppercase tracking-wider text-[#20A66A]">
+                Step 2 · Client-Side
+              </div>
+              <h3 className="text-sm font-bold text-[#14213D]">Open Cashfree Checkout</h3>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                Clicking PAY NOW opens Cashfree&apos;s Hosted Checkout page (supporting _blank / _self redirect checkout and _modal on whitelisted domains) via cashfree.js v3 so passengers never enter sensitive card or UPI PIN details inside RideMitra.
+              </p>
+            </div>
+
+            <div className="rounded-xl border border-slate-200 bg-[#F8FAFC] p-5 space-y-2">
+              <div className="text-xs font-bold uppercase tracking-wider text-[#20A66A]">
+                Step 3 · Server-Side
+              </div>
+              <h3 className="text-sm font-bold text-[#14213D]">Confirm &amp; Reconcile Payment</h3>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                Frontend button clicks never mark a ride paid. Backend verification (GET /pg/orders/:id, /payments, and HMAC-SHA256 webhooks) confirms order_status = PAID, issues a receipt (RM-RCPT-*), notifies the driver via Supabase Realtime, and triggers the 90% driver bank payout.
+              </p>
+            </div>
+          </div>
+        </section>
       </div>
     );
   }
