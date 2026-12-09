@@ -36,6 +36,7 @@ export interface SystemStatus {
   mailConfigured: boolean;
   mailProvider: string;
   cashfreeConfigured: boolean;
+  paymentGatewayName: string;
 }
 
 export interface AdminUserSessionInfo {
@@ -222,6 +223,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     mailConfigured: false,
     mailProvider: 'supabase',
     cashfreeConfigured: false,
+    paymentGatewayName: 'Online Payment',
   });
 
   const sessionRef = useRef<Session | null>(null);
@@ -286,6 +288,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           mailConfigured: Boolean(d.mailConfigured),
           mailProvider: String(d.mailProvider || 'supabase'),
           cashfreeConfigured: Boolean(d.cashfreeConfigured),
+          paymentGatewayName: String(d.paymentGatewayName || 'Online Payment'),
         });
       }
     } catch {

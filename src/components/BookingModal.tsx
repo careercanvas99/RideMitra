@@ -21,9 +21,11 @@ interface BookingModalProps {
 export function BookingModal({ ride, onClose, onSuccess, onNavigate }: BookingModalProps) {
   const {
     profile,
+    systemStatus,
     authFetch,
     showToast,
   } = useAuth();
+  const gwName = systemStatus?.paymentGatewayName || 'Online Payment';
   const [seatsBooked, setSeatsBooked] = useState(1);
   const [pickupStop, setPickupStop] = useState(ride.originCity);
   const [dropoffStop, setDropoffStop] = useState(ride.destinationCity);
@@ -102,7 +104,7 @@ export function BookingModal({ ride, onClose, onSuccess, onNavigate }: BookingMo
       setStep('done');
       showToast(
         ride.instantBook
-          ? 'Seat confirmed! Pay full fare via Cashfree after the driver completes the trip.'
+          ? `Seat confirmed! Pay full fare via ${gwName} after the driver completes the trip.`
           : 'Seat request sent! Driver mobile unlocks upon acceptance & payment opens after trip completion.',
         'success'
       );
@@ -236,19 +238,19 @@ export function BookingModal({ ride, onClose, onSuccess, onNavigate }: BookingMo
                 <span className="font-mono tabular-nums text-[#20A66A]">₹0</span>
               </div>
               <div className="flex justify-between text-xs text-slate-600">
-                <span>Full Fare via Cashfree (Unlocks After Trip Completion)</span>
+                <span>Full Fare via {gwName} (Unlocks After Trip Completion)</span>
                 <span className="font-mono font-bold text-[#14213D]">
                   {formatINR(preview.commissionableAmountPaise)}
                 </span>
               </div>
             </div>
 
-            {/* Cashfree Post-Trip-Completion Policy Box */}
+            {/* Post-Trip-Completion Policy Box */}
             <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 p-3.5 space-y-1.5">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2 text-xs font-bold text-[#14213D]">
                   <CreditCard className="w-4 h-4 text-[#20A66A]" />
-                  <span>Cashfree Payment Gateway</span>
+                  <span>{gwName}</span>
                 </div>
                 <span className="text-[11px] font-semibold text-[#20A66A]">
                   Zero Upfront Charge
@@ -257,7 +259,7 @@ export function BookingModal({ ride, onClose, onSuccess, onNavigate }: BookingMo
               <p className="text-[11px] text-slate-600 flex items-start gap-1.5">
                 <Clock className="w-3.5 h-3.5 text-[#20A66A] shrink-0 mt-0.5" />
                 <span>
-                  You cannot pay before the trip finishes. Reserve your seat now—the driver&apos;s mobile number unlocks as soon as the driver accepts, and full Cashfree payment opens once the driver marks the trip completed.
+                  You cannot pay before the trip finishes. Reserve your seat now—the driver&apos;s mobile number unlocks as soon as the driver accepts, and {gwName} opens once the driver marks the trip completed.
                 </span>
               </p>
             </div>
@@ -322,7 +324,7 @@ export function BookingModal({ ride, onClose, onSuccess, onNavigate }: BookingMo
                 </span>
               </div>
               <div className="px-3.5 py-2 flex justify-between">
-                <span className="text-slate-500">Full Trip Fare (Cashfree PG)</span>
+                <span className="text-slate-500">Full Trip Fare ({gwName})</span>
                 <span className="font-mono font-bold text-[#14213D]">
                   {formatINR(bookedSummary.totalPayablePaise)}
                 </span>
@@ -346,7 +348,7 @@ export function BookingModal({ ride, onClose, onSuccess, onNavigate }: BookingMo
             <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3 text-[11px] text-slate-700 flex items-start gap-2">
               <ShieldCheck className="w-4 h-4 text-[#20A66A] shrink-0 mt-0.5" />
               <span>
-                Open your <strong>Passenger Dashboard</strong> once the driver marks the trip completed to pay securely via Cashfree PG.
+                Open your <strong>Passenger Dashboard</strong> once the driver marks the trip completed to pay securely via {gwName}.
               </span>
             </div>
 

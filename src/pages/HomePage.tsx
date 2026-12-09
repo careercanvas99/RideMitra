@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { ArrowRight, Calendar, CheckCircle2, MapPin, Navigation, Shield, Users } from 'lucide-react';
 import { LocationInput } from '../components/LocationInput';
 import { MapsView } from '../components/MapsView';
+import { useAuth } from '../context/AuthContext';
 import { findCityCoordinates, matchCityCoordinates, POPULAR_CORRIDORS } from '../lib/indianCities';
 import { AppPage } from '../types/ridemitra';
 
@@ -13,6 +14,8 @@ interface HomePageProps {
 }
 
 export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: HomePageProps) {
+  const { systemStatus } = useAuth();
+  const gwName = systemStatus?.paymentGatewayName || 'Online Payment';
   const [from, setFrom] = useState('');
   const [to, setTo] = useState('');
   const [fromCoords, setFromCoords] = useState<{ lat: number; lng: number; label: string } | null>(null);
@@ -329,9 +332,9 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
             </div>
             <div className="p-4 rounded-xl bg-white border border-slate-200 space-y-1">
               <CheckCircle2 className="w-5 h-5 text-[#20A66A]" />
-              <div className="font-semibold text-sm text-[#14213D]">Cashfree Payment Gateway</div>
+              <div className="font-semibold text-sm text-[#14213D]">{gwName}</div>
               <p className="text-xs text-slate-500">
-                Pay full fare via Cashfree PG only after the trip is completed, with 10% per-person commission and direct driver bank payouts.
+                Pay full fare via {gwName} only after the trip is completed, with 10% per-person commission and direct driver bank payouts.
               </p>
             </div>
           </div>

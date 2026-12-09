@@ -250,15 +250,28 @@ async function ensureCoreAuthSchema(): Promise<void> {
         CREATE TABLE IF NOT EXISTS public.payment_gateway_configs (
           id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
           provider text NOT NULL UNIQUE,
+          display_name text NOT NULL DEFAULT 'Online Payment',
           environment text NOT NULL DEFAULT 'production',
           app_id text NOT NULL,
           secret_key text NOT NULL,
-          api_version text NOT NULL DEFAULT '2023-08-01',
+          api_version text NOT NULL DEFAULT '2025-01-01',
           is_active boolean NOT NULL DEFAULT true,
           created_at timestamptz NOT NULL DEFAULT now(),
           updated_at timestamptz NOT NULL DEFAULT now()
         )
       `);
+    } else {
+      const pgColsRes = await db.execute(sql`
+        SELECT column_name
+        FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'payment_gateway_configs'
+      `);
+      const pgCols = new Set(
+        (pgColsRes.rows || []).map((r: any) => String(r.column_name || ''))
+      );
+      if (!pgCols.has('display_name')) {
+        await runOptionalDdl(sql`ALTER TABLE public.payment_gateway_configs ADD COLUMN IF NOT EXISTS display_name text NOT NULL DEFAULT 'Online Payment'`);
+      }
     }
 
     if (existingTables.has('profiles')) {
@@ -314,6 +327,19 @@ async function ensureCoreAuthSchema(): Promise<void> {
       if (!drvCols.has('bank_details_verified')) {
         await runOptionalDdl(sql`ALTER TABLE public.driver_profiles ADD COLUMN IF NOT EXISTS bank_details_verified boolean NOT NULL DEFAULT false`);
       }
+      // Driver bank & UPI details are self-service and active immediately without admin approval
+      await runOptionalDdl(sql`
+        UPDATE public.driver_profiles
+        SET bank_details_verified = true
+        WHERE bank_details_verified = false
+          AND (
+            NULLIF(TRIM(upi_id), '') IS NOT NULL
+            OR (
+              NULLIF(TRIM(bank_account_number), '') IS NOT NULL
+              AND NULLIF(TRIM(bank_ifsc_code), '') IS NOT NULL
+            )
+          )
+      `);
     }
 
     if (existingTables.has('driver_payouts')) {
@@ -442,7 +468,7 @@ export async function runSeedIfEmpty(): Promise<void> {
       bankAccountNumber: '50200084910234',
       bankIfsc: 'HDFC0000512',
       paymentInstructions:
-        'All RideMitra passenger fares (paid only after trip start) and driver settlements are processed via Cashfree Payment Gateway.',
+        'All RideMitra passenger fares (paid only after trip completion) and driver settlements are processed securely via our Online Payment Gateway.',
       qrCodeDataUrl,
     });
   }
@@ -502,7 +528,7 @@ export async function runSeedIfEmpty(): Promise<void> {
         name: 'Finance & Settlements Lead',
         slug: 'finance_lead',
         description:
-          'Manage tripwise Cashfree payments, driver bank payouts & EOD settlements, commission rules, wallets, and revenue reports.',
+          'Manage tripwise online payments, driver bank & UPI payouts & EOD settlements, commission rules, wallets, and revenue reports.',
         permissions: [
           'dashboard',
           'tripwise_payments',

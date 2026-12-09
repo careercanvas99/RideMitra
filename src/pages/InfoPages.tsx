@@ -14,7 +14,9 @@ export function InfoPage({ page }: { page: AppPage; onNavigate?: (p: AppPage) =>
     profile,
     showToast,
     authFetch,
+    systemStatus,
   } = useAuth();
+  const gwName = systemStatus?.paymentGatewayName || 'Online Payment';
 
   const [contactName, setContactName] = useState('');
   const [contactEmail, setContactEmail] = useState('');
@@ -38,11 +40,11 @@ export function InfoPage({ page }: { page: AppPage; onNavigate?: (p: AppPage) =>
             },
             {
               step: '02. Reserve Seat & Unlock Driver Contact',
-              desc: 'Reserve your seat with zero upfront charge. As soon as the driver accepts your request, the driver mobile number unlocks. Full fare payment via Cashfree PG opens only once the driver marks the trip completed.',
+              desc: `Reserve your seat with zero upfront charge. As soon as the driver accepts your request, the driver mobile number unlocks. Full fare payment via ${gwName} opens only once the driver marks the trip completed.`,
             },
             {
               step: '03. Complete & Auto-Settle Bank Payout',
-              desc: 'Pay securely through Cashfree Payment Gateway after trip completion. Instant Realtime confirmation notifies the driver, 10% platform commission per person is reconciled, and 90% net earnings are released to the driver bank account (or by End of Day).',
+              desc: `Pay securely through ${gwName} after trip completion. Instant Realtime confirmation notifies the driver, 10% platform commission per person is reconciled, and 90% net earnings are released to the driver bank account (or by End of Day).`,
             },
           ].map((s) => (
             <div key={s.step} className="bg-white rounded-2xl border border-slate-200 p-6 space-y-2">
@@ -52,14 +54,14 @@ export function InfoPage({ page }: { page: AppPage; onNavigate?: (p: AppPage) =>
           ))}
         </div>
 
-        {/* Cashfree Hosted Checkout Payment Process Documentation */}
+        {/* Hosted Checkout Payment Process Documentation */}
         <section className="bg-white rounded-2xl border border-slate-200 p-6 sm:p-8 space-y-6">
           <div className="space-y-1.5">
             <h2 className="text-xl font-bold text-[#14213D]">
-              Cashfree Payment Process Documentation (Web Integration)
+              {gwName} Process Documentation (Web Integration)
             </h2>
             <p className="text-sm text-slate-600 leading-relaxed">
-              RideMitra integrates Cashfree&apos;s prebuilt PCI-compliant Hosted Checkout supporting 120+ payment methods across UPI, UPI QR, Credit/Debit Cards, NetBanking, and Wallets. Payments are unlocked strictly after trip completion and verified server-side.
+              RideMitra integrates prebuilt PCI-compliant Hosted Checkout via {gwName} supporting 120+ payment methods across UPI, UPI QR, Credit/Debit Cards, NetBanking, and Wallets. Payments are unlocked strictly after trip completion and verified server-side.
             </p>
           </div>
 
@@ -70,7 +72,7 @@ export function InfoPage({ page }: { page: AppPage; onNavigate?: (p: AppPage) =>
               </div>
               <h3 className="text-sm font-bold text-[#14213D]">Create Order</h3>
               <p className="text-xs text-slate-600 leading-relaxed">
-                After the driver marks the trip completed, the RideMitra backend creates a Cashfree order (POST /pg/orders, API v2025-01-01) using server-side credentials, generating an order_id, payment_session_id, and hosted checkout session URL with signed return_url and webhook notify_url.
+                After the driver marks the trip completed, the RideMitra backend creates a gateway order using server-side credentials, generating an order_id, payment_session_id, and hosted checkout session URL with signed return_url and webhook notify_url.
               </p>
             </div>
 
@@ -78,9 +80,9 @@ export function InfoPage({ page }: { page: AppPage; onNavigate?: (p: AppPage) =>
               <div className="text-xs font-bold uppercase tracking-wider text-[#20A66A]">
                 Step 2 · Client-Side
               </div>
-              <h3 className="text-sm font-bold text-[#14213D]">Open Cashfree Checkout</h3>
+              <h3 className="text-sm font-bold text-[#14213D]">Open {gwName} Checkout</h3>
               <p className="text-xs text-slate-600 leading-relaxed">
-                Clicking PAY NOW opens Cashfree&apos;s Hosted Checkout page (supporting _blank / _self redirect checkout and _modal on whitelisted domains) via cashfree.js v3 so passengers never enter sensitive card or UPI PIN details inside RideMitra.
+                Clicking PAY NOW opens the Hosted Checkout page (supporting _blank / _self redirect checkout and _modal on whitelisted domains) so passengers never enter sensitive card or UPI PIN details inside RideMitra.
               </p>
             </div>
 

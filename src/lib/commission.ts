@@ -38,7 +38,7 @@ export const DRIVER_WARNING_MESSAGE =
   'Commission payment is pending for 1 completed ride. Clear your dues soon to avoid ride booking suspension at 2 unpaid rides.';
 
 export const DRIVER_VERIFICATION_MESSAGE =
-  'Your Cashfree PG commission settlement is awaiting Admin verification. New ride bookings stay paused until approval.';
+  'Your online commission settlement is awaiting verification. New ride bookings stay paused until completion.';
 
 /**
  * Pure integer-paise commission calculator.

@@ -181,13 +181,13 @@ function getAccountStatusLabel(
 function formatPayoutStatusLabel(status: string): string {
   switch (status) {
     case 'released':
-      return 'Released to Bank';
+      return 'Released to Bank / UPI';
     case 'scheduled_eod':
       return 'EOD Scheduled (11:59 PM IST)';
     case 'ready_for_release':
       return 'Ready for Release';
     case 'bank_details_required':
-      return 'Bank Details Required';
+      return 'Bank / UPI Details Required';
     case 'awaiting_rider_payment':
       return 'Awaiting Rider Payment';
     default:
@@ -196,7 +196,8 @@ function formatPayoutStatusLabel(status: string): string {
 }
 
 export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) => void }) {
-  const { authUser, profile, authFetch, refreshProfile, showToast } = useAuth();
+  const { authUser, profile, authFetch, refreshProfile, showToast, systemStatus } = useAuth();
+  const gwName = systemStatus.paymentGatewayName || 'Online Payment';
   const [data, setData] = useState<DriverDashboardData | null>(null);
   const [walletData, setWalletData] = useState<DriverWalletData | null>(null);
   const [tripwiseData, setTripwiseData] = useState<TripwisePaymentsResponse | null>(null);
@@ -494,7 +495,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
         <div className="bg-white rounded-2xl border border-slate-200 p-8 space-y-4">
           <h1 className="text-xl font-bold text-[#14213D]">Sign In Required</h1>
           <p className="text-sm text-slate-600">
-            Sign in to manage your published rides, tripwise Cashfree PG payments, bank payouts, and 10% Commission Wallet.
+            Sign in to manage your published rides, tripwise {gwName} records, bank &amp; UPI payouts, and 10% Commission Wallet.
           </p>
           <button
             type="button"
@@ -518,38 +519,6 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
     );
   }
 
-  if (!data?.registered) {
-    return (
-      <div className="max-w-xl mx-auto px-4 py-16 text-center">
-        <div className="bg-white rounded-2xl border border-slate-200 p-8 space-y-4">
-          <h1 className="text-xl font-bold text-[#14213D]">Not Registered as a Driver Yet</h1>
-          <p className="text-sm text-slate-600">
-            Complete a quick driver &amp; vehicle verification on your existing RideMitra account to start offering seats.
-          </p>
-          <button
-            type="button"
-            onClick={() => onNavigate('offer')}
-            className="px-6 py-2.5 rounded-xl bg-[#20A66A] text-white text-sm font-semibold cursor-pointer"
-          >
-            Complete Driver Registration
-          </button>
-        </div>
-      </div>
-    );
-  }
-
-  const wallet = walletData?.wallet;
-  const accountStatus: DriverAccountStatus =
-    wallet?.accountStatus || data.driverProfile?.accountStatus || 'active';
-  const unpaidCount = wallet?.unpaidCompletedRidesCount ?? data.summary?.unpaidCompletedRidesCount ?? 0;
-  const pendingPaise = wallet?.pendingCommissionPaise ?? data.summary?.pendingCommissionPaise ?? 0;
-  const isBlocked =
-    accountStatus === 'temporarily_restricted' || accountStatus === 'payment_verification';
-  const hasPendingSettlementSubmission = (walletData?.settlements || []).some(
-    (s) => s.status === 'payment_verification'
-  );
-  const payouts = data.payouts || [];
-
   const handleSaveBankAccount = async (e: React.FormEvent) => {
     e.preventDefault();
     setSavingBank(true);
@@ -566,27 +535,156 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
       });
       const d = await res.json().catch(() => ({}));
       if (!res.ok) {
-        showToast(d.error || 'Could not save bank account details.', 'error');
+        showToast(d.error || 'Could not save bank & UPI details.', 'error');
         return;
       }
       setBankAccountNumber('');
       if (d.bankAccount) {
+        setBankHolderName(d.bankAccount.bankAccountHolderName || bankHolderName);
         setBankAccountMasked(d.bankAccount.bankAccountNumberMasked || '');
+        setBankIfscCode(d.bankAccount.bankIfscCode || '');
+        setBankName(d.bankAccount.bankName || '');
+        setDriverUpiId(d.bankAccount.upiId || '');
         setBankVerified(Boolean(d.bankAccount.bankDetailsVerified));
       }
       showToast(
         d.releasedPendingPayouts > 0
-          ? `Bank account saved & ${d.releasedPendingPayouts} completed trip payout(s) released!`
-          : 'Driver bank account saved for post-trip & End-of-Day payouts.',
+          ? `Bank & UPI details saved (no admin approval needed) & ${d.releasedPendingPayouts} payout(s) released!`
+          : 'Driver Bank & UPI details saved and activated immediately — no admin approval required.',
         'success'
       );
-      await loadDashboard();
+      await Promise.all([loadDashboard(), refreshProfile()]);
     } catch {
-      showToast('Network error saving bank account details.', 'error');
+      showToast('Network error saving bank & UPI details.', 'error');
     } finally {
       setSavingBank(false);
     }
   };
+
+  if (!data?.registered) {
+    return (
+      <div className="max-w-3xl mx-auto px-4 py-12 space-y-6">
+        <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center space-y-4">
+          <h1 className="text-xl font-bold text-[#14213D]">Add Your Vehicle or Payout Details</h1>
+          <p className="text-sm text-slate-600">
+            Save your Bank Account or UPI ID below anytime (no admin approval required), or register your driving licence and vehicle to publish rides.
+          </p>
+          <button
+            type="button"
+            onClick={() => onNavigate('offer')}
+            className="px-6 py-2.5 rounded-xl bg-[#20A66A] text-white text-sm font-semibold cursor-pointer"
+          >
+            Add Vehicle &amp; Licence to Offer Rides
+          </button>
+        </div>
+
+        <section className="bg-white rounded-2xl border border-slate-200 p-6 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-xl bg-emerald-50 border border-emerald-200 text-[#0B7A53] flex items-center justify-center">
+                <Building2 className="w-4 h-4" />
+              </div>
+              <div>
+                <h2 className="text-base font-bold text-[#14213D]">
+                  Driver Bank &amp; UPI Payout Details (No Admin Approval Needed)
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Enter your Bank Account, your UPI ID, or both. Details become active immediately.
+                </p>
+              </div>
+            </div>
+            <span className="text-xs font-bold px-3 py-1 rounded-lg border bg-emerald-50 border-emerald-200 text-[#0B7A53]">
+              Instant Self-Service
+            </span>
+          </div>
+
+          <form onSubmit={handleSaveBankAccount} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                Account Holder Name
+              </label>
+              <input
+                type="text"
+                value={bankHolderName}
+                onChange={(e) => setBankHolderName(e.target.value)}
+                placeholder="Full name as per bank"
+                className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                Account Number {bankAccountMasked ? `(${bankAccountMasked})` : ''}
+              </label>
+              <input
+                type="text"
+                value={bankAccountNumber}
+                onChange={(e) => setBankAccountNumber(e.target.value.replace(/\D/g, ''))}
+                placeholder={bankAccountMasked ? 'Enter new to update' : '8–20 digit account no.'}
+                className="w-full h-10 px-3 rounded-xl border border-slate-200 font-mono text-xs"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                IFSC Code
+              </label>
+              <input
+                type="text"
+                value={bankIfscCode}
+                onChange={(e) => setBankIfscCode(e.target.value.toUpperCase())}
+                placeholder="HDFC0000512"
+                className="w-full h-10 px-3 rounded-xl border border-slate-200 font-mono text-xs uppercase"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                Bank Name
+              </label>
+              <input
+                type="text"
+                value={bankName}
+                onChange={(e) => setBankName(e.target.value)}
+                placeholder="HDFC / SBI / ICICI"
+                className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                UPI ID (or Bank above)
+              </label>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={driverUpiId}
+                  onChange={(e) => setDriverUpiId(e.target.value)}
+                  placeholder="driver@upi"
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 font-mono text-xs"
+                />
+                <button
+                  type="submit"
+                  disabled={savingBank}
+                  className="h-10 px-4 rounded-xl bg-[#14213D] hover:bg-[#1e2f54] disabled:opacity-60 text-white text-xs font-semibold shrink-0 cursor-pointer"
+                >
+                  {savingBank ? 'Saving...' : 'Save'}
+                </button>
+              </div>
+            </div>
+          </form>
+        </section>
+      </div>
+    );
+  }
+
+  const wallet = walletData?.wallet;
+  const accountStatus: DriverAccountStatus =
+    wallet?.accountStatus || data.driverProfile?.accountStatus || 'active';
+  const unpaidCount = wallet?.unpaidCompletedRidesCount ?? data.summary?.unpaidCompletedRidesCount ?? 0;
+  const pendingPaise = wallet?.pendingCommissionPaise ?? data.summary?.pendingCommissionPaise ?? 0;
+  const isBlocked =
+    accountStatus === 'temporarily_restricted' || accountStatus === 'payment_verification';
+  const hasPendingSettlementSubmission = (walletData?.settlements || []).some(
+    (s) => s.status === 'payment_verification'
+  );
+  const payouts = data.payouts || [];
 
   const handlePayCommissionViaCashfree = async () => {
     setInitiatingCashfree(true);
@@ -597,7 +695,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
       });
       const d = await res.json().catch(() => ({}));
       if (!res.ok) {
-        showToast(d.error || 'Could not initiate Cashfree commission payment.', 'error');
+        showToast(d.error || `Could not initiate ${gwName} commission payment.`, 'error');
         return;
       }
       setCashfreeCommInit({
@@ -615,7 +713,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
         rideCount: d.rideCount,
       });
     } catch {
-      showToast('Network error connecting to Cashfree PG.', 'error');
+      showToast(`Network error connecting to ${gwName}.`, 'error');
     } finally {
       setInitiatingCashfree(false);
     }
@@ -657,7 +755,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
       }
       showToast(
         status === 'completed'
-          ? 'Trip completed! Passengers can now complete payment via Cashfree PG.'
+          ? `Trip completed! Passengers can now complete payment via ${gwName}.`
           : status === 'cancelled'
           ? 'Ride cancelled cleanly with ₹0 commission.'
           : 'Trip started! Live GPS enabled — payment unlocks once trip is marked completed.',
@@ -795,13 +893,16 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
               ) : (
                 <Clock className="w-4 h-4 text-amber-600" />
               )}
-              Licence: {data.driverProfile?.licenseNumber} (
-              {data.driverProfile?.licenseStatus === 'verified'
-                ? 'Verified'
-                : data.driverProfile?.licenseStatus === 'rejected'
-                ? 'Rejected'
-                : 'Verification Pending'}
-              )
+              Licence:{' '}
+              {data.driverProfile?.licenseNumber && data.driverProfile.licenseNumber !== 'PENDING_UPDATE'
+                ? `${data.driverProfile.licenseNumber} (${
+                    data.driverProfile?.licenseStatus === 'verified'
+                      ? 'Verified'
+                      : data.driverProfile?.licenseStatus === 'rejected'
+                      ? 'Rejected'
+                      : 'Verification Pending'
+                  })`
+                : 'Add Vehicle / Licence in Offer Ride'}
             </span>
             {data.vehicles[0] && (
               <>
@@ -837,8 +938,8 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
             >
               <IndianRupee className="w-3.5 h-3.5 text-emerald-200" />
               {initiatingCashfree
-                ? 'Connecting Cashfree...'
-                : `Pay Commission via Cashfree PG (${formatINR(pendingPaise)})`}
+                ? `Connecting ${gwName}...`
+                : `Pay Commission via ${gwName} (${formatINR(pendingPaise)})`}
             </button>
           )}
           <button
@@ -916,7 +1017,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
           }`}
         >
           <CreditCard className="w-3.5 h-3.5 text-[#20A66A]" />
-          <span>Tripwise Cashfree Payments ({tripwiseData?.summary.totalTrips ?? 0})</span>
+          <span>Tripwise {gwName} ({tripwiseData?.summary.totalTrips ?? 0})</span>
         </button>
         <button
           type="button"
@@ -1033,7 +1134,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
                 {wallet?.restrictionReason || DRIVER_RESTRICTION_MESSAGE}
               </p>
               <p className="text-xs text-red-700">
-                Your profile, trip history, and earnings are completely safe. Settle your pending balance via Cashfree PG to restore instant ride eligibility.
+                Your profile, trip history, and earnings are completely safe. Settle your pending balance via {gwName} to restore instant ride eligibility.
               </p>
             </div>
           </div>
@@ -1044,7 +1145,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
               onClick={handlePayCommissionViaCashfree}
               className="px-5 py-2.5 rounded-xl bg-red-700 hover:bg-red-800 text-white text-xs font-bold shrink-0 cursor-pointer"
             >
-              Pay {formatINR(pendingPaise)} via Cashfree PG
+              Pay {formatINR(pendingPaise)} via {gwName}
             </button>
           )}
         </div>
@@ -1080,7 +1181,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
               onClick={handlePayCommissionViaCashfree}
               className="px-4 py-2 rounded-xl bg-[#0B7A53] text-white text-xs font-semibold shrink-0 cursor-pointer"
             >
-              Pay {formatINR(pendingPaise)} via Cashfree PG
+              Pay {formatINR(pendingPaise)} via {gwName}
             </button>
           )}
         </div>
@@ -1138,7 +1239,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
                 <span>{realtimeLive ? 'Supabase Realtime Active' : 'Syncing Updates'}</span>
               </div>
               <div className="text-[11px] text-slate-500 mt-1">
-                Only Cashfree-verified payments mark successful
+                Only {gwName}-verified payments mark successful
               </div>
             </div>
           </div>
@@ -1176,7 +1277,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
                   No completed trip payment records yet
                 </p>
                 <p className="text-xs text-slate-500">
-                  Start your ride and click <strong>Mark Completed</strong> once passengers arrive. Payable entries appear here automatically and update live when passengers pay via Cashfree.
+                  Start your ride and click <strong>Mark Completed</strong> once passengers arrive. Payable entries appear here automatically and update live when passengers pay via {gwName}.
                 </p>
               </div>
             ) : (
@@ -1270,7 +1371,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
                           </td>
                           <td className="py-3 font-mono text-[11px]">
                             <div className="font-semibold text-[#14213D]">
-                              {isPaid ? txnRef : 'Pending Cashfree Verification'}
+                              {isPaid ? txnRef : `Pending ${gwName} Verification`}
                             </div>
                             {rp.receiptNumber && (
                               <div className="text-slate-500">Receipt: {rp.receiptNumber}</div>
@@ -1337,7 +1438,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
       {/* TAB: WALLET & BANK PAYOUTS */}
       {activeTab === 'wallet' && (
         <div className="space-y-6">
-          {/* Driver Bank Account Setup for Auto-Release / EOD Settlement */}
+          {/* Driver Bank Account & UPI Setup for Auto-Release / EOD Settlement (No Admin Approval Needed) */}
           <section className="bg-white rounded-2xl border border-slate-200 p-5 sm:p-6 space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <div className="flex items-center gap-2.5">
@@ -1346,34 +1447,33 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
                 </div>
                 <div>
                   <h2 className="text-base font-bold text-[#14213D]">
-                    Driver Bank Account for Trip Payouts (90% Net)
+                    Driver Bank &amp; UPI Details for Trip Payouts (90% Net)
                   </h2>
                   <p className="text-xs text-slate-500">
-                    When an entire trip is completed and rider payment is settled via Cashfree, 90% net fare is released here (or automatically by 11:59 PM IST End of Day).
+                    Add your Bank Account or UPI ID directly — activated immediately with no admin approval required. When a trip finishes and rider pays via {gwName}, 90% net fare is released here (or by 11:59 PM IST End of Day).
                   </p>
                 </div>
               </div>
               <span
-                className={`text-xs font-bold px-3 py-1 rounded-lg border ${
-                  bankVerified
+                className={`text-xs font-bold px-3 py-1 rounded-lg border shrink-0 ${
+                  bankVerified || bankAccountMasked || driverUpiId.trim()
                     ? 'bg-emerald-50 border-emerald-200 text-[#0B7A53]'
                     : 'bg-amber-50 border-amber-200 text-amber-800'
                 }`}
               >
-                {bankVerified
-                  ? `Verified · ${bankAccountMasked || 'Account Linked'}`
-                  : 'Bank Details Needed'}
+                {bankVerified || bankAccountMasked || driverUpiId.trim()
+                  ? `Active · ${bankAccountMasked || driverUpiId} (No Admin Approval Needed)`
+                  : 'Add Bank or UPI'}
               </span>
             </div>
 
             <form onSubmit={handleSaveBankAccount} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
               <div>
                 <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                  Account Holder Name *
+                  Account Holder Name
                 </label>
                 <input
                   type="text"
-                  required
                   value={bankHolderName}
                   onChange={(e) => setBankHolderName(e.target.value)}
                   placeholder="Full name as per bank"
@@ -1382,11 +1482,10 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
               </div>
               <div>
                 <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                  Account Number {bankAccountMasked ? `(${bankAccountMasked})` : '*'}
+                  Account Number {bankAccountMasked ? `(${bankAccountMasked})` : ''}
                 </label>
                 <input
                   type="text"
-                  required={!bankAccountMasked}
                   value={bankAccountNumber}
                   onChange={(e) => setBankAccountNumber(e.target.value.replace(/\D/g, ''))}
                   placeholder={bankAccountMasked ? 'Enter new to update' : '8–20 digit account no.'}
@@ -1395,11 +1494,10 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
               </div>
               <div>
                 <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                  IFSC Code *
+                  IFSC Code
                 </label>
                 <input
                   type="text"
-                  required
                   value={bankIfscCode}
                   onChange={(e) => setBankIfscCode(e.target.value.toUpperCase())}
                   placeholder="HDFC0000512"
@@ -1408,11 +1506,10 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
               </div>
               <div>
                 <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                  Bank Name *
+                  Bank Name
                 </label>
                 <input
                   type="text"
-                  required
                   value={bankName}
                   onChange={(e) => setBankName(e.target.value)}
                   placeholder="HDFC / SBI / ICICI"
@@ -1421,7 +1518,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
               </div>
               <div>
                 <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                  UPI ID (Optional)
+                  UPI ID (or Bank details)
                 </label>
                 <div className="flex gap-2">
                   <input
@@ -1442,14 +1539,14 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
               </div>
             </form>
 
-            {/* Bank Payouts Ledger */}
+            {/* Bank & UPI Payouts Ledger */}
             <div className="pt-2 border-t border-slate-100 space-y-2.5">
               <h3 className="text-sm font-bold text-[#14213D]">
-                Completed Trip Bank Payouts ({payouts.length})
+                Completed Trip Bank &amp; UPI Payouts ({payouts.length})
               </h3>
               {payouts.length === 0 ? (
                 <p className="text-xs text-slate-500">
-                  No completed trip bank payouts yet. Complete a trip with Cashfree-paid riders to view payout releases and End-of-Day settlements here.
+                  No completed trip payouts yet. Complete a trip with {gwName}-paid riders to view payout releases and End-of-Day settlements here.
                 </p>
               ) : (
                 <div className="overflow-x-auto">
@@ -1529,7 +1626,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
                     Driver Commission Wallet (90% / 10% Per-Person Split)
                   </h2>
                   <p className="text-xs text-slate-500">
-                    Track completed rides, Cashfree PG collections, driver earnings, and instant Cashfree PG commission settlements.
+                    Track completed rides, {gwName} collections, driver earnings, and instant {gwName} commission settlements.
                   </p>
                 </div>
               </div>
@@ -1551,7 +1648,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
                     className="px-3.5 py-2 rounded-xl bg-[#0B7A53] hover:bg-[#096444] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                   >
                     <CreditCard className="w-3.5 h-3.5 text-emerald-200" />
-                    {initiatingCashfree ? 'Opening Cashfree...' : 'Pay Commission via Cashfree PG'}
+                    {initiatingCashfree ? `Opening ${gwName}...` : `Pay Commission via ${gwName}`}
                   </button>
                 )}
               </div>
@@ -1566,7 +1663,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
                     {unpaidCount === 1 ? '' : 's'})
                   </div>
                   <p className="text-xs text-slate-600">
-                    Settle directly using Cashfree Payment Gateway (UPI, Wallets, Cards, NetBanking) for instant server-side verification and automatic eligibility restoration.
+                    Settle directly using {gwName} (UPI, Wallets, Cards, NetBanking) for instant server-side verification and automatic eligibility restoration.
                   </p>
                 </div>
                 <button
@@ -1576,7 +1673,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
                   className="px-4 py-2 rounded-xl bg-[#0B7A53] hover:bg-[#096444] text-white text-xs font-bold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
                 >
                   <CreditCard className="w-3.5 h-3.5 text-emerald-200" />
-                  {initiatingCashfree ? 'Starting...' : `Pay ${formatINR(pendingPaise)} via Cashfree PG`}
+                  {initiatingCashfree ? 'Starting...' : `Pay ${formatINR(pendingPaise)} via ${gwName}`}
                 </button>
               </div>
             )}
@@ -1676,12 +1773,12 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
                     <thead>
                       <tr className="border-b border-slate-200 text-slate-500">
                         <th className="py-2 pr-4">Ride / Corridor</th>
-                        <th className="py-2 pr-4">Passenger &amp; Cashfree Status</th>
+                        <th className="py-2 pr-4">Passenger &amp; Payment Status</th>
                         <th className="py-2 pr-4 text-right">Trip Fare</th>
                         <th className="py-2 pr-4 text-right">Driver (90%)</th>
                         <th className="py-2 pr-4 text-right">Commission (10%)</th>
                         <th className="py-2 pr-4">Commission Status</th>
-                        <th className="py-2">Cashfree Ref / Date</th>
+                        <th className="py-2">Payment Ref / Date</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
@@ -1698,7 +1795,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
                             <td className="py-2.5 pr-4">
                               <div className="font-medium text-[#14213D]">{t.passengerName}</div>
                               <div className="text-[11px] text-slate-500">
-                                {formatCashfreeStatusLabel(t.bookingPaymentStatus)}
+                                {formatCashfreeStatusLabel(t.bookingPaymentStatus, gwName)}
                               </div>
                             </td>
                             <td className="py-2.5 pr-4 text-right font-mono tabular-nums">
@@ -1749,13 +1846,13 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
             {(walletData?.settlements.length ?? 0) > 0 && (
               <div className="space-y-2.5 pt-3 border-t border-slate-100">
                 <h3 className="text-sm font-bold text-[#14213D]">
-                  Cashfree PG Commission Settlements ({walletData?.settlements.length})
+                  {gwName} Commission Settlements ({walletData?.settlements.length})
                 </h3>
                 <div className="overflow-x-auto">
                   <table className="w-full text-xs text-left">
                     <thead>
                       <tr className="border-b border-slate-200 text-slate-500">
-                        <th className="py-2 pr-4">UTR / Cashfree Ref</th>
+                        <th className="py-2 pr-4">UTR / Payment Ref</th>
                         <th className="py-2 pr-4 text-right">Amount</th>
                         <th className="py-2 pr-4">Rides</th>
                         <th className="py-2 pr-4">Status</th>
@@ -1846,7 +1943,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
                           month: 'short',
                         })}{' '}
                         · Booking: <span className="font-semibold capitalize">{br.bookingStatus}</span> ·{' '}
-                        <span className="font-semibold">{formatCashfreeStatusLabel(br.paymentStatus)}</span> · Gross{' '}
+                        <span className="font-semibold">{formatCashfreeStatusLabel(br.paymentStatus, gwName)}</span> · Gross{' '}
                         <span className="font-mono font-semibold text-[#14213D]">
                           {formatINR(br.totalPayablePaise)}
                         </span>{' '}
@@ -2181,7 +2278,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
         </div>
       )}
 
-      {/* Cashfree PG Commission Settlement Checkout Modal */}
+      {/* Commission Settlement Checkout Modal */}
       {cashfreeCommInit && (
         <CashfreeCheckoutModal
           initData={cashfreeCommInit}
@@ -2190,7 +2287,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
           onSuccess={async ({ cashfreeDetails }) => {
             setCashfreeCommInit(null);
             showToast(
-              `Commission settled via Cashfree PG (Payment ${cashfreeDetails.txnId}). Driver account active!`,
+              `Commission settled via ${gwName} (Payment ${cashfreeDetails.txnId}). Driver account active!`,
               'success'
             );
             await Promise.all([loadDashboard(), refreshProfile()]);
@@ -2213,7 +2310,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
           <div className="bg-white rounded-2xl border border-slate-200 w-full max-w-lg p-5 space-y-4">
             <div className="flex items-start justify-between">
               <div>
-                <h3 className="text-base font-bold text-[#14213D]">Cashfree PG Settlement Receipt</h3>
+                <h3 className="text-base font-bold text-[#14213D]">{gwName} Settlement Receipt</h3>
                 <p className="text-xs font-mono text-slate-500">
                   Ref: {receiptPreview.utrNumber} · {formatINR(receiptPreview.amountPaise)}
                 </p>
@@ -2228,7 +2325,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
             </div>
             <img
               src={receiptPreview.screenshotDataUrl}
-              alt={`Cashfree receipt ${receiptPreview.utrNumber}`}
+              alt={`${gwName} receipt ${receiptPreview.utrNumber}`}
               className="w-full rounded-xl border border-slate-200"
             />
             {receiptPreview.adminNotes && (

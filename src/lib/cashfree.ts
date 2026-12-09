@@ -32,6 +32,7 @@ export interface CashfreeTransactionDetails {
 export interface CashfreeCredentials {
   appId: string;
   secretKey: string;
+  displayName: string;
   environment: 'production' | 'sandbox';
   apiVersion: string;
   baseUrl: string;
@@ -66,6 +67,7 @@ function isPlaceholderCredential(val: string): boolean {
 export async function getCashfreeCredentials(): Promise<CashfreeCredentials> {
   let dbAppId = '';
   let dbSecretKey = '';
+  let dbDisplayName = '';
   let dbEnv = '';
   let dbApiVersion = '';
   let dbActive = true;
@@ -82,13 +84,14 @@ export async function getCashfreeCredentials(): Promise<CashfreeCredentials> {
       const candidateSecretKey = String(rows[0].secretKey || '').trim();
       dbAppId = isPlaceholderCredential(candidateAppId) ? '' : candidateAppId;
       dbSecretKey = isPlaceholderCredential(candidateSecretKey) ? '' : candidateSecretKey;
+      dbDisplayName = String(rows[0].displayName || '').trim();
       dbEnv = String(rows[0].environment || '').trim().toLowerCase();
       dbApiVersion = String(rows[0].apiVersion || '').trim();
       dbActive = rows[0].isActive !== false;
     }
   } catch (err) {
     console.warn(
-      'Cashfree DB config lookup warning:',
+      'Payment gateway DB config lookup warning:',
       err instanceof Error ? err.message : err
     );
   }
@@ -100,6 +103,7 @@ export async function getCashfreeCredentials(): Promise<CashfreeCredentials> {
 
   const appId = dbAppId || envAppId;
   const secretKey = dbSecretKey || envSecretKey;
+  const displayName = dbDisplayName || 'Online Payment';
   const rawEnv = dbEnv || envMode || (secretKey.startsWith('cfsk_ma_prod_') ? 'production' : 'sandbox');
   const environment: 'production' | 'sandbox' =
     rawEnv === 'production' || rawEnv === 'prod' || rawEnv === 'live' ? 'production' : 'sandbox';
@@ -112,6 +116,7 @@ export async function getCashfreeCredentials(): Promise<CashfreeCredentials> {
   return {
     appId,
     secretKey,
+    displayName,
     environment,
     apiVersion,
     baseUrl,
@@ -123,6 +128,7 @@ export async function getCashfreeCredentials(): Promise<CashfreeCredentials> {
 
 export async function getCashfreePublicMeta(): Promise<{
   provider: 'cashfree';
+  displayName: string;
   configured: boolean;
   environment: 'production' | 'sandbox';
   apiVersion: string;
@@ -134,6 +140,7 @@ export async function getCashfreePublicMeta(): Promise<{
   const cfg = await getCashfreeCredentials();
   return {
     provider: 'cashfree',
+    displayName: cfg.displayName,
     configured: cfg.configured,
     environment: cfg.environment,
     apiVersion: cfg.apiVersion,
@@ -604,10 +611,10 @@ export async function verifyCashfreeOrder(params: {
             : `CF_${String(orderJson.cf_order_id || params.orderId)}`,
           bankTxnId: String(successfulPayment?.bank_reference || ''),
           paymentMode: detectedGroup,
-          gatewayName: `CASHFREE_${detectedGroup}`,
+          gatewayName: cfg.displayName || detectedGroup,
           respCode: 'PAID',
           respMsg:
-            successfulPayment?.payment_message || 'Payment captured and verified via Cashfree PG',
+            successfulPayment?.payment_message || `Payment captured and verified via ${cfg.displayName}`,
           txnAmountPaise: paidAmountPaise || params.expectedAmountPaise,
           txnDate: successfulPayment?.payment_time || nowIso,
           mid: maskedAppId,
@@ -682,9 +689,9 @@ export async function verifyCashfreeOrder(params: {
               txnId: linkedTxnId,
               bankTxnId: linkedBankRef,
               paymentMode: linkedMode,
-              gatewayName: `CASHFREE_${linkedMode}`,
+              gatewayName: cfg.displayName || linkedMode,
               respCode: 'PAID',
-              respMsg: 'Payment captured and verified via Cashfree Hosted Link',
+              respMsg: `Payment captured and verified via ${cfg.displayName}`,
               txnAmountPaise: linkPaidPaise || params.expectedAmountPaise,
               txnDate: nowIso,
               mid: maskedAppId,
@@ -709,11 +716,11 @@ export async function verifyCashfreeOrder(params: {
         txnId: latestAttempt?.cf_payment_id ? String(latestAttempt.cf_payment_id) : '',
         bankTxnId: String(latestAttempt?.bank_reference || ''),
         paymentMode: String(latestAttempt?.payment_group || params.paymentMode || 'UPI'),
-        gatewayName: 'CASHFREE_PG',
+        gatewayName: cfg.displayName,
         respCode: orderStatus || String(latestAttempt?.payment_status || 'ACTIVE'),
         respMsg:
           latestAttempt?.payment_message ||
-          `Cashfree order status is ${orderStatus || 'ACTIVE'}. Complete payment in Cashfree checkout to confirm.`,
+          `Order status is ${orderStatus || 'ACTIVE'}. Complete payment in ${cfg.displayName} checkout to confirm.`,
         txnAmountPaise: params.expectedAmountPaise,
         txnDate: nowIso,
         mid: maskedAppId,
@@ -729,12 +736,12 @@ export async function verifyCashfreeOrder(params: {
         txnId: '',
         bankTxnId: '',
         paymentMode: params.paymentMode || 'UPI',
-        gatewayName: 'CASHFREE_PG',
+        gatewayName: cfg.displayName,
         respCode: 'NETWORK_ERROR',
         respMsg:
           err instanceof Error
-            ? `Cashfree verification error: ${err.message}`
-            : 'Unable to contact Cashfree verification API.',
+            ? `Payment verification error: ${err.message}`
+            : `Unable to contact ${cfg.displayName} verification API.`,
         txnAmountPaise: params.expectedAmountPaise,
         txnDate: nowIso,
         mid: maskedAppId,
@@ -752,20 +759,22 @@ export function createCashfreeDigitalReceiptSvg(params: {
   amountInr: number;
   payerName: string;
   paymentMode: string;
+  gatewayDisplayName?: string;
 }): string {
   const safeName = params.payerName.replace(/[<>&"']/g, '');
+  const gwLabel = (params.gatewayDisplayName || 'Online Payment').replace(/[<>&"']/g, '');
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="520" height="340" viewBox="0 0 520 340">
     <rect width="520" height="340" rx="16" fill="#F8FAFC"/>
     <rect x="20" y="20" width="480" height="300" rx="14" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="2"/>
     <rect x="20" y="20" width="480" height="64" rx="14" fill="#14213D"/>
-    <text x="40" y="58" font-family="Arial, sans-serif" font-size="18" font-weight="bold" fill="#FFFFFF">Cashfree Payment Gateway · Verified Receipt</text>
+    <text x="40" y="58" font-family="Arial, sans-serif" font-size="18" font-weight="bold" fill="#FFFFFF">${gwLabel} · Verified Receipt</text>
     <text x="40" y="114" font-family="Arial, sans-serif" font-size="13" fill="#64748B">Merchant: RideMitra Mobility India</text>
     <text x="40" y="138" font-family="Arial, sans-serif" font-size="13" fill="#64748B">Payer: ${safeName}</text>
     <text x="40" y="182" font-family="Arial, sans-serif" font-size="30" font-weight="bold" fill="#20A66A">INR ${params.amountInr.toFixed(2)}</text>
-    <text x="40" y="216" font-family="Arial, sans-serif" font-size="12" fill="#172033">Cashfree Order ID: ${params.orderId}</text>
-    <text x="40" y="238" font-family="Arial, sans-serif" font-size="12" fill="#172033">Cashfree Payment ID: ${params.txnId}</text>
+    <text x="40" y="216" font-family="Arial, sans-serif" font-size="12" fill="#172033">Order ID: ${params.orderId}</text>
+    <text x="40" y="238" font-family="Arial, sans-serif" font-size="12" fill="#172033">Payment ID: ${params.txnId}</text>
     <text x="40" y="260" font-family="Arial, sans-serif" font-size="12" fill="#172033">Bank UTR: ${params.bankTxnId || 'N/A'} (${params.paymentMode})</text>
-    <text x="40" y="294" font-family="Arial, sans-serif" font-size="12" font-weight="bold" fill="#20A66A">CAPTURED · Server-Side Cashfree PG Verified</text>
+    <text x="40" y="294" font-family="Arial, sans-serif" font-size="12" font-weight="bold" fill="#20A66A">CAPTURED · Server-Side ${gwLabel} Verified</text>
   </svg>`;
   return `data:image/svg+xml;base64,${Buffer.from(svg, 'utf8').toString('base64')}`;
 }
@@ -838,7 +847,7 @@ export async function initiateCashfreeRefund(params: {
       cfRefundId: String(data.cf_refund_id || ''),
       refundStatus: String(data.refund_status || 'PENDING'),
       refundReference: String(data.refund_arn || data.cf_refund_id || params.refundId),
-      message: data.message || 'Refund initiated via Cashfree PG.',
+      message: data.message || `Refund initiated via ${cfg.displayName}.`,
     };
   } catch (err) {
     return {

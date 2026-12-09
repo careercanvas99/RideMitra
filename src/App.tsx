@@ -36,11 +36,13 @@ function AppShell({
     adminUser,
     loading,
     recoveryMode,
+    systemStatus,
     authFetch,
     showToast,
     toasts,
     dismissToast,
   } = useAuth();
+  const gwName = systemStatus?.paymentGatewayName || 'Online Payment';
   const [initialUrlState] = useState(() => {
     const params = new URLSearchParams(window.location.search);
     const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
@@ -112,15 +114,15 @@ function AppShell({
           );
         } else {
           showToast(
-            d.error || 'Cashfree payment is still pending. Please verify from your dashboard.',
+            d.error || `${gwName} payment is still pending. Please verify from your dashboard.`,
             'info'
           );
         }
       })
       .catch(() => {
-        showToast('Could not auto-verify Cashfree return order. Click Verify Payment Status in your dashboard.', 'error');
+        showToast(`Could not auto-verify ${gwName} return order. Click Verify Payment Status in your dashboard.`, 'error');
       });
-  }, [authFetch, authUser, initialUrlState.cfOrderId, loading, showToast]);
+  }, [authFetch, authUser, gwName, initialUrlState.cfOrderId, loading, showToast]);
 
   useEffect(() => {
     if (loading) return;

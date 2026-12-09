@@ -91,7 +91,7 @@ function ensureCashfreeSdkLoaded(): Promise<void> {
       existing.addEventListener('load', () => resolve(), { once: true });
       existing.addEventListener(
         'error',
-        () => reject(new Error('Could not load Cashfree Checkout SDK.')),
+        () => reject(new Error('Could not load Payment Gateway Checkout SDK.')),
         { once: true }
       );
       return;
@@ -101,7 +101,7 @@ function ensureCashfreeSdkLoaded(): Promise<void> {
     script.src = 'https://sdk.cashfree.com/js/v3/cashfree.js';
     script.async = true;
     script.onload = () => resolve();
-    script.onerror = () => reject(new Error('Could not load Cashfree Checkout SDK.'));
+    script.onerror = () => reject(new Error('Could not load Payment Gateway Checkout SDK.'));
     document.head.appendChild(script);
   }).catch((err) => {
     cashfreeSdkLoadPromise = null;
@@ -117,7 +117,8 @@ export function CashfreeCheckoutModal({
   onSuccess,
   onClose,
 }: CashfreeCheckoutModalProps) {
-  const { authFetch, showToast } = useAuth();
+  const { authFetch, showToast, systemStatus } = useAuth();
+  const gwName = systemStatus?.paymentGatewayName || 'Online Payment';
   const [sdkReady, setSdkReady] = useState(
     typeof window !== 'undefined' && typeof window.Cashfree === 'function'
   );
@@ -139,14 +140,14 @@ export function CashfreeCheckoutModal({
       .catch((err) => {
         if (active) {
           setErrorMsg(
-            err instanceof Error ? err.message : 'Unable to initialize Cashfree SDK.'
+            err instanceof Error ? err.message : `Unable to initialize ${gwName} SDK.`
           );
         }
       });
     return () => {
       active = false;
     };
-  }, []);
+  }, [gwName]);
 
   const verifyWithServer = React.useCallback(async (silentIfUnpaid = false) => {
     setVerifying(true);
@@ -165,7 +166,7 @@ export function CashfreeCheckoutModal({
       if (!res.ok || !data.verified) {
         const msg =
           data.error ||
-          'Cashfree payment is still pending or not completed yet. Complete checkout or retry verification.';
+          `${gwName} payment is still pending or not completed yet. Complete checkout or retry verification.`;
         if (silentIfUnpaid) {
           setInfoMsg(msg);
         } else {
@@ -183,14 +184,14 @@ export function CashfreeCheckoutModal({
       });
       return true;
     } catch {
-      const msg = 'Network error verifying Cashfree Payment Gateway transaction.';
+      const msg = `Network error verifying ${gwName} transaction.`;
       setErrorMsg(msg);
       showToast(msg, 'error');
       return false;
     } finally {
       setVerifying(false);
     }
-  }, [authFetch, initData.bookingId, initData.orderId, initData.purpose, initData.txnToken, onSuccess, showToast]);
+  }, [authFetch, gwName, initData.bookingId, initData.orderId, initData.purpose, initData.txnToken, onSuccess, showToast]);
 
   // Automatically re-check payment status when the user returns from Cashfree's hosted checkout tab
   useEffect(() => {
@@ -214,7 +215,7 @@ export function CashfreeCheckoutModal({
     try {
       await ensureCashfreeSdkLoaded();
       if (typeof window.Cashfree !== 'function') {
-        throw new Error('Cashfree JS SDK is not available in this browser.');
+        throw new Error(`${gwName} JS SDK is not available in this browser.`);
       }
 
       const cashfree = window.Cashfree({
@@ -227,14 +228,14 @@ export function CashfreeCheckoutModal({
       });
 
       if (result?.error) {
-        const rawErr = result.error.message || 'Cashfree checkout was closed or declined.';
+        const rawErr = result.error.message || `${gwName} checkout was closed or declined.`;
         const isDomainWhitelist =
           /not enabled or approved|whitelist|whitelisting/i.test(rawErr);
         if (isDomainWhitelist) {
           setDomainWhitelistBlocked(true);
           setInfoMsg(
             initData.paymentLinkUrl
-              ? 'Embedded Cashfree checkout is blocked on this preview domain. Use the official Cashfree Hosted Payment Page button below to complete payment immediately.'
+              ? `Embedded ${gwName} checkout is blocked on this preview domain. Use the Hosted Payment Page button below to complete payment immediately.`
               : rawErr
           );
           return;
@@ -253,18 +254,18 @@ export function CashfreeCheckoutModal({
       await verifyWithServer(true);
     } catch (err) {
       const msg =
-        err instanceof Error ? err.message : 'Unable to open Cashfree checkout modal.';
+        err instanceof Error ? err.message : `Unable to open ${gwName} checkout modal.`;
       if (/not enabled or approved|whitelist|whitelisting/i.test(msg)) {
         setDomainWhitelistBlocked(true);
         setInfoMsg(
           initData.paymentLinkUrl
-            ? 'Embedded Cashfree checkout is blocked on this preview domain. Open the official Cashfree Hosted Payment Page below to pay now.'
+            ? `Embedded ${gwName} checkout is blocked on this preview domain. Open the Hosted Payment Page below to pay now.`
             : msg
         );
       } else {
         setErrorMsg(
           initData.paymentLinkUrl
-            ? `${msg} You can also pay via the Cashfree Hosted Link below.`
+            ? `${msg} You can also pay via the Hosted Payment Link below.`
             : msg
         );
         showToast(msg, 'error');
@@ -345,11 +346,11 @@ export function CashfreeCheckoutModal({
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
       <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-md overflow-hidden my-auto">
-        {/* Cashfree Branded Header */}
+        {/* Payment Gateway Header */}
         <div className="bg-[#14213D] text-white px-5 py-4 flex items-start justify-between gap-3">
           <div className="space-y-1">
             <div className="flex items-center gap-2">
-              <span className="font-extrabold tracking-tight text-base text-white">Cashfree</span>
+              <span className="font-extrabold tracking-tight text-base text-white">{gwName}</span>
               <span className="text-[11px] font-semibold text-[#20A66A] uppercase tracking-wider">
                 Payment Gateway
               </span>
@@ -361,7 +362,7 @@ export function CashfreeCheckoutModal({
             type="button"
             disabled={busy}
             onClick={handleClose}
-            aria-label="Close Cashfree payment"
+            aria-label={`Close ${gwName} payment`}
             className="p-1.5 rounded-lg text-slate-200 hover:bg-white/10 hover:text-white cursor-pointer disabled:opacity-50"
           >
             <X className="w-5 h-5" />
@@ -371,7 +372,7 @@ export function CashfreeCheckoutModal({
         {/* Order Summary Strip */}
         <div className="bg-[#F8FAFC] border-b border-slate-200 px-5 py-3 flex items-center justify-between text-xs">
           <div>
-            <div className="text-slate-500">Cashfree Order ID</div>
+            <div className="text-slate-500">Order Reference ID</div>
             <div className="font-mono font-semibold text-[#14213D]">{initData.orderId}</div>
           </div>
           <div className="text-right">
@@ -402,10 +403,10 @@ export function CashfreeCheckoutModal({
           <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 space-y-2 text-xs text-slate-700">
             <div className="flex items-center gap-2 font-bold text-[#14213D]">
               <Lock className="w-4 h-4 text-[#20A66A]" />
-              <span>Secure Cashfree Checkout (UPI · Cards · NetBanking · Wallets)</span>
+              <span>Secure {gwName} Checkout (UPI · Cards · NetBanking · Wallets)</span>
             </div>
             <p className="text-[11px] text-slate-600 leading-relaxed">
-              Pay the full trip fare directly through Cashfree Payment Gateway after trip completion (UPI, UPI QR, Cards, NetBanking &amp; Wallets). Only backend-verified transactions mark your ride payment as successful.
+              Pay the full trip fare directly through {gwName} after trip completion (UPI, UPI QR, Cards, NetBanking &amp; Wallets). Only backend-verified transactions mark your ride payment as successful.
             </p>
           </div>
 
@@ -426,10 +427,10 @@ export function CashfreeCheckoutModal({
           {domainWhitelistBlocked && initData.paymentLinkUrl && (
             <div className="rounded-xl border border-amber-300 bg-amber-50 p-3.5 space-y-2.5 text-xs">
               <div className="font-bold text-amber-950">
-                Use Cashfree Hosted Checkout Page
+                Use {gwName} Hosted Checkout Page
               </div>
               <p className="text-[11px] text-amber-900 leading-relaxed">
-                Embedded modal checkout requires domain approval in Cashfree Dashboard (Developers &rarr; Whitelisting). You can pay safely right now on Cashfree&apos;s official hosted page, then click <strong>Verify Cashfree Payment Status</strong>.
+                Embedded modal checkout requires domain approval in your Gateway Merchant Dashboard (Developers &rarr; Whitelisting). You can pay safely right now on the official hosted page, then click <strong>Verify {gwName} Payment Status</strong>.
               </p>
               <a
                 href={initData.paymentLinkUrl}
@@ -439,7 +440,7 @@ export function CashfreeCheckoutModal({
                 className="w-full h-11 rounded-xl bg-[#20A66A] hover:bg-[#198e59] text-white font-extrabold text-sm inline-flex items-center justify-center gap-2 transition-colors"
               >
                 <ExternalLink className="w-4 h-4" />
-                <span>Open Cashfree Hosted Payment Page ({formatINR(initData.amountPaise)})</span>
+                <span>Open {gwName} Hosted Page ({formatINR(initData.amountPaise)})</span>
               </a>
             </div>
           )}
@@ -454,13 +455,13 @@ export function CashfreeCheckoutModal({
                   setOpenedHostedLink(true);
                   setErrorMsg('');
                   setInfoMsg(
-                    'Cashfree Checkout opened in a new tab. Complete your UPI, Card, or NetBanking payment there, then return here to auto-verify.'
+                    `${gwName} Checkout opened in a new tab. Complete your UPI, Card, or NetBanking payment there, then return here to auto-verify.`
                   );
                 }}
                 className="w-full h-11 rounded-xl bg-[#20A66A] hover:bg-[#198e59] text-white font-extrabold text-sm inline-flex items-center justify-center gap-2 transition-colors"
               >
                 <CreditCard className="w-4 h-4" />
-                <span>Pay {formatINR(initData.amountPaise)} via Cashfree</span>
+                <span>Pay {formatINR(initData.amountPaise)} via {gwName}</span>
                 <ExternalLink className="w-3.5 h-3.5" />
               </a>
             ) : (
@@ -474,12 +475,12 @@ export function CashfreeCheckoutModal({
                   {openingCheckout ? (
                     <>
                       <Loader2 className="w-4 h-4 animate-spin" />
-                      <span>Opening Cashfree Checkout...</span>
+                      <span>Opening {gwName} Checkout...</span>
                     </>
                   ) : (
                     <>
                       <CreditCard className="w-4 h-4" />
-                      <span>Pay {formatINR(initData.amountPaise)} via Cashfree</span>
+                      <span>Pay {formatINR(initData.amountPaise)} via {gwName}</span>
                     </>
                   )}
                 </button>
@@ -495,7 +496,7 @@ export function CashfreeCheckoutModal({
                 className="w-full h-10 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-[#14213D] text-xs font-bold inline-flex items-center justify-center gap-2 transition-colors"
               >
                 <ExternalLink className="w-3.5 h-3.5 text-[#20A66A]" />
-                <span>Pay via Cashfree Hosted Link</span>
+                <span>Pay via {gwName} Hosted Link</span>
               </a>
             )}
 
@@ -508,15 +509,15 @@ export function CashfreeCheckoutModal({
               {verifying ? (
                 <>
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  <span>Verifying with Cashfree API...</span>
+                  <span>Verifying {gwName} Status...</span>
                 </>
               ) : (
                 <>
                   <RefreshCw className="w-3.5 h-3.5" />
                   <span>
                     {openedHostedLink
-                      ? "I've Paid · Verify Cashfree Payment Status"
-                      : 'Verify Cashfree Payment Status'}
+                      ? `I've Paid · Verify ${gwName} Payment Status`
+                      : `Verify ${gwName} Payment Status`}
                   </span>
                 </>
               )}
@@ -537,7 +538,7 @@ export function CashfreeCheckoutModal({
           <div className="pt-2 border-t border-slate-100 flex items-center gap-1.5 text-[11px] text-slate-500">
             <ShieldCheck className="w-3.5 h-3.5 text-[#20A66A] shrink-0" />
             <span>
-              Cashfree PG v{initData.apiVersion || '2025-01-01'} server-side order &amp; webhook signature verification
+              {gwName} server-side order &amp; webhook signature verification
             </span>
           </div>
         </div>
@@ -581,21 +582,32 @@ export function CashfreeReceiptModal({
   cashfreeDetails?: CashfreeDetails;
   onClose: () => void;
 }) {
+  const { systemStatus } = useAuth();
+  const gwName = systemStatus?.paymentGatewayName || 'Online Payment';
+
   const details: CashfreeDetails = cashfreeDetails || {
     orderId: '—',
     txnId: '—',
     bankTxnId: '—',
-    paymentMode: 'CASHFREE',
-    gatewayName: 'CASHFREE_PG',
+    paymentMode: gwName,
+    gatewayName: gwName,
     respCode: '00',
     respMsg: 'Pending Trip Completion',
     txnDate: '',
-    mid: 'CASHFREE',
+    mid: 'MERCHANT',
     checksumVerified: false,
     mode: 'production',
   };
 
   const isPaid = paymentStatus === 'cashfree_paid' || paymentStatus === 'successful';
+  const cleanMode =
+    details.paymentMode && !/^cashfree/i.test(details.paymentMode)
+      ? details.paymentMode
+      : gwName;
+  const cleanGateway =
+    details.gatewayName && !/^cashfree/i.test(details.gatewayName)
+      ? details.gatewayName
+      : gwName;
 
   const handleDownloadReceipt = () => {
     downloadRidePaymentReceipt({
@@ -608,7 +620,8 @@ export function CashfreeReceiptModal({
       driverName,
       vehicleDetails,
       amountInr: Number((amountPaise / 100).toFixed(2)),
-      paymentMethod: details.paymentMode || 'Cashfree PG',
+      paymentMethod: cleanMode,
+      gatewayDisplayName: gwName,
       paymentStatus: isPaid ? 'successful' : paymentStatus,
       gatewayOrderId: details.orderId,
       gatewayPaymentId: details.txnId,
@@ -626,7 +639,7 @@ export function CashfreeReceiptModal({
             <CheckCircle2 className="w-5 h-5 text-[#20A66A]" />
             <div>
               <h3 className="text-sm font-bold">
-                {title || (isPaid ? 'PAYMENT SUCCESSFUL · Official Receipt' : 'Cashfree PG Transaction Receipt')}
+                {title || (isPaid ? 'PAYMENT SUCCESSFUL · Official Receipt' : `${gwName} Transaction Receipt`)}
               </h3>
               <p className="text-[11px] text-slate-200">{routeLabel}</p>
             </div>
@@ -644,7 +657,7 @@ export function CashfreeReceiptModal({
         <div className="p-5 space-y-4 text-xs">
           <div className="rounded-xl bg-[#F8FAFC] border border-slate-200 p-4 flex items-center justify-between">
             <div>
-              <div className="text-slate-500">Amount Paid (Cashfree PG)</div>
+              <div className="text-slate-500">Amount Paid ({gwName})</div>
               <div className="text-2xl font-extrabold font-mono tabular-nums text-[#20A66A]">
                 {formatINR(amountPaise)}
               </div>
@@ -653,7 +666,7 @@ export function CashfreeReceiptModal({
               <div className="font-bold text-[#14213D] uppercase">
                 {isPaid ? 'PAYMENT SUCCESSFUL' : paymentStatus.replace(/_/g, ' ')}
               </div>
-              <div className="text-[11px] text-slate-500">{details.paymentMode}</div>
+              <div className="text-[11px] text-slate-500">{cleanMode}</div>
             </div>
           </div>
 
@@ -665,11 +678,11 @@ export function CashfreeReceiptModal({
               ...(driverName ? [{ label: 'Driver Name', value: driverName }] : []),
               ...(vehicleDetails ? [{ label: 'Vehicle Details', value: vehicleDetails }] : []),
               ...(pickupStop && dropoffStop ? [{ label: 'Route Segment', value: `${pickupStop} → ${dropoffStop}` }] : []),
-              { label: 'Cashfree Order ID', value: details.orderId || '—', mono: true },
-              { label: 'Cashfree Payment ID', value: details.txnId || '—', mono: true },
+              { label: 'Order Reference ID', value: details.orderId || '—', mono: true },
+              { label: 'Payment Reference ID', value: details.txnId || '—', mono: true },
               { label: 'Bank Reference / UTR', value: details.bankTxnId || '—', mono: true },
-              { label: 'Payment Mode', value: details.paymentMode || 'CASHFREE' },
-              { label: 'Gateway / App ID', value: `${details.gatewayName} (${details.mid})` },
+              { label: 'Payment Mode', value: cleanMode },
+              { label: 'Gateway', value: `${cleanGateway}${details.mid && !/^cashfree/i.test(details.mid) ? ` (${details.mid})` : ''}` },
               { label: 'Verification', value: details.checksumVerified ? 'Verified Server-Side' : 'Awaiting Payment' },
               {
                 label: 'Payment Date & Time',

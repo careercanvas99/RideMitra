@@ -429,6 +429,7 @@ export const driverPayouts = pgTable('driver_payouts', {
 export const paymentGatewayConfigs = pgTable('payment_gateway_configs', {
   id: uuid('id').defaultRandom().primaryKey(),
   provider: text('provider').notNull().unique(),
+  displayName: text('display_name').default('Online Payment').notNull(),
   environment: text('environment').default('production').notNull(),
   appId: text('app_id').notNull(),
   secretKey: text('secret_key').notNull(),

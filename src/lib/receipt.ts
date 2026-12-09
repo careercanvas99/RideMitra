@@ -9,6 +9,7 @@ export interface RidePaymentReceiptData {
   vehicleDetails?: string;
   amountInr: number;
   paymentMethod?: string;
+  gatewayDisplayName?: string;
   paymentStatus: string;
   gatewayOrderId?: string | null;
   gatewayTransactionId?: string | null;
@@ -48,6 +49,9 @@ export function downloadRidePaymentReceipt(data: RidePaymentReceiptData): void {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   }).format(Number(data.amountInr || 0));
+  const gwName = data.gatewayDisplayName || 'Online Payment';
+  const rawMethod = (data.paymentMethod || gwName).trim();
+  const displayMethod = /^cashfree/i.test(rawMethod) ? gwName : rawMethod;
 
   const html = `<!DOCTYPE html>
 <html lang="en">
@@ -102,13 +106,13 @@ export function downloadRidePaymentReceipt(data: RidePaymentReceiptData): void {
       ${data.pickupStop ? `<div class="row"><span class="label">Pickup Location</span><span class="val">${escapeHtml(data.pickupStop)}</span></div>` : ''}
       ${data.dropoffStop ? `<div class="row"><span class="label">Drop Location</span><span class="val">${escapeHtml(data.dropoffStop)}</span></div>` : ''}
       ${data.tripCompletedAt ? `<div class="row"><span class="label">Trip Completed At</span><span class="val">${escapeHtml(formatReceiptDate(data.tripCompletedAt))}</span></div>` : ''}
-      <div class="row"><span class="label">Payment Method</span><span class="val">${escapeHtml((data.paymentMethod || 'Cashfree PG').toUpperCase())}</span></div>
+      <div class="row"><span class="label">Payment Method</span><span class="val">${escapeHtml(displayMethod.toUpperCase())}</span></div>
       <div class="row"><span class="label">Transaction ID</span><span class="val mono">${escapeHtml(txnId)}</span></div>
-      ${data.gatewayOrderId ? `<div class="row"><span class="label">Cashfree Order ID</span><span class="val mono">${escapeHtml(data.gatewayOrderId)}</span></div>` : ''}
+      ${data.gatewayOrderId ? `<div class="row"><span class="label">Order Reference ID</span><span class="val mono">${escapeHtml(data.gatewayOrderId)}</span></div>` : ''}
       <div class="row"><span class="label">Payment Date &amp; Time</span><span class="val">${escapeHtml(formatReceiptDate(data.paidAt))}</span></div>
     </div>
     <div class="footer">
-      <span>Verified via Cashfree Payment Gateway</span>
+      <span>Verified via ${escapeHtml(gwName)}</span>
       <span>RideMitra.live</span>
     </div>
   </div>

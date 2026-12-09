@@ -15,6 +15,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { formatINR } from '../lib/commission';
+import { useAuth } from '../context/AuthContext';
 import { RideListing } from '../types/ridemitra';
 
 interface PublicDriverDetail {
@@ -49,6 +50,8 @@ interface RideDetailsModalProps {
 }
 
 export function RideDetailsModal({ ride, onClose, onBookSeat }: RideDetailsModalProps) {
+  const { systemStatus } = useAuth();
+  const gwName = systemStatus?.paymentGatewayName || 'Online Payment';
   const [driverDetail, setDriverDetail] = useState<PublicDriverDetail | null>(null);
   const [loadingDriver, setLoadingDriver] = useState(true);
 
@@ -347,7 +350,7 @@ export function RideDetailsModal({ ride, onClose, onBookSeat }: RideDetailsModal
           <div className="rounded-xl bg-blue-50/70 border border-blue-200 px-4 py-3 text-xs text-blue-950 space-y-1">
             <div className="font-semibold">Booking, Payment & Cancellation Rules</div>
             <p className="text-blue-900/90">
-              Online payment via Cashfree PG opens after the driver starts the trip, and driver mobile number unlocks upon booking acceptance. Free 100% refund when cancelled 2+ hours before departure or if the driver cancels (75% refund within 2 hours).
+              Online payment via {gwName} opens after the driver starts the trip, and driver mobile number unlocks upon booking acceptance. Free 100% refund when cancelled 2+ hours before departure or if the driver cancels (75% refund within 2 hours).
             </p>
           </div>
         </div>

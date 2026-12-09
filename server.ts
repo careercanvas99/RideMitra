@@ -443,14 +443,15 @@ async function releaseDriverBankPayout(
         drv.bankAccountNumber?.trim() &&
         drv.bankIfscCode?.trim()
     );
+    const hasUpiDetails = Boolean(drv.upiId?.trim());
 
-    if (!hasBankDetails) {
+    if (!hasBankDetails && !hasUpiDetails) {
       const [needsBank] = await tx
         .update(driverPayouts)
         .set({
           payoutStatus: 'bank_details_required',
           failureReason:
-            'Driver bank account details missing. Add Account Number & IFSC in Driver Hub to release payout.',
+            'Driver bank account or UPI details missing. Add Bank Account or UPI ID in Driver Hub to release payout.',
           eodProcessedAt: options?.isEodSweep ? new Date() : payout.eodProcessedAt,
           updatedAt: new Date(),
         })
@@ -459,33 +460,38 @@ async function releaseDriverBankPayout(
 
       await tx.insert(notifications).values({
         profileId: drv.profileId,
-        title: 'Add Bank Account for Driver Payout',
+        title: 'Add Bank or UPI Details for Driver Payout',
         body: `₹${(payout.netPayoutPaise / 100).toFixed(
           2
-        )} net trip payout is ready for ${ride.originCity} → ${ride.destinationCity}. Add your bank account details in Driver Hub for release.`,
+        )} net trip payout is ready for ${ride.originCity} → ${ride.destinationCity}. Add your bank account or UPI ID in Driver Hub for instant release (no admin approval needed).`,
         category: 'payment',
         link: '/driver',
       });
 
-      return { status: 'bank_details_required', payout: needsBank, reason: 'Driver bank details missing.' };
+      return { status: 'bank_details_required', payout: needsBank, reason: 'Driver bank or UPI details missing.' };
     }
 
     const now = new Date();
-    const bankRef = `CF-BNK-${Date.now().toString(36).toUpperCase()}-${crypto
+    const useBank = hasBankDetails;
+    const payoutRef = `${useBank ? 'RM-BNK' : 'RM-UPI'}-${Date.now().toString(36).toUpperCase()}-${crypto
       .randomBytes(3)
       .toString('hex')
       .toUpperCase()}`;
-    const maskedAcc = maskCredential(drv.bankAccountNumber, 2, 4);
+    const maskedAcc = useBank
+      ? maskCredential(drv.bankAccountNumber, 2, 4)
+      : drv.upiId.trim();
+    const beneficiary =
+      drv.bankAccountHolderName?.trim() || (useBank ? 'Driver Account' : 'Driver UPI');
 
     const [released] = await tx
       .update(driverPayouts)
       .set({
         payoutStatus: 'released',
-        payoutMethod: 'bank_transfer',
-        beneficiaryName: drv.bankAccountHolderName.trim(),
+        payoutMethod: useBank ? 'bank_transfer' : 'upi',
+        beneficiaryName: beneficiary,
         bankAccountMasked: maskedAcc,
-        bankIfscCode: drv.bankIfscCode.trim().toUpperCase(),
-        upiOrBankRef: bankRef,
+        bankIfscCode: useBank ? drv.bankIfscCode.trim().toUpperCase() : 'UPI',
+        upiOrBankRef: payoutRef,
         failureReason: '',
         settledAt: now,
         eodProcessedAt: options?.isEodSweep ? now : payout.eodProcessedAt,
@@ -497,11 +503,11 @@ async function releaseDriverBankPayout(
     await tx.insert(notifications).values({
       profileId: drv.profileId,
       title: options?.isEodSweep
-        ? 'End-of-Day Bank Payout Released'
-        : 'Trip Earnings Released to Bank Account',
+        ? `End-of-Day ${useBank ? 'Bank' : 'UPI'} Payout Released`
+        : `Trip Earnings Released to ${useBank ? 'Bank Account' : 'UPI ID'}`,
       body: `₹${(payout.netPayoutPaise / 100).toFixed(2)} (after 10% commission) released to ${
-        drv.bankName || 'Bank Account'
-      } (${maskedAcc}) · Ref ${bankRef}.`,
+        useBank ? drv.bankName || 'Bank Account' : 'UPI'
+      } (${maskedAcc}) · Ref ${payoutRef}.`,
       category: 'payment',
       link: '/driver',
     });
@@ -519,9 +525,10 @@ async function releaseDriverBankPayout(
           bookingId: payout.bookingId,
           netPayoutPaise: payout.netPayoutPaise,
           commissionDeductedPaise: payout.commissionDeductedPaise,
+          payoutMethod: useBank ? 'bank_transfer' : 'upi',
           bankAccountMasked: maskedAcc,
-          bankIfscCode: drv.bankIfscCode,
-          bankRef,
+          bankIfscCode: useBank ? drv.bankIfscCode : 'UPI',
+          bankRef: payoutRef,
         },
       },
       tx
@@ -803,6 +810,7 @@ export async function createExpressApp(options?: {
         mailFrom: mail.adminEmail,
         cashfreeConfigured: cfMeta.configured,
         cashfreeEnvironment: cfMeta.environment,
+        paymentGatewayName: cfMeta.displayName || 'Online Payment',
       });
     } catch (err) {
       console.error('Error checking auth system status:', err);
@@ -1103,7 +1111,7 @@ export async function createExpressApp(options?: {
     { key: 'team_roles', label: 'Team Roles & Staff Access', group: 'Access & Governance' },
     { key: 'drivers', label: 'Drivers & Document Verification', group: 'Operations' },
     { key: 'rides', label: 'Ride Management', group: 'Operations' },
-    { key: 'bookings', label: 'Bookings & Cashfree Payments', group: 'Operations' },
+    { key: 'bookings', label: 'Bookings & Online Payments', group: 'Operations' },
     { key: 'passengers', label: 'Passengers Directory', group: 'Operations' },
     { key: 'tripwise_payments', label: 'Tripwise Payments Ledger', group: 'Finance' },
     { key: 'payment_verification', label: 'Driver Bank Payouts & Settlements', group: 'Finance' },
@@ -2610,14 +2618,34 @@ export async function createExpressApp(options?: {
   app.get('/api/driver/bank-account', requireAuth, async (req: AuthRequest, res) => {
     try {
       const ctx = req.authUser!;
-      if (!ctx.driverProfileId) {
-        return res.status(403).json({ error: 'Driver profile required.' });
+      let drv = null;
+      if (ctx.driverProfileId) {
+        const [found] = await db
+          .select()
+          .from(driverProfiles)
+          .where(eq(driverProfiles.id, ctx.driverProfileId));
+        drv = found || null;
+      } else {
+        const [found] = await db
+          .select()
+          .from(driverProfiles)
+          .where(eq(driverProfiles.profileId, ctx.profileId));
+        drv = found || null;
       }
-      const [drv] = await db
-        .select()
-        .from(driverProfiles)
-        .where(eq(driverProfiles.id, ctx.driverProfileId));
-      if (!drv) return res.status(404).json({ error: 'Driver profile not found.' });
+
+      if (!drv) {
+        return res.json({
+          bankAccount: {
+            bankAccountHolderName: ctx.fullName || '',
+            bankAccountNumberMasked: '',
+            hasAccountNumber: false,
+            bankIfscCode: '',
+            bankName: '',
+            upiId: '',
+            bankDetailsVerified: false,
+          },
+        });
+      }
 
       res.json({
         bankAccount: {
@@ -2629,21 +2657,22 @@ export async function createExpressApp(options?: {
           bankIfscCode: drv.bankIfscCode || '',
           bankName: drv.bankName || '',
           upiId: drv.upiId || '',
-          bankDetailsVerified: Boolean(drv.bankDetailsVerified),
+          bankDetailsVerified: Boolean(
+            drv.bankDetailsVerified ||
+              drv.upiId?.trim() ||
+              (drv.bankAccountNumber?.trim() && drv.bankIfscCode?.trim())
+          ),
         },
       });
     } catch (err) {
       console.error('Driver bank account load error:', err);
-      res.status(500).json({ error: 'Failed to load bank account details.' });
+      res.status(500).json({ error: 'Failed to load bank & UPI details.' });
     }
   });
 
   app.put('/api/driver/bank-account', requireAuth, rateLimit(15, 60000), async (req: AuthRequest, res) => {
     try {
       const ctx = req.authUser!;
-      if (!ctx.driverProfileId) {
-        return res.status(403).json({ error: 'Driver profile required.' });
-      }
       const { bankAccountHolderName, bankAccountNumber, bankIfscCode, bankName, upiId } =
         req.body as {
           bankAccountHolderName?: string;
@@ -2659,48 +2688,127 @@ export async function createExpressApp(options?: {
       const cleanBankName = String(bankName || '').trim();
       const cleanUpi = String(upiId || '').trim();
 
-      if (cleanHolder.length < 2) {
-        return res.status(400).json({ error: 'Account holder name is required.' });
-      }
-      if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(cleanIfsc)) {
-        return res.status(400).json({ error: 'Enter a valid 11-character bank IFSC code (e.g., HDFC0000512).' });
-      }
-      if (cleanBankName.length < 2) {
-        return res.status(400).json({ error: 'Bank name is required.' });
+      if (cleanUpi && !/^[a-zA-Z0-9._-]{2,64}@[a-zA-Z0-9.-]{2,32}$/.test(cleanUpi)) {
+        return res.status(400).json({ error: 'Enter a valid UPI ID (e.g., name@okicici or mobile@ybl).' });
       }
 
-      const [existing] = await db
-        .select()
-        .from(driverProfiles)
-        .where(eq(driverProfiles.id, ctx.driverProfileId));
-      if (!existing) return res.status(404).json({ error: 'Driver profile not found.' });
+      // Auto-provision driver profile if user has not onboarded a vehicle yet — no admin approval required
+      let targetDriverId = ctx.driverProfileId || null;
+      let existing = null;
+      if (targetDriverId) {
+        const [found] = await db
+          .select()
+          .from(driverProfiles)
+          .where(eq(driverProfiles.id, targetDriverId));
+        existing = found || null;
+      } else {
+        const [found] = await db
+          .select()
+          .from(driverProfiles)
+          .where(eq(driverProfiles.profileId, ctx.profileId));
+        existing = found || null;
+        targetDriverId = existing?.id || null;
+      }
 
-      const finalAccNumber = cleanAccRaw || existing.bankAccountNumber;
-      if (!/^\d{8,20}$/.test(finalAccNumber)) {
-        return res.status(400).json({ error: 'Enter a valid bank account number (8 to 20 digits).' });
+      if (!existing) {
+        await db
+          .insert(userRoles)
+          .values({ profileId: ctx.profileId, role: 'driver' })
+          .onConflictDoNothing();
+        const [createdDriver] = await db
+          .insert(driverProfiles)
+          .values({
+            profileId: ctx.profileId,
+            licenseNumber: 'PENDING_UPDATE',
+            licenseStatus: 'pending',
+            accountStatus: 'active',
+            bankDetailsVerified: true,
+            isDemo: false,
+          })
+          .onConflictDoNothing()
+          .returning();
+        if (createdDriver) {
+          existing = createdDriver;
+          targetDriverId = createdDriver.id;
+        } else {
+          const [refetched] = await db
+            .select()
+            .from(driverProfiles)
+            .where(eq(driverProfiles.profileId, ctx.profileId));
+          existing = refetched || null;
+          targetDriverId = existing?.id || null;
+        }
+      }
+
+      if (!existing || !targetDriverId) {
+        return res.status(500).json({ error: 'Unable to initialize driver payout profile.' });
+      }
+
+      const finalAccNumber = cleanAccRaw || existing.bankAccountNumber || '';
+      const anyBankFieldProvided = Boolean(cleanAccRaw || cleanIfsc || cleanBankName);
+      const hasCompleteBank = Boolean(
+        cleanHolder.length >= 2 &&
+          /^\d{8,20}$/.test(finalAccNumber) &&
+          /^[A-Z]{4}0[A-Z0-9]{6}$/.test(cleanIfsc) &&
+          cleanBankName.length >= 2
+      );
+
+      if (!hasCompleteBank && !cleanUpi) {
+        if (anyBankFieldProvided) {
+          if (cleanHolder.length < 2) {
+            return res.status(400).json({ error: 'Account holder name is required.' });
+          }
+          if (!/^\d{8,20}$/.test(finalAccNumber)) {
+            return res.status(400).json({ error: 'Enter a valid bank account number (8 to 20 digits).' });
+          }
+          if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(cleanIfsc)) {
+            return res.status(400).json({ error: 'Enter a valid 11-character bank IFSC code (e.g., HDFC0000512).' });
+          }
+          if (cleanBankName.length < 2) {
+            return res.status(400).json({ error: 'Bank name is required.' });
+          }
+        }
+        return res.status(400).json({
+          error: 'Please enter either your Bank Account details or a valid UPI ID.',
+        });
+      }
+
+      if (anyBankFieldProvided && !hasCompleteBank) {
+        if (cleanHolder.length < 2) {
+          return res.status(400).json({ error: 'Account holder name is required with bank details.' });
+        }
+        if (!/^\d{8,20}$/.test(finalAccNumber)) {
+          return res.status(400).json({ error: 'Enter a valid bank account number (8 to 20 digits).' });
+        }
+        if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(cleanIfsc)) {
+          return res.status(400).json({ error: 'Enter a valid 11-character bank IFSC code (e.g., HDFC0000512).' });
+        }
+        if (cleanBankName.length < 2) {
+          return res.status(400).json({ error: 'Bank name is required with bank details.' });
+        }
       }
 
       const [updated] = await db
         .update(driverProfiles)
         .set({
-          bankAccountHolderName: cleanHolder.slice(0, 120),
-          bankAccountNumber: finalAccNumber,
-          bankIfscCode: cleanIfsc,
-          bankName: cleanBankName.slice(0, 120),
+          bankAccountHolderName: (cleanHolder || existing.bankAccountHolderName || ctx.fullName || '').slice(0, 120),
+          bankAccountNumber: hasCompleteBank ? finalAccNumber : existing.bankAccountNumber || '',
+          bankIfscCode: hasCompleteBank ? cleanIfsc : existing.bankIfscCode || '',
+          bankName: hasCompleteBank ? cleanBankName.slice(0, 120) : existing.bankName || '',
           upiId: cleanUpi.slice(0, 120),
           bankDetailsVerified: true,
           updatedAt: new Date(),
         })
-        .where(eq(driverProfiles.id, ctx.driverProfileId))
+        .where(eq(driverProfiles.id, targetDriverId))
         .returning();
 
-      // Immediately release any pending completed-trip payouts waiting for driver bank details
+      // Immediately release any pending completed-trip payouts waiting for driver bank/UPI details
       const waitingPayouts = await db
         .select()
         .from(driverPayouts)
         .where(
           and(
-            eq(driverPayouts.driverProfileId, ctx.driverProfileId),
+            eq(driverPayouts.driverProfileId, targetDriverId),
             inArray(driverPayouts.payoutStatus, ['bank_details_required', 'ready_for_release', 'scheduled_eod'])
           )
         );
@@ -2723,7 +2831,9 @@ export async function createExpressApp(options?: {
         details: {
           bankName: updated.bankName,
           bankIfscCode: updated.bankIfscCode,
-          bankAccountMasked: maskCredential(finalAccNumber, 2, 4),
+          bankAccountMasked: updated.bankAccountNumber ? maskCredential(updated.bankAccountNumber, 2, 4) : '',
+          upiId: updated.upiId,
+          selfApprovedNoAdminRequired: true,
           releasedPendingPayouts: releasedCount,
         },
       });
@@ -2733,8 +2843,10 @@ export async function createExpressApp(options?: {
         releasedPendingPayouts: releasedCount,
         bankAccount: {
           bankAccountHolderName: updated.bankAccountHolderName,
-          bankAccountNumberMasked: maskCredential(finalAccNumber, 2, 4),
-          hasAccountNumber: true,
+          bankAccountNumberMasked: updated.bankAccountNumber
+            ? maskCredential(updated.bankAccountNumber, 2, 4)
+            : '',
+          hasAccountNumber: Boolean(updated.bankAccountNumber),
           bankIfscCode: updated.bankIfscCode,
           bankName: updated.bankName,
           upiId: updated.upiId,
@@ -2742,8 +2854,8 @@ export async function createExpressApp(options?: {
         },
       });
     } catch (err) {
-      console.error('Update driver bank account error:', err);
-      res.status(500).json({ error: 'Failed to save driver bank account.' });
+      console.error('Update driver bank & UPI error:', err);
+      res.status(500).json({ error: 'Failed to save driver bank & UPI details.' });
     }
   });
 
@@ -3613,7 +3725,7 @@ export async function createExpressApp(options?: {
                     : '',
                   bankIfscCode: drv?.bankIfscCode || '',
                   upiOrBankRef: existingPay?.utrReference || existingPay?.paymentRef || '',
-                  failureReason: isPaid ? '' : 'Waiting for rider to complete Cashfree payment.',
+                  failureReason: isPaid ? '' : 'Waiting for rider to complete online payment.',
                   isDemo: b.isDemo,
                 })
                 .returning();
@@ -3633,12 +3745,13 @@ export async function createExpressApp(options?: {
                 .from(passengerProfiles)
                 .where(eq(passengerProfiles.id, b.passengerProfileId));
               if (paxProf) {
+                const gwMeta = await getCashfreePublicMeta();
                 await tx.insert(notifications).values({
                   profileId: paxProf.profileId,
                   title: 'Trip Completed — Complete Full Fare Payment',
                   body: `Your trip ${currentRide.originCity} → ${currentRide.destinationCity} is completed. Please pay ₹${(
                     b.totalPayablePaise / 100
-                  ).toFixed(0)} via Cashfree PG in Passenger Hub.`,
+                  ).toFixed(0)} via ${gwMeta.displayName || 'Online Payment'} in Passenger Hub.`,
                   category: 'payment',
                   link: '/passenger',
                 });
@@ -3706,7 +3819,7 @@ export async function createExpressApp(options?: {
                 bookingId: b.id,
                 amountPaise: payRow.amountPaise,
                 commissionReversedPaise: b.adminCommissionPaise || 0,
-                reason: 'Driver cancelled ride — 100% Cashfree refund eligible',
+                reason: 'Driver cancelled ride — 100% online payment refund eligible',
                 status: 'pending',
                 isDemo: b.isDemo,
               });
@@ -3983,6 +4096,9 @@ export async function createExpressApp(options?: {
         callbackUrl: `${appUrl}/?cf_order_id=${txResult.orderId}`,
       });
 
+      const gwMeta = await getCashfreePublicMeta();
+      const gwName = gwMeta.displayName || 'Online Payment';
+
       await db
         .update(payments)
         .set({
@@ -3993,7 +4109,8 @@ export async function createExpressApp(options?: {
             paymentLinkUrl: init.paymentLinkUrl || '',
             mid: init.mid,
             mode: init.mode,
-            respMsg: 'Initiated via Cashfree PG',
+            gatewayName: gwName,
+            respMsg: `Initiated via ${gwName}`,
             txnAmountPaise: txResult.amountPaise,
           },
           updatedAt: new Date(),
@@ -4032,19 +4149,21 @@ export async function createExpressApp(options?: {
         return res.status(400).json({ error: 'This ride has been cancelled.' });
       }
       if (msg === 'CASHFREE_NOT_CONFIGURED') {
-        return res.status(503).json({ error: 'Cashfree Payment Gateway credentials are not configured.' });
+        return res.status(503).json({ error: 'Payment Gateway credentials are not configured.' });
       }
       if (msg.startsWith('CASHFREE_ORDER_ERROR:')) {
         return res.status(502).json({ error: msg.replace('CASHFREE_ORDER_ERROR:', '') });
       }
-      console.error('Cashfree initiate error:', err);
-      res.status(500).json({ error: 'Failed to initiate Cashfree payment' });
+      console.error('Payment initiate error:', err);
+      res.status(500).json({ error: 'Failed to initiate online payment' });
     }
   });
 
   app.post('/api/payments/cashfree/verify', requireAuth, rateLimit(25, 60000), async (req: AuthRequest, res) => {
     try {
       const ctx = req.authUser!;
+      const gwMeta = await getCashfreePublicMeta();
+      const gwName = gwMeta.displayName || 'Online Payment';
       const { purpose, orderId, txnToken, bookingId, paymentMode, payerInfo } = req.body as {
         purpose?: 'booking' | 'driver_commission';
         orderId?: string;
@@ -4055,7 +4174,7 @@ export async function createExpressApp(options?: {
       };
 
       if (!orderId?.trim()) {
-        return res.status(400).json({ error: 'Cashfree Order ID is required.' });
+        return res.status(400).json({ error: 'Order ID is required.' });
       }
 
       const safePurpose = purpose === 'driver_commission' ? 'driver_commission' : 'booking';
@@ -4089,7 +4208,7 @@ export async function createExpressApp(options?: {
         if (!verifyRes.verified) {
           return res.status(402).json({
             verified: false,
-            error: verifyRes.details.respMsg || 'Cashfree payment is not completed yet.',
+            error: verifyRes.details.respMsg || `${gwName} payment is not completed yet.`,
             cashfreeDetails: verifyRes.details,
           });
         }
@@ -4109,6 +4228,7 @@ export async function createExpressApp(options?: {
             amountInr: expectedAmountPaise / 100,
             payerName: ctx.fullName,
             paymentMode: verifyRes.details.paymentMode,
+            gatewayDisplayName: gwName,
           });
 
           const [settlement] = await tx
@@ -4121,7 +4241,7 @@ export async function createExpressApp(options?: {
               commissionIdsJson: commIds,
               rideCount,
               status: 'approved',
-              adminNotes: `Cashfree PG Verified (${verifyRes.details.paymentMode}) · Order ${verifyRes.details.orderId} · Payment ${verifyRes.details.txnId}`,
+              adminNotes: `${gwName} Verified (${verifyRes.details.paymentMode}) · Order ${verifyRes.details.orderId} · Payment ${verifyRes.details.txnId}`,
               reviewedAt: new Date(),
               isDemo: false,
             })
@@ -4151,8 +4271,8 @@ export async function createExpressApp(options?: {
 
           await tx.insert(notifications).values({
             profileId: ctx.profileId,
-            title: 'Commission Settled via Cashfree PG',
-            body: `Cashfree Order ${verifyRes.details.orderId} (₹${(expectedAmountPaise / 100).toFixed(
+            title: `Commission Settled via ${gwName}`,
+            body: `Order ${verifyRes.details.orderId} (₹${(expectedAmountPaise / 100).toFixed(
               0
             )}) verified. Your driver account is active.`,
             category: 'payment',
@@ -4243,7 +4363,7 @@ export async function createExpressApp(options?: {
         }
         return res.status(402).json({
           verified: false,
-          error: verifyRes.details.respMsg || 'Cashfree payment has not completed yet.',
+          error: verifyRes.details.respMsg || `${gwName} payment has not completed yet.`,
           booking: existingBooking,
           payment: payRow || null,
           ridePayment: existingRidePayment || null,
@@ -4423,7 +4543,7 @@ export async function createExpressApp(options?: {
       void sendBookingLifecycleEmails({
         bookingId: txSaved.booking.id,
         riderTitle: 'Payment Successful — RideMitra Receipt',
-        driverTitle: 'Payment Received Successfully via Cashfree PG',
+        driverTitle: `Payment Received Successfully via ${gwName}`,
         paymentRef: verifyRes.details.orderId,
         txnId: verifyRes.details.txnId,
       });
@@ -4946,6 +5066,8 @@ export async function createExpressApp(options?: {
     try {
       const ctx = req.authUser!;
       await expireStaleProcessingRidePayments();
+      const gwMeta = await getCashfreePublicMeta();
+      const defaultGatewayDisplay = gwMeta.displayName || 'Online Payment';
       const requestedRole = String(req.query.role || 'auto').toLowerCase();
       const scope = String(req.query.scope || 'live_and_demo').toLowerCase();
       const statusFilter = String(req.query.status || 'all').toLowerCase();
@@ -5060,15 +5182,19 @@ export async function createExpressApp(options?: {
         const txnId = String(raw.txnId || '');
         const bankTxnId = String(raw.bankTxnId || pay?.utrReference || '');
         const paymentMode = String(raw.paymentMode || 'UPI');
-        const gatewayName = String(raw.gatewayName || 'CASHFREE_PG');
+        const gatewayName = String(
+          raw.gatewayName && !String(raw.gatewayName).startsWith('CASHFREE')
+            ? raw.gatewayName
+            : defaultGatewayDisplay
+        );
         const respCode = String(raw.respCode || (isPaid ? 'PAID' : 'PENDING'));
         const respMsg = String(
           raw.respMsg ||
             (isPaid
-              ? 'Payment Captured via Cashfree PG'
+              ? `Payment Captured via ${defaultGatewayDisplay}`
               : r.ride.status === 'scheduled'
               ? 'Unlocks once trip starts'
-              : 'Ready for Cashfree payment')
+              : `Ready for ${defaultGatewayDisplay}`)
         );
         const txnDate = String(raw.txnDate || pay?.updatedAt || r.booking.createdAt);
 
@@ -5136,7 +5262,7 @@ export async function createExpressApp(options?: {
           respCode,
           respMsg,
           txnDate,
-          mid: String(raw.mid || 'CASHFREE_PG'),
+          mid: String(raw.mid || 'MERCHANT'),
           checksumVerified: Boolean(raw.checksumVerified ?? true),
           mode: String(raw.mode || 'production'),
         };
@@ -5283,7 +5409,7 @@ export async function createExpressApp(options?: {
             verifiedServerSide: false,
             rawPayload: {
               orderId,
-              respMsg: 'Seat reserved · Pay via Cashfree after trip completion',
+              respMsg: 'Seat reserved · Pay via Online Payment after trip completion',
               txnAmountPaise: calc.commissionableAmountPaise,
             },
             isDemo: false,
@@ -5493,7 +5619,7 @@ export async function createExpressApp(options?: {
                 ride.originCity
               } → ${ride.destinationCity}. Driver Mobile: ${
                 drvUser?.phone || 'Available in Passenger Hub'
-              }. Full Cashfree payment unlocks once the trip starts.`,
+              }. Online payment unlocks once the trip completes.`,
               category: 'booking',
               link: '/passenger',
             });
@@ -8343,14 +8469,18 @@ export async function createExpressApp(options?: {
                 netPayoutPaise: calc.driverNetPaise,
                 payoutStatus: isPaid ? 'ready_for_release' : 'awaiting_rider_payment',
                 payoutDueAt: eodDueAt,
-                payoutMethod: 'bank_transfer',
+                payoutMethod: drvRow?.bankAccountNumber?.trim()
+                  ? 'bank_transfer'
+                  : drvRow?.upiId?.trim()
+                  ? 'upi'
+                  : 'bank_transfer',
                 beneficiaryName: drvRow?.bankAccountHolderName || '',
                 bankAccountMasked: drvRow?.bankAccountNumber
                   ? maskCredential(drvRow.bankAccountNumber, 2, 4)
-                  : '',
-                bankIfscCode: drvRow?.bankIfscCode || '',
+                  : drvRow?.upiId || '',
+                bankIfscCode: drvRow?.bankIfscCode || (drvRow?.upiId ? 'UPI' : ''),
                 upiOrBankRef: existingPay?.utrReference || existingPay?.paymentRef || '',
-                failureReason: isPaid ? '' : 'Waiting for rider to complete Cashfree payment.',
+                failureReason: isPaid ? '' : 'Waiting for rider to complete online payment.',
                 isDemo: b.isDemo,
               })
               .onConflictDoNothing()
@@ -9198,15 +9328,22 @@ export async function createExpressApp(options?: {
 
   app.put('/api/admin/gateway-config', requireAuth, requireRole('super_admin'), async (req: AuthRequest, res) => {
     try {
-      const { appId, secretKey, environment, isActive } = req.body as {
+      const { appId, secretKey, displayName, environment, isActive } = req.body as {
         appId?: string;
         secretKey?: string;
+        displayName?: string;
         environment?: 'production' | 'sandbox';
         isActive?: boolean;
       };
       const existing = await getCashfreeCredentials();
       const nextAppId = String(appId || '').trim() || existing.appId;
       const nextSecret = String(secretKey || '').trim() || existing.secretKey;
+      const cleanDisplayName =
+        typeof displayName === 'string' ? displayName.trim().slice(0, 60) : existing.displayName;
+      if (typeof displayName === 'string' && cleanDisplayName.length < 2) {
+        return res.status(400).json({ error: 'Payment Gateway Display Name must be at least 2 characters.' });
+      }
+      const nextDisplayName = cleanDisplayName || 'Online Payment';
       const nextEnv =
         environment === 'sandbox' || environment === 'production'
           ? environment
@@ -9214,22 +9351,24 @@ export async function createExpressApp(options?: {
       const nextActive = typeof isActive === 'boolean' ? isActive : existing.isActive;
 
       if (!nextAppId || !nextSecret) {
-        return res.status(400).json({ error: 'Cashfree App ID and Secret Key are required.' });
+        return res.status(400).json({ error: 'Payment Gateway App ID and Secret Key are required.' });
       }
 
       await db
         .insert(paymentGatewayConfigs)
         .values({
           provider: 'cashfree',
+          displayName: nextDisplayName,
           environment: nextEnv,
           appId: nextAppId,
           secretKey: nextSecret,
-          apiVersion: '2023-08-01',
+          apiVersion: existing.apiVersion || '2025-01-01',
           isActive: nextActive,
         })
         .onConflictDoUpdate({
           target: paymentGatewayConfigs.provider,
           set: {
+            displayName: nextDisplayName,
             environment: nextEnv,
             appId: nextAppId,
             secretKey: nextSecret,
@@ -9242,10 +9381,11 @@ export async function createExpressApp(options?: {
         actorProfileId: req.authUser!.profileId,
         actorEmail: req.authUser!.email,
         actorRole: 'super_admin',
-        action: 'CASHFREE_GATEWAY_CONFIG_UPDATED',
+        action: 'PAYMENT_GATEWAY_CONFIG_UPDATED',
         entityType: 'payment_gateway_configs',
         entityId: 'cashfree',
         details: {
+          displayName: nextDisplayName,
           environment: nextEnv,
           appIdMasked: maskCredential(nextAppId, 6, 4),
           isActive: nextActive,
@@ -9256,7 +9396,7 @@ export async function createExpressApp(options?: {
       res.json({ ok: true, config: meta });
     } catch (err) {
       console.error('Admin gateway config update error:', err);
-      res.status(500).json({ error: 'Failed to update Cashfree gateway configuration' });
+      res.status(500).json({ error: 'Failed to update payment gateway configuration' });
     }
   });
 

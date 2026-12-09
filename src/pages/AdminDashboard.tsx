@@ -178,7 +178,7 @@ export function AdminDashboard({
   onNavigate: (page: AppPage) => void;
   requestedTab?: AdminTab;
 }) {
-  const { profile, roles, adminUser, authFetch, showToast } = useAuth();
+  const { profile, roles, adminUser, authFetch, showToast, systemStatus, refreshSystemStatus } = useAuth();
   const [activeTab, setActiveTab] = useState<AdminTab>(requestedTab || 'dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const scope = 'live' as const;
@@ -199,6 +199,7 @@ export function AdminDashboard({
   const [driverPayouts, setDriverPayouts] = useState<DriverPayoutItem[]>([]);
   const [gatewayConfig, setGatewayConfig] = useState<{
     provider: string;
+    displayName?: string;
     configured: boolean;
     environment: string;
     apiVersion: string;
@@ -207,6 +208,9 @@ export function AdminDashboard({
     isActive: boolean;
     source: string;
   } | null>(null);
+  const [gatewayDisplayName, setGatewayDisplayName] = useState('Online Payment');
+  const [savingGatewayName, setSavingGatewayName] = useState(false);
+  const gwName = gatewayConfig?.displayName || systemStatus.paymentGatewayName || 'Online Payment';
   const [runningEod, setRunningEod] = useState(false);
   const [releasingPayoutId, setReleasingPayoutId] = useState<string | null>(null);
   const [docVerifications, setDocVerifications] = useState<any[]>([]);
@@ -447,6 +451,9 @@ export function AdminDashboard({
       if (gwRes?.ok) {
         const gwJson = await gwRes.json();
         setGatewayConfig(gwJson.config || null);
+        if (gwJson.config?.displayName) {
+          setGatewayDisplayName(gwJson.config.displayName);
+        }
       }
       if (docVerRes?.ok) {
         setDocVerifications((await docVerRes.json()).documents || []);
@@ -528,7 +535,7 @@ export function AdminDashboard({
       icon: UserCheck,
     },
     { id: 'rides', label: 'Ride Management', group: 'Operations', permission: 'rides', icon: Car },
-    { id: 'bookings', label: 'Bookings & Cashfree', group: 'Operations', permission: 'bookings', icon: ClipboardList },
+    { id: 'bookings', label: `Bookings & ${gwName}`, group: 'Operations', permission: 'bookings', icon: ClipboardList },
     { id: 'passengers', label: 'Passengers', group: 'Operations', permission: 'passengers', icon: Users },
     { id: 'tripwise-payments', label: 'Tripwise Payments', group: 'Finance', permission: 'tripwise_payments', icon: IndianRupee },
     {
@@ -681,6 +688,37 @@ export function AdminDashboard({
     }
   };
 
+  const handleSaveGatewayDisplayName = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = gatewayDisplayName.trim();
+    if (trimmed.length < 2) {
+      showToast('Payment Gateway Display Name must be at least 2 characters.', 'error');
+      return;
+    }
+    setSavingGatewayName(true);
+    try {
+      const res = await authFetch('/api/admin/gateway-config', {
+        method: 'PUT',
+        body: JSON.stringify({ displayName: trimmed }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(d.error || 'Could not update payment gateway name.', 'error');
+        return;
+      }
+      if (d.config) {
+        setGatewayConfig(d.config);
+        setGatewayDisplayName(d.config.displayName || trimmed);
+      }
+      await refreshSystemStatus();
+      showToast(`Payment gateway display name updated to "${trimmed}".`, 'success');
+    } catch {
+      showToast('Network error saving payment gateway display name.', 'error');
+    } finally {
+      setSavingGatewayName(false);
+    }
+  };
+
   const handleDownloadAdminCsv = async () => {
     const qs = new URLSearchParams({
       scope,
@@ -805,7 +843,7 @@ export function AdminDashboard({
       }
       showToast(
         method === 'cashfree'
-          ? 'Cashfree PG refund initiated & verified!'
+          ? `${gwName} refund initiated & verified!`
           : 'Manual refund marked processed.',
         'success'
       );
@@ -1639,7 +1677,7 @@ export function AdminDashboard({
                 </span>
               </div>
               <p className="text-xs text-slate-500 mt-0.5">
-                Full Application Control · Supabase Auth Governance, Team Roles, Rides, Bookings, Cashfree Payments &amp; Audit · INR (₹)
+                Full Application Control · Supabase Auth Governance, Team Roles, Rides, Bookings, {gwName} &amp; Audit · INR (₹)
               </p>
             </div>
           </div>
@@ -2042,7 +2080,7 @@ export function AdminDashboard({
                     { label: 'Generated', val: formatINR(commMgmt.summary.totalGeneratedPaise), mono: true },
                     { label: 'Collected', val: formatINR(commMgmt.summary.totalCollectedPaise), mono: true },
                     { label: 'Pending Dues', val: formatINR(commMgmt.summary.totalPendingPaise), mono: true },
-                    { label: 'Cashfree Paid Rides', val: commMgmt.summary.cashPaidRidesCount },
+                    { label: `${gwName} Paid Rides`, val: commMgmt.summary.cashPaidRidesCount },
                     { label: 'Verify Queue', val: commMgmt.summary.pendingVerificationCount },
                     { label: 'Active Drivers', val: commMgmt.summary.activeDriversCount },
                     { label: 'With Pending Dues', val: commMgmt.summary.pendingCommissionDriversCount },
@@ -2686,14 +2724,14 @@ export function AdminDashboard({
             </div>
 
             {gatewayConfig && (
-              <div className="lg:col-span-12 bg-white rounded-2xl border border-slate-200 p-6 space-y-3">
+              <div className="lg:col-span-12 bg-white rounded-2xl border border-slate-200 p-6 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h3 className="text-sm font-bold text-[#14213D]">
-                      Cashfree Payment Gateway Configuration (Active)
+                      {gwName} Gateway Configuration ({gatewayConfig.configured ? 'Active' : 'Setup Needed'})
                     </h3>
                     <p className="text-xs text-slate-500">
-                      Production credentials stored securely in Supabase PostgreSQL (secret key masked).
+                      Rename how the payment gateway appears across Driver Hub, Passenger Hub &amp; Checkout. Credentials stay securely in PostgreSQL.
                     </p>
                   </div>
                   <span
@@ -2703,9 +2741,42 @@ export function AdminDashboard({
                         : 'bg-amber-50 border-amber-200 text-amber-800'
                     }`}
                   >
-                    {gatewayConfig.configured ? 'Cashfree PG Active' : 'Not Configured'}
+                    {gatewayConfig.configured ? `${gwName} Active` : 'Not Configured'}
                   </span>
                 </div>
+
+                <form
+                  onSubmit={handleSaveGatewayDisplayName}
+                  className="rounded-xl bg-[#F8FAFC] border border-slate-200 p-4 flex flex-col sm:flex-row sm:items-end gap-3"
+                >
+                  <div className="flex-1 space-y-1">
+                    <label
+                      htmlFor="gateway-display-name"
+                      className="block text-xs font-bold text-[#14213D]"
+                    >
+                      Payment Gateway Display Name (Visible to Drivers &amp; Passengers)
+                    </label>
+                    <input
+                      id="gateway-display-name"
+                      type="text"
+                      required
+                      minLength={2}
+                      maxLength={60}
+                      value={gatewayDisplayName}
+                      onChange={(e) => setGatewayDisplayName(e.target.value)}
+                      placeholder="e.g., Online Payment or RideMitra Pay"
+                      className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-[#14213D]"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={savingGatewayName}
+                    className="h-10 px-5 rounded-xl bg-[#14213D] hover:bg-[#1e2f54] disabled:opacity-60 text-white text-xs font-bold shrink-0 cursor-pointer"
+                  >
+                    {savingGatewayName ? 'Saving Name...' : 'Save Gateway Name'}
+                  </button>
+                </form>
+
                 <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs">
                   <div className="rounded-xl bg-[#F8FAFC] border border-slate-200 p-3">
                     <div className="text-slate-500">Environment</div>
@@ -3104,7 +3175,7 @@ export function AdminDashboard({
               <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3 overflow-x-auto">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="text-sm font-bold text-[#14213D]">
-                    Cashfree &amp; Trip Payment Records ({commMgmt.cashRides.length})
+                    {gwName} &amp; Trip Payment Records ({commMgmt.cashRides.length})
                   </h3>
                   <button
                     type="button"
@@ -3142,7 +3213,7 @@ export function AdminDashboard({
                           {formatINR(cr.adminCommissionPaise)}
                         </td>
                         <td className="py-2.5 capitalize font-semibold">
-                          {formatCashfreeStatusLabel(cr.paymentStatus)} ({cr.bookingStatus})
+                          {formatCashfreeStatusLabel(cr.paymentStatus, gwName)} ({cr.bookingStatus})
                         </td>
                       </tr>
                     ))}
@@ -3213,7 +3284,7 @@ export function AdminDashboard({
                         </td>
                         <td className="py-2.5 pr-4 text-right font-mono tabular-nums">{formatINR(b.driverNetPaise)}</td>
                         <td className="py-2.5 pr-4 capitalize">
-                          <span className="font-semibold">{b.bookingStatus}</span> · {formatCashfreeStatusLabel(b.paymentStatus || '')}
+                          <span className="font-semibold">{b.bookingStatus}</span> · {formatCashfreeStatusLabel(b.paymentStatus || '', gwName)}
                         </td>
                         <td className="py-2.5 text-right space-x-1.5 whitespace-nowrap">
                           <button
@@ -3583,7 +3654,7 @@ export function AdminDashboard({
                                 onClick={() => handleProcessRefund(r.id, 'cashfree')}
                                 className="px-2.5 py-1 rounded-lg bg-[#0B7A53] text-white font-semibold cursor-pointer"
                               >
-                                Cashfree Refund
+                                Gateway Refund
                               </button>
                               <button
                                 type="button"
@@ -3860,7 +3931,7 @@ export function AdminDashboard({
               <div className="rounded-xl bg-slate-50 border border-slate-200 p-3.5 text-xs text-slate-600 space-y-1.5">
                 <div className="font-semibold text-[#14213D]">Automated Email Triggers Active:</div>
                 <ul className="list-disc pl-4 space-y-1">
-                  <li>Rider Trip Details &amp; Cashfree Receipt on Booking / Confirmation / Cancellation</li>
+                  <li>Rider Trip Details &amp; Payment Receipt on Booking / Confirmation / Cancellation</li>
                   <li>Driver Offer-a-Ride Confirmation &amp; Booking Alerts</li>
                   <li>Welcome &amp; Security Password Reset Emails</li>
                 </ul>
@@ -3928,7 +3999,7 @@ export function AdminDashboard({
               </div>
               <div className="py-3 flex justify-between">
                 <span className="text-slate-600">Payment Gateway Mode</span>
-                <span className="font-semibold text-[#20A66A]">Cashfree Payment Gateway (v2023-08-01)</span>
+                <span className="font-semibold text-[#20A66A]">{gwName} (v{gatewayConfig?.apiVersion || '2025-01-01'})</span>
               </div>
               <div className="py-3 flex justify-between">
                 <span className="text-slate-600">Driver Payout &amp; Commission Settlement</span>
@@ -5112,7 +5183,7 @@ export function AdminDashboard({
                   onChange={(e) => setEditBookingModal({ ...editBookingModal, paymentMethod: e.target.value })}
                   className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-sm"
                 >
-                  <option value="cashfree">Cashfree PG</option>
+                  <option value="cashfree">{gwName}</option>
                   <option value="cash">Cash</option>
                   <option value="upi">Direct UPI</option>
                 </select>
@@ -5140,8 +5211,8 @@ export function AdminDashboard({
                   className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-sm"
                 >
                   <option value="pending_trip_start">Pay After Trip Completion</option>
-                  <option value="cashfree_pending">Cashfree PG Pending</option>
-                  <option value="cashfree_paid">Cashfree PG Paid</option>
+                  <option value="cashfree_pending">{gwName} Pending</option>
+                  <option value="cashfree_paid">{gwName} Paid</option>
                   <option value="cash_pending">Cash Pending</option>
                   <option value="cash_collected">Cash Collected</option>
                   <option value="upi_pending">UPI Pending</option>

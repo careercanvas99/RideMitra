@@ -17,10 +17,12 @@ export function OfferRidePage({ mapsEnabled, quotaExceeded, onNavigate }: OfferR
     profile,
     driverProfile,
     vehicles,
+    systemStatus,
     authFetch,
     refreshProfile,
     showToast,
   } = useAuth();
+  const gwName = systemStatus?.paymentGatewayName || 'Online Payment';
 
   // Driver onboarding form state
   const [drvName, setDrvName] = useState(profile?.fullName || '');
@@ -364,9 +366,9 @@ export function OfferRidePage({ mapsEnabled, quotaExceeded, onNavigate }: OfferR
             </h2>
             <p className="text-xs text-red-800">
               {driverProfile.accountStatus === 'payment_verification'
-                ? 'Your Cashfree PG commission settlement is currently under review. You can publish rides again as soon as it completes.'
+                ? `Your ${gwName} commission settlement is currently under review. You can publish rides again as soon as it completes.`
                 : driverProfile.restrictionReason ||
-                  'Your commission payment is pending for 2 completed rides. Settle your outstanding balance via Cashfree PG to receive new ride bookings.'}
+                  `Your commission payment is pending for 2 completed rides. Settle your outstanding balance via ${gwName} to receive new ride bookings.`}
             </p>
           </div>
           <button

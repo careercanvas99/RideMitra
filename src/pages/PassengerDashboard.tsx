@@ -106,8 +106,9 @@ interface PassengerBookingItem {
 }
 
 export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage) => void }) {
-  const { authUser, profile, roles, notifications, authFetch, refreshProfile, updateUserProfile, showToast } =
+  const { authUser, profile, roles, notifications, systemStatus, authFetch, refreshProfile, updateUserProfile, showToast } =
     useAuth();
+  const gwName = systemStatus?.paymentGatewayName || 'Online Payment';
   const [bookings, setBookings] = useState<PassengerBookingItem[]>([]);
   const [tripwiseData, setTripwiseData] = useState<TripwisePaymentsResponse | null>(null);
   const [ridePaymentsHistory, setRidePaymentsHistory] = useState<RidePaymentItem[]>([]);
@@ -234,11 +235,11 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
           const prevRow = payload.old as { payment_status?: string } | undefined;
           if (nextRow?.payment_status === 'successful' && prevRow?.payment_status !== 'successful') {
             showToast(
-              `Payment confirmed! ₹${Number(nextRow.amount || 0).toLocaleString('en-IN')} verified via Cashfree.`,
+              `Payment confirmed! ₹${Number(nextRow.amount || 0).toLocaleString('en-IN')} verified via ${gwName}.`,
               'success'
             );
           } else if (payload.eventType === 'INSERT' && nextRow?.payment_status === 'pending') {
-            showToast('Trip completed! You can now pay your fare securely via Cashfree.', 'info');
+            showToast(`Trip completed! You can now pay your fare securely via ${gwName}.`, 'info');
           }
           loadData();
         }
@@ -272,7 +273,7 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
     return () => {
       client.removeChannel(channel);
     };
-  }, [authUser?.id, loadData, profile?.uid, showToast]);
+  }, [authUser?.id, gwName, loadData, profile?.uid, showToast]);
 
   useEffect(() => {
     if (profile) {
@@ -319,7 +320,7 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
         <div className="bg-white rounded-2xl border border-slate-200 p-8 space-y-4">
           <h1 className="text-xl font-bold text-[#14213D]">Sign In Required</h1>
           <p className="text-sm text-slate-600">
-            Sign in to view your upcoming journeys, tripwise Cashfree PG payments, and profile.
+            Sign in to view your upcoming journeys, tripwise {gwName} payments, and profile.
           </p>
           <button
             type="button"
@@ -341,10 +342,10 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        showToast(data.error || 'Could not initiate Cashfree payment.', 'error');
+        showToast(data.error || `Could not initiate ${gwName} payment.`, 'error');
         return;
       }
-      setCashfreeTitle(label || 'Complete Full Trip Fare via Cashfree');
+      setCashfreeTitle(label || `Complete Full Trip Fare via ${gwName}`);
       setCashfreeInit({
         purpose: 'booking',
         bookingId: data.bookingId || bookingId,
@@ -361,7 +362,7 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
         amountInr: data.amountInr,
       });
     } catch {
-      showToast('Network error initiating Cashfree payment.', 'error');
+      showToast(`Network error initiating ${gwName} payment.`, 'error');
     }
   };
 
@@ -659,7 +660,7 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                   {dueCount} Completed Trip{dueCount === 1 ? '' : 's'} Ready for Payment
                 </div>
                 <p className="text-xs text-slate-600">
-                  Your driver has completed the trip. Review trip details and pay securely via Cashfree PG (UPI, Cards, NetBanking, Wallets).
+                  Your driver has completed the trip. Review trip details and pay securely via {gwName} (UPI, Cards, NetBanking, Wallets).
                 </p>
               </div>
             </div>
@@ -685,7 +686,7 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                     Completed Trip Payments &amp; Receipts
                   </h2>
                   <p className="text-xs text-slate-500">
-                    Pay only after trip completion. Verified via Cashfree Payment Gateway with instant Realtime updates.
+                    Pay only after trip completion. Verified via {gwName} with instant Realtime updates.
                   </p>
                 </div>
                 {ridePaymentSummary && (
@@ -776,7 +777,13 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                                 })
                               : '—'}
                           </span>
-                          <span>Method: {(rp.paymentMethod || 'Cashfree PG').toUpperCase()}</span>
+                          <span>
+                            Method:{' '}
+                            {(rp.paymentMethod && !/^cashfree/i.test(rp.paymentMethod)
+                              ? rp.paymentMethod
+                              : gwName
+                            ).toUpperCase()}
+                          </span>
                         </div>
                       </div>
 
@@ -817,7 +824,11 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                                   driverName: rp.driverName,
                                   vehicleDetails: rp.vehicleDetails,
                                   amountInr: Number(rp.amountInr || rp.amount),
-                                  paymentMethod: rp.paymentMethod,
+                                  paymentMethod:
+                                    rp.paymentMethod && !/^cashfree/i.test(rp.paymentMethod)
+                                      ? rp.paymentMethod
+                                      : gwName,
+                                  gatewayDisplayName: gwName,
                                   paymentStatus: rp.paymentStatus,
                                   gatewayOrderId: rp.gatewayOrderId,
                                   gatewayPaymentId: rp.gatewayPaymentId,
@@ -992,7 +1003,7 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                               >
                                 {isCashfreePaid
                                   ? 'PAYMENT SUCCESSFUL'
-                                  : formatCashfreeStatusLabel(rp?.paymentStatus || b.paymentStatus)}
+                                  : formatCashfreeStatusLabel(rp?.paymentStatus || b.paymentStatus, gwName)}
                               </span>
                             </div>
                           </div>
@@ -1070,7 +1081,12 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                                 <div>
                                   <span className="text-slate-500 block">Payment Method &amp; Status</span>
                                   <span className="font-semibold text-[#14213D] uppercase">
-                                    {(rp?.paymentMethod || b.paymentMethod || 'Cashfree PG').toUpperCase()} ·{' '}
+                                    {((rp?.paymentMethod || b.paymentMethod) &&
+                                    !/^cashfree/i.test(rp?.paymentMethod || b.paymentMethod || '')
+                                      ? (rp?.paymentMethod || b.paymentMethod)!
+                                      : gwName
+                                    ).toUpperCase()}{' '}
+                                    ·{' '}
                                     {isCashfreePaid
                                       ? 'SUCCESSFUL'
                                       : rp?.paymentStatus === 'failed'
@@ -1116,7 +1132,12 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                                           driverName: b.ride.driverName,
                                           vehicleDetails,
                                           amountInr: Number((b.totalPayablePaise / 100).toFixed(2)),
-                                          paymentMethod: rp?.paymentMethod || b.paymentMethod || 'Cashfree PG',
+                                          paymentMethod:
+                                            (rp?.paymentMethod || b.paymentMethod) &&
+                                            !/^cashfree/i.test(rp?.paymentMethod || b.paymentMethod || '')
+                                              ? rp?.paymentMethod || b.paymentMethod
+                                              : gwName,
+                                          gatewayDisplayName: gwName,
                                           paymentStatus: 'successful',
                                           gatewayOrderId: rp?.gatewayOrderId || b.payment?.paymentRef,
                                           gatewayPaymentId: rp?.gatewayPaymentId || b.payment?.rawPayload?.txnId,
@@ -1135,7 +1156,7 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                               ) : (
                                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
                                   <span className="text-[11px] text-slate-600">
-                                    Supports UPI, UPI QR, Credit/Debit Cards, NetBanking &amp; Wallets via Cashfree PG.
+                                    Supports UPI, UPI QR, Credit/Debit Cards, NetBanking &amp; Wallets via {gwName}.
                                   </span>
                                   <button
                                     type="button"
@@ -1216,7 +1237,7 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                                     ? 'Waiting for driver acceptance'
                                     : b.ride?.status === 'active'
                                     ? 'Trip in progress — PAY NOW unlocks after completion'
-                                    : 'Cashfree payment opens after trip completion'}
+                                    : `${gwName} payment opens after trip completion`}
                                 </span>
                               )}
                             {isAccepted && b.bookingStatus !== 'cancelled' && (
@@ -1428,7 +1449,7 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                         className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-white text-sm"
                       >
                         <option value="safety">Safety / Report User</option>
-                        <option value="payment">Cashfree Payment Issue</option>
+                        <option value="payment">Online Payment Issue</option>
                         <option value="refund">Refund Request</option>
                         <option value="driver_issue">Driver / Ride Concern</option>
                         <option value="general">General Support</option>
@@ -1453,7 +1474,7 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                       required
                       value={ticketDesc}
                       onChange={(e) => setTicketDesc(e.target.value)}
-                      placeholder="Provide trip details, booking ID, Cashfree Order ID, or user concern..."
+                      placeholder="Provide trip details, booking ID, Order Reference ID, or user concern..."
                       className="w-full p-3 rounded-xl border border-slate-200 text-sm"
                     />
                   </div>
@@ -1706,19 +1727,33 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
               inspectReceipt.payment.utrReference ||
               '',
             paymentMode:
-              inspectReceipt.ridePayment?.paymentMethod?.toUpperCase() ||
-              inspectReceipt.payment.rawPayload?.paymentMode ||
-              'CASHFREE',
-            gatewayName: inspectReceipt.payment.rawPayload?.gatewayName || 'CASHFREE_PG',
+              (inspectReceipt.ridePayment?.paymentMethod ||
+                inspectReceipt.payment.rawPayload?.paymentMode) &&
+              !/^cashfree/i.test(
+                inspectReceipt.ridePayment?.paymentMethod ||
+                  inspectReceipt.payment.rawPayload?.paymentMode ||
+                  ''
+              )
+                ? (
+                    inspectReceipt.ridePayment?.paymentMethod ||
+                    inspectReceipt.payment.rawPayload?.paymentMode ||
+                    gwName
+                  ).toUpperCase()
+                : gwName,
+            gatewayName:
+              inspectReceipt.payment.rawPayload?.gatewayName &&
+              !/^cashfree/i.test(inspectReceipt.payment.rawPayload.gatewayName)
+                ? inspectReceipt.payment.rawPayload.gatewayName
+                : gwName,
             respCode: inspectReceipt.payment.rawPayload?.respCode || '00',
             respMsg:
               inspectReceipt.payment.rawPayload?.respMsg ||
-              formatCashfreeStatusLabel(inspectReceipt.paymentStatus),
+              formatCashfreeStatusLabel(inspectReceipt.paymentStatus, gwName),
             txnDate:
               inspectReceipt.ridePayment?.paidAt ||
               inspectReceipt.payment.rawPayload?.txnDate ||
               inspectReceipt.createdAt,
-            mid: inspectReceipt.payment.rawPayload?.mid || 'CASHFREE',
+            mid: inspectReceipt.payment.rawPayload?.mid || 'MERCHANT',
             checksumVerified: Boolean(
               inspectReceipt.ridePayment?.paymentStatus === 'successful' ||
                 inspectReceipt.payment.rawPayload?.checksumVerified

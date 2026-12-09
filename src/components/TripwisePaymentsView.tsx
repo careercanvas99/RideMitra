@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Calendar, Car, CheckCircle2, CreditCard, Receipt, Search, ShieldCheck } from 'lucide-react';
+import { useAuth } from '../context/AuthContext';
 import { formatINR } from '../lib/commission';
 import { TripwisePaymentEntry, TripwisePaymentGroup, TripwisePaymentsResponse } from '../types/ridemitra';
 import { CashfreeReceiptModal } from './CashfreeCheckoutModal';
@@ -15,7 +16,10 @@ interface TripwisePaymentsViewProps {
   onPayPendingBooking?: (bookingId: string) => void;
 }
 
-export function formatCashfreeStatusLabel(status: string): string {
+export function formatCashfreeStatusLabel(
+  status: string,
+  gatewayName = 'Online Payment'
+): string {
   switch (status) {
     case 'cashfree_paid':
     case 'successful':
@@ -25,7 +29,7 @@ export function formatCashfreeStatusLabel(status: string): string {
       return 'Pay After Trip Completion';
     case 'cashfree_pending':
     case 'processing':
-      return 'Cashfree PG Processing';
+      return `${gatewayName} Processing`;
     case 'failed':
       return 'Payment Failed';
     case 'refunded':
@@ -51,6 +55,8 @@ export function TripwisePaymentsView({
   onStatusFilterChange,
   onPayPendingBooking,
 }: TripwisePaymentsViewProps) {
+  const { systemStatus } = useAuth();
+  const gwName = systemStatus?.paymentGatewayName || 'Online Payment';
   const [inspectReceipt, setInspectReceipt] = useState<{
     trip: TripwisePaymentGroup;
     entry: TripwisePaymentEntry;
@@ -76,16 +82,16 @@ export function TripwisePaymentsView({
             {summary.totalTrips}
           </div>
           <div className="text-[11px] text-slate-500 mt-0.5">
-            {summary.paidTransactions} of {summary.totalTransactions} Cashfree txn(s) paid
+            {summary.paidTransactions} of {summary.totalTransactions} online txn(s) paid
           </div>
         </div>
 
         <div className="bg-white rounded-2xl border border-slate-200 p-4">
-          <div className="text-[11px] font-semibold text-slate-500">Total Paid via Cashfree PG</div>
+          <div className="text-[11px] font-semibold text-slate-500">Total Paid via {gwName}</div>
           <div className="text-xl font-extrabold font-mono tabular-nums text-[#20A66A] mt-1">
             {formatINR(summary.totalPaidPaise)}
           </div>
-          <div className="text-[11px] text-slate-500 mt-0.5">Verified Cashfree transactions</div>
+          <div className="text-[11px] text-slate-500 mt-0.5">Verified {gwName} transactions</div>
         </div>
 
         <div className="bg-white rounded-2xl border border-slate-200 p-4">
@@ -93,7 +99,7 @@ export function TripwisePaymentsView({
             {role === 'passenger' ? 'Gateway Method' : 'Driver Bank Payout (90%)'}
           </div>
           <div className="text-xl font-extrabold font-mono tabular-nums text-[#14213D] mt-1">
-            {role === 'passenger' ? 'Cashfree PG' : formatINR(summary.totalDriverNetPaise)}
+            {role === 'passenger' ? gwName : formatINR(summary.totalDriverNetPaise)}
           </div>
           <div className="text-[11px] text-slate-500 mt-0.5">
             {role === 'passenger' ? 'Pay full fare after trip completion' : 'Released after trip completion / EOD'}
@@ -114,7 +120,7 @@ export function TripwisePaymentsView({
         <div className="flex items-center gap-2">
           <CreditCard className="w-4 h-4 text-[#20A66A]" />
           <h2 className="text-sm font-bold text-[#14213D]">
-            Tripwise Cashfree PG Payment Records ({trips.length} trip{trips.length === 1 ? '' : 's'})
+            Tripwise {gwName} Records ({trips.length} trip{trips.length === 1 ? '' : 's'})
           </h2>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -136,7 +142,7 @@ export function TripwisePaymentsView({
             <option value="all">All Payment Statuses</option>
             <option value="cashfree_paid">Payment Successful</option>
             <option value="pending_trip_start">Pay After Trip Completion</option>
-            <option value="pending">Cashfree Pending</option>
+            <option value="pending">{gwName} Pending</option>
             <option value="failed">Failed</option>
             <option value="refunded">Refunded</option>
           </select>
@@ -146,14 +152,14 @@ export function TripwisePaymentsView({
       {/* Tripwise List */}
       {loading ? (
         <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center text-xs text-slate-500">
-          Loading tripwise Cashfree payment records...
+          Loading tripwise {gwName} records...
         </div>
       ) : trips.length === 0 ? (
         <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center space-y-2">
           <Receipt className="w-8 h-8 text-slate-300 mx-auto" />
           <p className="text-sm font-semibold text-[#14213D]">No tripwise payments found</p>
           <p className="text-xs text-slate-500">
-            Completed and pending Cashfree PG transactions appear here grouped by trip.
+            Completed and pending {gwName} transactions appear here grouped by trip.
           </p>
         </div>
       ) : (
@@ -204,7 +210,7 @@ export function TripwisePaymentsView({
                 {/* Trip Totals Summary */}
                 <div className="flex flex-wrap items-center gap-4 text-xs bg-white border border-slate-200 rounded-xl px-4 py-2.5">
                   <div>
-                    <div className="text-[10px] text-slate-500">Trip Cashfree Paid</div>
+                    <div className="text-[10px] text-slate-500">Trip Total Paid</div>
                     <div className="font-mono tabular-nums font-extrabold text-[#20A66A] text-sm">
                       {formatINR(trip.totalPaidPaise)}
                     </div>
@@ -244,7 +250,7 @@ export function TripwisePaymentsView({
                   <thead>
                     <tr className="border-b border-slate-200 text-slate-500">
                       <th className="py-2 pr-4">Passenger &amp; Seats</th>
-                      <th className="py-2 pr-4">Cashfree Order ID / Payment ID</th>
+                      <th className="py-2 pr-4">Order ID / Payment ID</th>
                       <th className="py-2 pr-4">Bank Ref / UTR</th>
                       <th className="py-2 pr-4">Mode &amp; Gateway</th>
                       <th className="py-2 pr-4 text-right">Amount Paid</th>
@@ -282,7 +288,7 @@ export function TripwisePaymentsView({
                             <div className="text-[11px] text-slate-500">
                               {details?.txnId ||
                                 (trip.rideStatus === 'completed'
-                                  ? 'Ready for Cashfree Payment'
+                                  ? `Ready for ${gwName}`
                                   : 'Awaiting Trip Completion')}
                             </div>
                           </td>
@@ -291,10 +297,14 @@ export function TripwisePaymentsView({
                           </td>
                           <td className="py-3 pr-4">
                             <div className="font-semibold text-[#14213D]">
-                              {details?.paymentMode || 'CASHFREE'}
+                              {details?.paymentMode && !/^cashfree/i.test(details.paymentMode)
+                                ? details.paymentMode
+                                : gwName}
                             </div>
                             <div className="text-[11px] text-slate-500">
-                              {details?.gatewayName || 'CASHFREE_PG'}
+                              {details?.gatewayName && !/^cashfree/i.test(details.gatewayName)
+                                ? details.gatewayName
+                                : gwName}
                               {p.verifiedServerSide ? ' · Verified' : ''}
                             </div>
                           </td>
@@ -312,7 +322,7 @@ export function TripwisePaymentsView({
                               }`}
                             >
                               {isPaid && <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />}
-                              <span>{formatCashfreeStatusLabel(p.paymentStatus)}</span>
+                              <span>{formatCashfreeStatusLabel(p.paymentStatus, gwName)}</span>
                             </div>
                             <div className="text-[11px] text-slate-500 capitalize">
                               Booking: {p.bookingStatus}
