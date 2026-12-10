@@ -253,6 +253,8 @@ export interface DriverPayoutItem {
   payoutStatus: string;
   payoutDueAt?: string | null;
   payoutMethod: string;
+  transferMode?: string;
+  immediateSweep?: boolean;
   beneficiaryName: string;
   bankAccountMasked: string;
   bankIfscCode: string;
@@ -265,6 +267,31 @@ export interface DriverPayoutItem {
   originCity?: string;
   destinationCity?: string;
   routeLabel?: string;
+}
+
+export interface AdminCommissionPayoutItem {
+  id: string;
+  transferMethod: 'neft' | 'upi' | string;
+  amountPaise: number;
+  beneficiaryName: string;
+  bankName: string;
+  bankAccountMasked: string;
+  bankIfsc: string;
+  upiId: string;
+  transferReference: string;
+  status: string;
+  notes: string;
+  initiatedByEmail: string;
+  settledAt: string;
+  createdAt: string;
+}
+
+export interface AdminCommissionPayoutSummary {
+  totalCommissionEarnedPaise: number;
+  collectedCommissionPaise: number;
+  totalTransferredPaise: number;
+  availableToTransferPaise: number;
+  totalTransfersCount: number;
 }
 
 export interface TripwisePaymentEntry {

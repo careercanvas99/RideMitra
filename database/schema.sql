@@ -332,7 +332,7 @@ CREATE TABLE IF NOT EXISTS refunds (
   updated_at TIMESTAMP NOT NULL DEFAULT NOW()
 );
 
--- 19. Driver Payouts
+-- 19. Driver Payouts (Immediate NEFT Bank / UPI Release)
 CREATE TABLE IF NOT EXISTS driver_payouts (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   driver_profile_id UUID NOT NULL REFERENCES driver_profiles(id),
@@ -341,13 +341,48 @@ CREATE TABLE IF NOT EXISTS driver_payouts (
   gross_paise INTEGER NOT NULL,
   commission_deducted_paise INTEGER NOT NULL,
   net_payout_paise INTEGER NOT NULL,
-  payout_status TEXT NOT NULL DEFAULT 'pending', -- 'pending' | 'paid' | 'reversed'
+  payout_status TEXT NOT NULL DEFAULT 'released', -- 'released' | 'ready_for_release' | 'scheduled_eod' | 'bank_details_required' | 'awaiting_rider_payment' | 'failed'
+  payout_due_at TIMESTAMPTZ,
+  payout_method TEXT NOT NULL DEFAULT 'bank_transfer',
+  transfer_mode TEXT NOT NULL DEFAULT 'neft', -- 'neft' | 'upi'
+  immediate_sweep BOOLEAN NOT NULL DEFAULT FALSE,
+  beneficiary_name TEXT NOT NULL DEFAULT '',
+  bank_account_masked TEXT NOT NULL DEFAULT '',
+  bank_ifsc_code TEXT NOT NULL DEFAULT '',
   upi_or_bank_ref TEXT DEFAULT '',
-  settled_at TIMESTAMP,
+  failure_reason TEXT NOT NULL DEFAULT '',
+  settled_at TIMESTAMPTZ,
+  eod_processed_at TIMESTAMPTZ,
   is_demo BOOLEAN NOT NULL DEFAULT FALSE,
-  created_at TIMESTAMP NOT NULL DEFAULT NOW(),
-  updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- 19B. Admin Commission Immediate Payouts (NEFT Bank Account & UPI ID)
+CREATE TABLE IF NOT EXISTS admin_commission_payouts (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  transfer_method TEXT NOT NULL, -- 'neft' | 'upi'
+  amount_paise INTEGER NOT NULL CHECK (amount_paise > 0),
+  beneficiary_name TEXT NOT NULL,
+  bank_name TEXT NOT NULL DEFAULT '',
+  bank_account_number TEXT NOT NULL DEFAULT '',
+  bank_account_masked TEXT NOT NULL DEFAULT '',
+  bank_ifsc TEXT NOT NULL DEFAULT '',
+  upi_id TEXT NOT NULL DEFAULT '',
+  transfer_reference TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL DEFAULT 'released', -- Always 'released' immediately (zero pending/in_progress)
+  notes TEXT NOT NULL DEFAULT '',
+  initiated_by_profile_id UUID REFERENCES profiles(id) ON DELETE SET NULL,
+  initiated_by_email TEXT NOT NULL DEFAULT '',
+  settled_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS admin_commission_payouts_settled_idx
+  ON admin_commission_payouts (settled_at DESC);
+CREATE INDEX IF NOT EXISTS admin_commission_payouts_method_idx
+  ON admin_commission_payouts (transfer_method);
 
 -- 20. Reviews, Messages, Notifications, Support Tickets & Audit Logs
 CREATE TABLE IF NOT EXISTS reviews (

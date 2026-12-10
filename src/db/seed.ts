@@ -222,7 +222,7 @@ async function ensureCoreAuthSchema(): Promise<void> {
       SELECT table_name
       FROM information_schema.tables
       WHERE table_schema = 'public'
-        AND table_name IN ('team_roles', 'profiles', 'driver_profiles', 'driver_payouts', 'payment_gateway_configs', 'rides', 'booking_passengers')
+        AND table_name IN ('team_roles', 'profiles', 'driver_profiles', 'driver_payouts', 'admin_commission_payouts', 'payment_gateway_configs', 'rides', 'booking_passengers')
     `);
     const existingTables = new Set(
       (tableRows.rows || []).map((r: any) => String(r.table_name || ''))
@@ -372,6 +372,44 @@ async function ensureCoreAuthSchema(): Promise<void> {
       if (!dpCols.has('eod_processed_at')) {
         await runOptionalDdl(sql`ALTER TABLE public.driver_payouts ADD COLUMN IF NOT EXISTS eod_processed_at timestamptz`);
       }
+      if (!dpCols.has('transfer_mode')) {
+        await runOptionalDdl(sql`ALTER TABLE public.driver_payouts ADD COLUMN IF NOT EXISTS transfer_mode text NOT NULL DEFAULT 'neft'`);
+      }
+      if (!dpCols.has('immediate_sweep')) {
+        await runOptionalDdl(sql`ALTER TABLE public.driver_payouts ADD COLUMN IF NOT EXISTS immediate_sweep boolean NOT NULL DEFAULT false`);
+      }
+    }
+
+    if (!existingTables.has('admin_commission_payouts')) {
+      await runOptionalDdl(sql`
+        CREATE TABLE IF NOT EXISTS public.admin_commission_payouts (
+          id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+          transfer_method text NOT NULL,
+          amount_paise integer NOT NULL CHECK (amount_paise > 0),
+          beneficiary_name text NOT NULL,
+          bank_name text NOT NULL DEFAULT '',
+          bank_account_number text NOT NULL DEFAULT '',
+          bank_account_masked text NOT NULL DEFAULT '',
+          bank_ifsc text NOT NULL DEFAULT '',
+          upi_id text NOT NULL DEFAULT '',
+          transfer_reference text NOT NULL UNIQUE,
+          status text NOT NULL DEFAULT 'released',
+          notes text NOT NULL DEFAULT '',
+          initiated_by_profile_id uuid REFERENCES public.profiles(id) ON DELETE SET NULL,
+          initiated_by_email text NOT NULL DEFAULT '',
+          settled_at timestamptz NOT NULL DEFAULT now(),
+          created_at timestamptz NOT NULL DEFAULT now(),
+          updated_at timestamptz NOT NULL DEFAULT now()
+        )
+      `);
+      await runOptionalDdl(sql`
+        CREATE INDEX IF NOT EXISTS admin_commission_payouts_settled_idx
+        ON public.admin_commission_payouts (settled_at DESC)
+      `);
+      await runOptionalDdl(sql`
+        CREATE INDEX IF NOT EXISTS admin_commission_payouts_method_idx
+        ON public.admin_commission_payouts (transfer_method)
+      `);
     }
 
     if (existingTables.has('rides')) {

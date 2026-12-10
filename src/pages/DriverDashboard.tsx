@@ -200,7 +200,7 @@ function getAccountStatusLabel(
 function formatPayoutStatusLabel(status: string): string {
   switch (status) {
     case 'released':
-      return 'Released to Bank / UPI';
+      return 'Released (NEFT / UPI)';
     case 'scheduled_eod':
       return 'EOD Scheduled (11:59 PM IST)';
     case 'ready_for_release':

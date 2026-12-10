@@ -15,12 +15,14 @@ import {
   FileText,
   IndianRupee,
   KeyRound,
+  Landmark,
   LifeBuoy,
   Menu,
   Percent,
   QrCode,
   RotateCcw,
   Search,
+  Send,
   Settings,
   ShieldAlert,
   ShieldCheck,
@@ -35,6 +37,8 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { calculateTripCommission, CommissionType, formatINR } from '../lib/commission';
 import {
+  AdminCommissionPayoutItem,
+  AdminCommissionPayoutSummary,
   AppPage,
   DriverPayoutItem,
   RefundItem,
@@ -197,6 +201,18 @@ export function AdminDashboard({
   const [tickets, setTickets] = useState<any[]>([]);
   const [auditLogs, setAuditLogs] = useState<any[]>([]);
   const [driverPayouts, setDriverPayouts] = useState<DriverPayoutItem[]>([]);
+  const [adminCommPayouts, setAdminCommPayouts] = useState<AdminCommissionPayoutItem[]>([]);
+  const [adminCommSummary, setAdminCommSummary] = useState<AdminCommissionPayoutSummary | null>(null);
+  const [adminPayoutMethod, setAdminPayoutMethod] = useState<'neft' | 'upi'>('neft');
+  const [adminPayoutAmountInr, setAdminPayoutAmountInr] = useState('');
+  const [adminPayoutHolder, setAdminPayoutHolder] = useState('');
+  const [adminPayoutBankName, setAdminPayoutBankName] = useState('');
+  const [adminPayoutAccNumber, setAdminPayoutAccNumber] = useState('');
+  const [adminPayoutIfsc, setAdminPayoutIfsc] = useState('');
+  const [adminPayoutUpiId, setAdminPayoutUpiId] = useState('');
+  const [adminPayoutNotes, setAdminPayoutNotes] = useState('');
+  const [adminPayoutSaveDefault, setAdminPayoutSaveDefault] = useState(true);
+  const [sendingAdminPayout, setSendingAdminPayout] = useState(false);
   const [gatewayConfig, setGatewayConfig] = useState<{
     provider: string;
     displayName?: string;
@@ -393,7 +409,7 @@ export function AdminDashboard({
       const safeFetch = (allowed: boolean, url: string) =>
         allowed ? authFetch(url) : Promise.resolve(null);
 
-      const [ovRes, cmRes, twRes, paySetRes, uRes, rRes, bRes, cRes, revRes, tRes, aRes, emRes, txRes, gwRes, docVerRes, sosRes, refRes] =
+      const [ovRes, cmRes, twRes, paySetRes, uRes, rRes, bRes, cRes, revRes, tRes, aRes, emRes, txRes, gwRes, docVerRes, sosRes, refRes, admPayRes] =
         await Promise.all([
           safeFetch(hasPerm('dashboard'), `/api/admin/overview?scope=${scope}`),
           safeFetch(
@@ -415,6 +431,7 @@ export function AdminDashboard({
           safeFetch(hasPerm('drivers'), '/api/admin/verifications'),
           safeFetch(hasPerm('tickets'), '/api/admin/sos'),
           safeFetch(hasPerm('payment_verification') || hasPerm('commissions'), '/api/admin/refunds'),
+          safeFetch(hasPerm('commissions') || hasPerm('upi_settings'), '/api/admin/commission-payouts'),
         ]);
 
       if (ovRes?.ok) setOverview(await ovRes.json());
@@ -447,6 +464,23 @@ export function AdminDashboard({
       if (txRes?.ok) {
         const txJson = await txRes.json();
         setDriverPayouts(Array.isArray(txJson.payouts) ? txJson.payouts : []);
+      }
+      if (admPayRes?.ok) {
+        const apJson = await admPayRes.json();
+        setAdminCommPayouts(Array.isArray(apJson.payouts) ? apJson.payouts : []);
+        setAdminCommSummary(apJson.summary || null);
+        if (apJson.defaultDestination) {
+          setAdminPayoutHolder((prev) => prev || apJson.defaultDestination.beneficiaryName || '');
+          setAdminPayoutBankName((prev) => prev || apJson.defaultDestination.bankName || '');
+          setAdminPayoutAccNumber((prev) => prev || apJson.defaultDestination.bankAccountNumber || '');
+          setAdminPayoutIfsc((prev) => prev || apJson.defaultDestination.bankIfsc || '');
+          setAdminPayoutUpiId((prev) => prev || apJson.defaultDestination.upiId || '');
+        }
+        if (apJson.summary?.availableToTransferPaise > 0) {
+          setAdminPayoutAmountInr((prev) =>
+            prev || (apJson.summary.availableToTransferPaise / 100).toFixed(2)
+          );
+        }
       }
       if (gwRes?.ok) {
         const gwJson = await gwRes.json();
@@ -776,11 +810,13 @@ export function AdminDashboard({
         return;
       }
       const released = d.summary?.released ?? 0;
-      const missingBank = d.summary?.bankDetailsMissing ?? 0;
+      const neftCount = d.summary?.neftCount ?? 0;
+      const upiCount = d.summary?.upiCount ?? 0;
+      const totalPaise = d.summary?.totalReleasedPaise ?? 0;
       showToast(
-        `End-of-Day Sweep complete: ${released} payout(s) released${
-          missingBank > 0 ? ` · ${missingBank} awaiting driver bank details` : ''
-        }.`,
+        released > 0
+          ? `Immediate Sweep complete: ${released} payout(s) (${formatINR(totalPaise)}) sent via ${neftCount} NEFT & ${upiCount} UPI — 0 pending.`
+          : 'All driver payouts are already released — 0 pending or in-progress.',
         'success'
       );
       await loadAll();
@@ -788,6 +824,51 @@ export function AdminDashboard({
       showToast('Network error running End-of-Day sweep.', 'error');
     } finally {
       setRunningEod(false);
+    }
+  };
+
+  const handleSendAdminCommissionPayout = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const amountNum = Number(adminPayoutAmountInr);
+    if (!Number.isFinite(amountNum) || amountNum < 1) {
+      showToast('Please enter a commission payout amount of at least ₹1.00.', 'error');
+      return;
+    }
+    setSendingAdminPayout(true);
+    try {
+      const res = await authFetch('/api/admin/commission-payouts/send', {
+        method: 'POST',
+        body: JSON.stringify({
+          transferMethod: adminPayoutMethod,
+          amountInr: amountNum,
+          beneficiaryName: adminPayoutHolder.trim(),
+          bankName: adminPayoutBankName.trim(),
+          bankAccountNumber: adminPayoutAccNumber.trim(),
+          bankIfsc: adminPayoutIfsc.trim().toUpperCase(),
+          upiId: adminPayoutUpiId.trim(),
+          notes: adminPayoutNotes.trim(),
+          saveAsDefault: adminPayoutSaveDefault,
+        }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(d.error || 'Failed to send admin commission payout.', 'error');
+        return;
+      }
+      setAdminCommPayouts(Array.isArray(d.payouts) ? d.payouts : []);
+      setAdminCommSummary(d.summary || null);
+      setAdminPayoutNotes('');
+      const nextAvail = d.summary?.availableToTransferPaise ?? 0;
+      setAdminPayoutAmountInr(nextAvail > 0 ? (nextAvail / 100).toFixed(2) : '');
+      showToast(
+        `₹${amountNum.toFixed(2)} commission sent immediately via ${adminPayoutMethod.toUpperCase()} (${d.payout?.transferReference || 'Released'}) — 0 pending.`,
+        'success'
+      );
+      await loadAll();
+    } catch {
+      showToast('Network error sending admin commission payout.', 'error');
+    } finally {
+      setSendingAdminPayout(false);
     }
   };
 
@@ -2180,6 +2261,250 @@ export function AdminDashboard({
               </div>
             )}
 
+            {/* Admin Commission Immediate Payout to Bank Account (NEFT) or UPI ID */}
+            <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-5">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-bold text-[#14213D] flex items-center gap-2">
+                    <Landmark className="w-4 h-4 text-[#20A66A]" />
+                    Admin Commission Instant Payout (NEFT Bank &amp; UPI ID)
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Send your earned platform commission immediately to your Bank Account via NEFT or to your UPI ID — released instantly with zero pending or in-progress holds.
+                  </p>
+                </div>
+                {adminCommSummary && (
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <span className="px-3 py-1.5 rounded-xl bg-slate-50 border border-slate-200 font-semibold text-slate-700">
+                      Earned: <span className="font-mono text-[#14213D]">{formatINR(adminCommSummary.totalCommissionEarnedPaise)}</span>
+                    </span>
+                    <span className="px-3 py-1.5 rounded-xl bg-slate-50 border border-slate-200 font-semibold text-slate-700">
+                      Sent: <span className="font-mono text-[#14213D]">{formatINR(adminCommSummary.totalTransferredPaise)}</span>
+                    </span>
+                    <span className="px-3 py-1.5 rounded-xl bg-emerald-50 border border-emerald-200 font-bold text-[#0B7A53]">
+                      Available: <span className="font-mono">{formatINR(adminCommSummary.availableToTransferPaise)}</span>
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              <form onSubmit={handleSendAdminCommissionPayout} className="space-y-4">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setAdminPayoutMethod('neft')}
+                    className={`px-4 py-2 rounded-xl text-xs font-bold border cursor-pointer transition-colors ${
+                      adminPayoutMethod === 'neft'
+                        ? 'bg-[#14213D] text-white border-[#14213D]'
+                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                    }`}
+                  >
+                    NEFT Bank Account Transfer
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAdminPayoutMethod('upi')}
+                    className={`px-4 py-2 rounded-xl text-xs font-bold border cursor-pointer transition-colors ${
+                      adminPayoutMethod === 'upi'
+                        ? 'bg-[#14213D] text-white border-[#14213D]'
+                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                    }`}
+                  >
+                    UPI ID Instant Transfer
+                  </button>
+                  {adminCommSummary && adminCommSummary.availableToTransferPaise > 0 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setAdminPayoutAmountInr(
+                          (adminCommSummary.availableToTransferPaise / 100).toFixed(2)
+                        )
+                      }
+                      className="ml-auto px-3 py-1.5 rounded-xl border border-emerald-200 bg-emerald-50 text-[#0B7A53] text-xs font-semibold cursor-pointer"
+                    >
+                      Use Full Available ({formatINR(adminCommSummary.availableToTransferPaise)})
+                    </button>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                      Transfer Amount (INR) *
+                    </label>
+                    <input
+                      type="number"
+                      min="1"
+                      step="0.01"
+                      required
+                      value={adminPayoutAmountInr}
+                      onChange={(e) => setAdminPayoutAmountInr(e.target.value)}
+                      placeholder="e.g., 1500.00"
+                      className="w-full h-10 px-3 rounded-xl border border-slate-200 font-mono text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                      Account Holder / Beneficiary Name *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={adminPayoutHolder}
+                      onChange={(e) => setAdminPayoutHolder(e.target.value)}
+                      placeholder="e.g., RideMitra Mobility India"
+                      className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs"
+                    />
+                  </div>
+
+                  {adminPayoutMethod === 'neft' ? (
+                    <>
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                          Bank Name *
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          value={adminPayoutBankName}
+                          onChange={(e) => setAdminPayoutBankName(e.target.value)}
+                          placeholder="e.g., HDFC Bank"
+                          className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                          Bank Account Number *
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          value={adminPayoutAccNumber}
+                          onChange={(e) => setAdminPayoutAccNumber(e.target.value)}
+                          placeholder="8-20 digit account number"
+                          className="w-full h-10 px-3 rounded-xl border border-slate-200 font-mono text-xs"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                          Bank IFSC Code *
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          value={adminPayoutIfsc}
+                          onChange={(e) => setAdminPayoutIfsc(e.target.value.toUpperCase())}
+                          placeholder="HDFC0000512"
+                          className="w-full h-10 px-3 rounded-xl border border-slate-200 font-mono text-xs uppercase"
+                        />
+                      </div>
+                    </>
+                  ) : (
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                        Destination UPI ID *
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={adminPayoutUpiId}
+                        onChange={(e) => setAdminPayoutUpiId(e.target.value)}
+                        placeholder="admin@okhdfcbank"
+                        className="w-full h-10 px-3 rounded-xl border border-slate-200 font-mono text-xs"
+                      />
+                    </div>
+                  )}
+
+                  <div className={adminPayoutMethod === 'neft' ? 'lg:col-span-2' : 'lg:col-span-1'}>
+                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                      Transfer Note (Optional)
+                    </label>
+                    <input
+                      type="text"
+                      value={adminPayoutNotes}
+                      onChange={(e) => setAdminPayoutNotes(e.target.value)}
+                      placeholder="e.g., Daily commission sweep to treasury bank"
+                      className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <label className="inline-flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={adminPayoutSaveDefault}
+                      onChange={(e) => setAdminPayoutSaveDefault(e.target.checked)}
+                      className="rounded border-slate-300"
+                    />
+                    Save as default admin {adminPayoutMethod === 'neft' ? 'NEFT bank account' : 'UPI ID'}
+                  </label>
+                  <button
+                    type="submit"
+                    disabled={sendingAdminPayout}
+                    className="px-4 py-2 rounded-xl bg-[#20A66A] hover:bg-[#198e59] disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    {sendingAdminPayout
+                      ? 'Sending Immediately...'
+                      : `Send via ${adminPayoutMethod.toUpperCase()} Immediately (No Pending)`}
+                  </button>
+                </div>
+              </form>
+
+              {adminCommPayouts.length > 0 && (
+                <div className="overflow-x-auto pt-2 border-t border-slate-100">
+                  <div className="text-xs font-bold text-[#14213D] mb-2">
+                    Admin Commission Payout History ({adminCommPayouts.length})
+                  </div>
+                  <table className="w-full text-xs text-left">
+                    <thead>
+                      <tr className="border-b border-slate-200 text-slate-500">
+                        <th className="py-2 pr-4">Date &amp; Time</th>
+                        <th className="py-2 pr-4">Method</th>
+                        <th className="py-2 pr-4">Destination Bank / UPI</th>
+                        <th className="py-2 pr-4 text-right">Amount</th>
+                        <th className="py-2 pr-4">Reference</th>
+                        <th className="py-2">Status</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {adminCommPayouts.map((ap) => (
+                        <tr key={ap.id}>
+                          <td className="py-2.5 pr-4 text-slate-600 tabular-nums">
+                            {new Date(ap.settledAt).toLocaleString('en-IN', {
+                              dateStyle: 'short',
+                              timeStyle: 'short',
+                            })}
+                          </td>
+                          <td className="py-2.5 pr-4 font-bold uppercase text-[#14213D]">
+                            {ap.transferMethod}
+                          </td>
+                          <td className="py-2.5 pr-4">
+                            <div className="font-semibold text-[#14213D]">{ap.beneficiaryName}</div>
+                            <div className="font-mono text-[11px] text-slate-500">
+                              {ap.transferMethod === 'neft'
+                                ? `${ap.bankName} · ${ap.bankAccountMasked} (${ap.bankIfsc})`
+                                : ap.upiId || ap.bankAccountMasked}
+                            </div>
+                          </td>
+                          <td className="py-2.5 pr-4 text-right font-mono tabular-nums font-bold text-[#20A66A]">
+                            {formatINR(ap.amountPaise)}
+                          </td>
+                          <td className="py-2.5 pr-4 font-mono text-[11px] text-slate-600">
+                            {ap.transferReference}
+                          </td>
+                          <td className="py-2.5 font-semibold text-[#20A66A] capitalize">
+                            {ap.status} (Instant)
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+
             {/* Driver Bank Payouts & End-of-Day Settlement Queue */}
             <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3 overflow-x-auto">
               <div className="flex flex-wrap items-center justify-between gap-3">
@@ -2188,7 +2513,7 @@ export function AdminDashboard({
                     Driver Bank Payouts &amp; End-of-Day Settlement ({driverPayouts.length})
                   </h3>
                   <p className="text-xs text-slate-500">
-                    90% net driver payouts are released upon trip completion or automatically swept at End of Day (11:59 PM IST).
+                    90% net driver payouts are sent immediately to driver NEFT bank accounts or UPI IDs with zero pending or in-progress holds when you run the sweep.
                   </p>
                 </div>
                 <button
@@ -2197,7 +2522,7 @@ export function AdminDashboard({
                   onClick={handleRunEodSweep}
                   className="px-4 py-2 rounded-xl bg-[#20A66A] hover:bg-[#198e59] disabled:opacity-60 text-white text-xs font-bold cursor-pointer"
                 >
-                  {runningEod ? 'Running EOD Sweep...' : 'Run End-of-Day Bank Payout Sweep'}
+                  {runningEod ? 'Sending Payouts...' : 'Run End-of-Day Bank Payout Sweep'}
                 </button>
               </div>
               {driverPayouts.length === 0 ? (
@@ -2207,12 +2532,12 @@ export function AdminDashboard({
                   <thead>
                     <tr className="border-b border-slate-200 text-slate-500">
                       <th className="py-2 pr-4">Driver &amp; Corridor</th>
-                      <th className="py-2 pr-4">Bank Account / IFSC</th>
+                      <th className="py-2 pr-4">Bank Account / UPI / IFSC</th>
                       <th className="py-2 pr-4 text-right">Gross Bill</th>
                       <th className="py-2 pr-4 text-right">10% Fee</th>
                       <th className="py-2 pr-4 text-right">90% Payout</th>
                       <th className="py-2 pr-4">Payout Status</th>
-                      <th className="py-2 pr-4">Ref / Due Time</th>
+                      <th className="py-2 pr-4">Ref / Settled</th>
                       <th className="py-2 text-right">Action</th>
                     </tr>
                   </thead>
@@ -2226,8 +2551,11 @@ export function AdminDashboard({
                           </div>
                         </td>
                         <td className="py-2.5 pr-4 font-mono text-[11px]">
-                          <div>{dp.bankAccountMasked || 'Not Linked'}</div>
-                          <div className="text-slate-500">{dp.bankIfscCode || '—'}</div>
+                          <div>{dp.bankAccountMasked || 'Auto UPI / Linked Account'}</div>
+                          <div className="text-slate-500">
+                            {dp.transferMode ? `${dp.transferMode.toUpperCase()} · ` : ''}
+                            {dp.bankIfscCode || '—'}
+                          </div>
                         </td>
                         <td className="py-2.5 pr-4 text-right font-mono tabular-nums">
                           {formatINR(dp.grossPaise)}
@@ -2248,16 +2576,22 @@ export function AdminDashboard({
                                 : 'text-amber-700'
                             }
                           >
-                            {dp.payoutStatus.replace(/_/g, ' ')}
+                            {dp.payoutStatus === 'released'
+                              ? 'Released (Instant)'
+                              : dp.payoutStatus.replace(/_/g, ' ')}
                           </span>
                         </td>
                         <td className="py-2.5 pr-4 font-mono text-[11px] text-slate-500">
                           <div>{dp.upiOrBankRef || '—'}</div>
-                          {dp.payoutDueAt && !dp.settledAt && (
+                          {dp.settledAt ? (
+                            <div>
+                              {new Date(dp.settledAt).toLocaleDateString('en-IN')}
+                            </div>
+                          ) : dp.payoutDueAt ? (
                             <div>
                               EOD {new Date(dp.payoutDueAt).toLocaleDateString('en-IN')}
                             </div>
-                          )}
+                          ) : null}
                         </td>
                         <td className="py-2.5 text-right">
                           {dp.payoutStatus !== 'released' && (
@@ -2267,7 +2601,7 @@ export function AdminDashboard({
                               onClick={() => handleReleaseDriverPayout(dp.id)}
                               className="px-2.5 py-1 rounded-lg bg-[#14213D] text-white font-semibold cursor-pointer disabled:opacity-60"
                             >
-                              {releasingPayoutId === dp.id ? 'Releasing...' : 'Release Now'}
+                              {releasingPayoutId === dp.id ? 'Sending...' : 'Send Now'}
                             </button>
                           )}
                         </td>

@@ -418,9 +418,11 @@ export const driverPayouts = pgTable('driver_payouts', {
   grossPaise: integer('gross_paise').notNull(),
   commissionDeductedPaise: integer('commission_deducted_paise').notNull(),
   netPayoutPaise: integer('net_payout_paise').notNull(),
-  payoutStatus: text('payout_status').default('pending').notNull(), // 'awaiting_rider_payment' | 'ready_for_release' | 'scheduled_eod' | 'bank_details_required' | 'released' | 'failed'
+  payoutStatus: text('payout_status').default('released').notNull(), // 'released' | 'ready_for_release' | 'scheduled_eod' | 'bank_details_required' | 'awaiting_rider_payment' | 'failed'
   payoutDueAt: timestamp('payout_due_at'),
   payoutMethod: text('payout_method').default('bank_transfer').notNull(),
+  transferMode: text('transfer_mode').default('neft').notNull(), // 'neft' | 'upi'
+  immediateSweep: boolean('immediate_sweep').default(false).notNull(),
   beneficiaryName: text('beneficiary_name').default('').notNull(),
   bankAccountMasked: text('bank_account_masked').default('').notNull(),
   bankIfscCode: text('bank_ifsc_code').default('').notNull(),
@@ -432,6 +434,35 @@ export const driverPayouts = pgTable('driver_payouts', {
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
+
+export const adminCommissionPayouts = pgTable(
+  'admin_commission_payouts',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    transferMethod: text('transfer_method').notNull(), // 'neft' | 'upi'
+    amountPaise: integer('amount_paise').notNull(),
+    beneficiaryName: text('beneficiary_name').notNull(),
+    bankName: text('bank_name').default('').notNull(),
+    bankAccountNumber: text('bank_account_number').default('').notNull(),
+    bankAccountMasked: text('bank_account_masked').default('').notNull(),
+    bankIfsc: text('bank_ifsc').default('').notNull(),
+    upiId: text('upi_id').default('').notNull(),
+    transferReference: text('transfer_reference').notNull().unique(),
+    status: text('status').default('released').notNull(), // Always 'released' immediately (zero pending/in_progress)
+    notes: text('notes').default('').notNull(),
+    initiatedByProfileId: uuid('initiated_by_profile_id').references(() => profiles.id, {
+      onDelete: 'set null',
+    }),
+    initiatedByEmail: text('initiated_by_email').default('').notNull(),
+    settledAt: timestamp('settled_at').defaultNow().notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (t) => [
+    index('admin_commission_payouts_settled_idx').on(t.settledAt),
+    index('admin_commission_payouts_method_idx').on(t.transferMethod),
+  ]
+);
 
 export const paymentGatewayConfigs = pgTable('payment_gateway_configs', {
   id: uuid('id').defaultRandom().primaryKey(),

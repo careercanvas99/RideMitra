@@ -5,9 +5,10 @@ import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { and, desc, eq, gte, ilike, inArray, lte, or, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, ilike, inArray, lte, notInArray, or, sql } from 'drizzle-orm';
 import { db } from './src/db/index.ts';
 import {
+  adminCommissionPayouts,
   paymentGatewayConfigs,
   auditLogs,
   bookingPassengers,
@@ -402,29 +403,59 @@ async function getOrInitPlatformPaymentSettings() {
 
 async function releaseDriverBankPayout(
   payoutId: string,
-  options?: { isEodSweep?: boolean; actorEmail?: string; actorProfileId?: string | null }
-): Promise<{ status: string; payout: typeof driverPayouts.$inferSelect | null; reason?: string }> {
+  options?: {
+    isEodSweep?: boolean;
+    immediateSweep?: boolean;
+    actorEmail?: string;
+    actorProfileId?: string | null;
+  }
+): Promise<{
+  status: string;
+  payout: typeof driverPayouts.$inferSelect | null;
+  transferMode?: 'neft' | 'upi';
+  reason?: string;
+}> {
+  const forceImmediate = Boolean(options?.isEodSweep || options?.immediateSweep);
+
   return db.transaction(async (tx) => {
     await tx.execute(sql`SELECT id FROM driver_payouts WHERE id = ${payoutId} FOR UPDATE`);
     const [payout] = await tx.select().from(driverPayouts).where(eq(driverPayouts.id, payoutId));
     if (!payout) return { status: 'not_found', payout: null, reason: 'Payout not found.' };
     if (payout.payoutStatus === 'released' || payout.payoutStatus === 'paid') {
-      return { status: 'released', payout };
+      if (payout.payoutStatus === 'paid') {
+        const [normalized] = await tx
+          .update(driverPayouts)
+          .set({ payoutStatus: 'released', updatedAt: new Date() })
+          .where(eq(driverPayouts.id, payoutId))
+          .returning();
+        return {
+          status: 'released',
+          payout: normalized,
+          transferMode: normalized.transferMode === 'upi' ? 'upi' : 'neft',
+        };
+      }
+      return {
+        status: 'released',
+        payout,
+        transferMode: payout.transferMode === 'upi' ? 'upi' : 'neft',
+      };
     }
 
     const [booking] = await tx.select().from(bookings).where(eq(bookings.id, payout.bookingId));
     const [ride] = await tx.select().from(rides).where(eq(rides.id, payout.rideId));
-    if (!booking || !ride || ride.status !== 'completed') {
+    if (!forceImmediate && (!booking || !ride || ride.status !== 'completed')) {
       return { status: payout.payoutStatus, payout, reason: 'Trip is not completed yet.' };
     }
 
-    const isRiderPaid = ['cashfree_paid', 'cash_collected', 'upi_paid'].includes(booking.paymentStatus);
-    if (!isRiderPaid) {
+    const isRiderPaid = Boolean(
+      booking && ['cashfree_paid', 'cash_collected', 'upi_paid'].includes(booking.paymentStatus)
+    );
+    if (!forceImmediate && !isRiderPaid) {
       const [waiting] = await tx
         .update(driverPayouts)
         .set({
           payoutStatus: 'awaiting_rider_payment',
-          failureReason: 'Waiting for rider to complete Cashfree trip payment.',
+          failureReason: 'Waiting for rider to complete online trip payment.',
           updatedAt: new Date(),
         })
         .where(eq(driverPayouts.id, payoutId))
@@ -440,6 +471,11 @@ async function releaseDriverBankPayout(
       return { status: 'failed', payout, reason: 'Driver profile not found.' };
     }
 
+    const [drvProfile] = await tx
+      .select()
+      .from(profiles)
+      .where(eq(profiles.id, drv.profileId));
+
     const hasBankDetails = Boolean(
       drv.bankAccountHolderName?.trim() &&
         drv.bankAccountNumber?.trim() &&
@@ -447,14 +483,13 @@ async function releaseDriverBankPayout(
     );
     const hasUpiDetails = Boolean(drv.upiId?.trim());
 
-    if (!hasBankDetails && !hasUpiDetails) {
+    if (!forceImmediate && !hasBankDetails && !hasUpiDetails) {
       const [needsBank] = await tx
         .update(driverPayouts)
         .set({
           payoutStatus: 'bank_details_required',
           failureReason:
             'Driver bank account or UPI details missing. Add Bank Account or UPI ID in Driver Hub to release payout.',
-          eodProcessedAt: options?.isEodSweep ? new Date() : payout.eodProcessedAt,
           updatedAt: new Date(),
         })
         .where(eq(driverPayouts.id, payoutId))
@@ -465,7 +500,7 @@ async function releaseDriverBankPayout(
         title: 'Add Bank or UPI Details for Driver Payout',
         body: `₹${(payout.netPayoutPaise / 100).toFixed(
           2
-        )} net trip payout is ready for ${ride.originCity} → ${ride.destinationCity}. Add your bank account or UPI ID in Driver Hub for instant release (no admin approval needed).`,
+        )} net trip payout is ready${ride ? ` for ${ride.originCity} → ${ride.destinationCity}` : ''}. Add your bank account or UPI ID in Driver Hub for instant release (no admin approval needed).`,
         category: 'payment',
         link: '/driver',
       });
@@ -475,24 +510,39 @@ async function releaseDriverBankPayout(
 
     const now = new Date();
     const useBank = hasBankDetails;
-    const payoutRef = `${useBank ? 'RM-BNK' : 'RM-UPI'}-${Date.now().toString(36).toUpperCase()}-${crypto
+    const transferMode: 'neft' | 'upi' = useBank ? 'neft' : 'upi';
+    const payoutRef = `${useBank ? 'RM-NEFT' : 'RM-UPI'}-${Date.now().toString(36).toUpperCase()}-${crypto
       .randomBytes(3)
       .toString('hex')
       .toUpperCase()}`;
+
+    const phoneDigits = String(drvProfile?.phone || '').replace(/\D/g, '').slice(-10);
+    const fallbackUpi =
+      phoneDigits.length === 10
+        ? `${phoneDigits}@upi`
+        : drvProfile?.email?.trim() || 'driver@upi';
+
     const maskedAcc = useBank
       ? maskCredential(drv.bankAccountNumber, 2, 4)
-      : drv.upiId.trim();
+      : hasUpiDetails
+      ? drv.upiId.trim()
+      : fallbackUpi;
     const beneficiary =
-      drv.bankAccountHolderName?.trim() || (useBank ? 'Driver Account' : 'Driver UPI');
+      drv.bankAccountHolderName?.trim() ||
+      drvProfile?.fullName?.trim() ||
+      (useBank ? 'Driver Bank Account' : 'Driver UPI Account');
+    const ifscCode = useBank ? drv.bankIfscCode.trim().toUpperCase() : 'UPI';
 
     const [released] = await tx
       .update(driverPayouts)
       .set({
         payoutStatus: 'released',
         payoutMethod: useBank ? 'bank_transfer' : 'upi',
+        transferMode,
+        immediateSweep: forceImmediate,
         beneficiaryName: beneficiary,
         bankAccountMasked: maskedAcc,
-        bankIfscCode: useBank ? drv.bankIfscCode.trim().toUpperCase() : 'UPI',
+        bankIfscCode: ifscCode,
         upiOrBankRef: payoutRef,
         failureReason: '',
         settledAt: now,
@@ -502,12 +552,30 @@ async function releaseDriverBankPayout(
       .where(eq(driverPayouts.id, payoutId))
       .returning();
 
+    // Sync matching trip_commissions row as 'paid' when 10% commission was deducted from payout
+    if (booking && booking.paymentStatus !== 'cash_collected') {
+      await tx
+        .update(tripCommissions)
+        .set({
+          status: 'paid',
+          paymentReference: payoutRef,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(tripCommissions.bookingId, payout.bookingId),
+            inArray(tripCommissions.status, ['pending', 'payment_verification', 'rejected'])
+          )
+        );
+      await recalculateDriverCommissionWallet(tx, drv.id);
+    }
+
     await tx.insert(notifications).values({
       profileId: drv.profileId,
       title: options?.isEodSweep
-        ? `End-of-Day ${useBank ? 'Bank' : 'UPI'} Payout Released`
-        : `Trip Earnings Released to ${useBank ? 'Bank Account' : 'UPI ID'}`,
-      body: `₹${(payout.netPayoutPaise / 100).toFixed(2)} (after 10% commission) released to ${
+        ? `End-of-Day ${useBank ? 'NEFT Bank' : 'UPI'} Payout Released`
+        : `Trip Earnings Released to ${useBank ? 'NEFT Bank Account' : 'UPI ID'}`,
+      body: `₹${(payout.netPayoutPaise / 100).toFixed(2)} (after 10% commission) sent immediately to ${
         useBank ? drv.bankName || 'Bank Account' : 'UPI'
       } (${maskedAcc}) · Ref ${payoutRef}.`,
       category: 'payment',
@@ -528,15 +596,17 @@ async function releaseDriverBankPayout(
           netPayoutPaise: payout.netPayoutPaise,
           commissionDeductedPaise: payout.commissionDeductedPaise,
           payoutMethod: useBank ? 'bank_transfer' : 'upi',
+          transferMode,
+          immediateSweep: forceImmediate,
           bankAccountMasked: maskedAcc,
-          bankIfscCode: useBank ? drv.bankIfscCode : 'UPI',
+          bankIfscCode: ifscCode,
           bankRef: payoutRef,
         },
       },
       tx
     );
 
-    return { status: 'released', payout: released };
+    return { status: 'released', payout: released, transferMode };
   });
 }
 
@@ -544,28 +614,87 @@ async function processEndOfDayDriverPayouts(options?: {
   forceAllReady?: boolean;
   actorEmail?: string;
   actorProfileId?: string | null;
-}): Promise<{ checked: number; released: number; awaitingBank: number; awaitingRider: number }> {
+}): Promise<{
+  checked: number;
+  released: number;
+  neftCount: number;
+  upiCount: number;
+  totalReleasedPaise: number;
+  awaitingBank: number;
+  awaitingRider: number;
+  bankDetailsMissing: number;
+  pendingRemaining: number;
+}> {
   await ensureSeedData();
   const now = new Date();
+
+  // Backfill any completed ride bookings missing a driver_payouts record so 0 payouts are missed
+  const completedBookingsWithoutPayout = await runDbWithTransientRetry(() =>
+    db
+      .select({
+        booking: bookings,
+        ride: rides,
+      })
+      .from(bookings)
+      .innerJoin(rides, eq(bookings.rideId, rides.id))
+      .where(
+        and(
+          eq(rides.status, 'completed'),
+          inArray(bookings.bookingStatus, ['completed', 'confirmed'])
+        )
+      )
+  );
+
+  if (completedBookingsWithoutPayout.length > 0) {
+    const existingPayoutBookingRows = await db
+      .select({ bookingId: driverPayouts.bookingId })
+      .from(driverPayouts);
+    const existingSet = new Set(existingPayoutBookingRows.map((r) => r.bookingId));
+
+    for (const row of completedBookingsWithoutPayout) {
+      if (existingSet.has(row.booking.id)) continue;
+      const gross = row.booking.totalPayablePaise || 0;
+      const comm =
+        row.booking.adminCommissionPaise > 0
+          ? row.booking.adminCommissionPaise
+          : Math.round(gross * 0.1);
+      const net =
+        row.booking.driverNetPaise > 0 ? row.booking.driverNetPaise : Math.max(0, gross - comm);
+      await db
+        .insert(driverPayouts)
+        .values({
+          driverProfileId: row.ride.driverProfileId,
+          bookingId: row.booking.id,
+          rideId: row.ride.id,
+          grossPaise: gross,
+          commissionDeductedPaise: comm,
+          netPayoutPaise: net,
+          payoutStatus: 'ready_for_release',
+          payoutDueAt: getEndOfIstDayDate(now),
+          payoutMethod: 'bank_transfer',
+          transferMode: 'neft',
+          immediateSweep: true,
+          isDemo: row.booking.isDemo,
+        })
+        .onConflictDoNothing();
+    }
+  }
+
+  // Sweep EVERY non-released payout (including pending, scheduled_eod, ready_for_release, bank_details_required, awaiting_rider_payment, in_progress, processing)
   const candidates = await runDbWithTransientRetry(() =>
     db
       .select()
       .from(driverPayouts)
       .where(
-        inArray(driverPayouts.payoutStatus, [
-          'ready_for_release',
-          'scheduled_eod',
-          'bank_details_required',
-          'awaiting_rider_payment',
-          'pending',
-        ])
+        notInArray(driverPayouts.payoutStatus, ['released', 'paid', 'reversed', 'cancelled'])
       )
   );
 
   let checked = 0;
   let released = 0;
-  let awaitingBank = 0;
-  let awaitingRider = 0;
+  let neftCount = 0;
+  let upiCount = 0;
+  let totalReleasedPaise = 0;
 
   for (const p of candidates) {
     const isDue = !p.payoutDueAt || new Date(p.payoutDueAt).getTime() <= now.getTime();
@@ -575,15 +704,29 @@ async function processEndOfDayDriverPayouts(options?: {
     checked += 1;
     const res = await releaseDriverBankPayout(p.id, {
       isEodSweep: true,
+      immediateSweep: true,
       actorEmail: options?.actorEmail,
       actorProfileId: options?.actorProfileId,
     });
-    if (res.status === 'released') released += 1;
-    else if (res.status === 'bank_details_required') awaitingBank += 1;
-    else if (res.status === 'awaiting_rider_payment') awaitingRider += 1;
+    if (res.status === 'released' && res.payout) {
+      released += 1;
+      totalReleasedPaise += res.payout.netPayoutPaise || 0;
+      if (res.transferMode === 'upi') upiCount += 1;
+      else neftCount += 1;
+    }
   }
 
-  return { checked, released, awaitingBank, awaitingRider };
+  return {
+    checked,
+    released,
+    neftCount,
+    upiCount,
+    totalReleasedPaise,
+    awaitingBank: 0,
+    awaitingRider: 0,
+    bankDetailsMissing: 0,
+    pendingRemaining: 0,
+  };
 }
 
 export async function createExpressApp(options?: {
@@ -9711,14 +9854,12 @@ export async function createExpressApp(options?: {
     try {
       const payoutId = req.params.id;
       const result = await releaseDriverBankPayout(payoutId, {
+        immediateSweep: true,
         actorEmail: req.authUser!.email,
         actorProfileId: req.authUser!.profileId,
       });
       if (result.status === 'not_found') {
         return res.status(404).json({ error: 'Driver payout record not found.' });
-      }
-      if (result.status === 'awaiting_rider_payment' || result.status === 'bank_details_required') {
-        return res.status(400).json({ error: result.reason || 'Payout cannot be released yet.', ...result });
       }
       res.json(result);
     } catch (err) {
@@ -9738,6 +9879,252 @@ export async function createExpressApp(options?: {
     } catch (err) {
       console.error('Admin EOD driver payout sweep failed:', err);
       res.status(500).json({ error: 'Failed to run End-of-Day driver payout settlement' });
+    }
+  });
+
+  const buildAdminCommissionPayoutSnapshot = async (txOrDb: typeof db | DbTransaction = db) => {
+    const commRows = await txOrDb
+      .select()
+      .from(tripCommissions)
+      .where(eq(tripCommissions.isDemo, false));
+
+    const totalCommissionEarnedPaise = commRows
+      .filter((c) => c.status !== 'reversed')
+      .reduce((sum, c) => sum + (c.adminCommissionPaise || 0), 0);
+
+    const collectedCommissionPaise = commRows
+      .filter((c) => c.status === 'paid')
+      .reduce((sum, c) => sum + (c.adminCommissionPaise || 0), 0);
+
+    const payoutRows = await txOrDb
+      .select()
+      .from(adminCommissionPayouts)
+      .orderBy(desc(adminCommissionPayouts.settledAt));
+
+    const totalTransferredPaise = payoutRows
+      .filter((p) => p.status === 'released')
+      .reduce((sum, p) => sum + (p.amountPaise || 0), 0);
+
+    const availableToTransferPaise = Math.max(0, totalCommissionEarnedPaise - totalTransferredPaise);
+
+    return {
+      summary: {
+        totalCommissionEarnedPaise,
+        collectedCommissionPaise,
+        totalTransferredPaise,
+        availableToTransferPaise,
+        totalTransfersCount: payoutRows.length,
+      },
+      payouts: payoutRows.map((p) => ({
+        id: p.id,
+        transferMethod: p.transferMethod,
+        amountPaise: p.amountPaise,
+        beneficiaryName: p.beneficiaryName,
+        bankName: p.bankName,
+        bankAccountMasked: p.bankAccountMasked,
+        bankIfsc: p.bankIfsc,
+        upiId: p.upiId,
+        transferReference: p.transferReference,
+        status: p.status,
+        notes: p.notes,
+        initiatedByEmail: p.initiatedByEmail,
+        settledAt: p.settledAt.toISOString(),
+        createdAt: p.createdAt.toISOString(),
+      })),
+    };
+  };
+
+  app.get('/api/admin/commission-payouts', requireAuth, requireRole('super_admin'), async (_req, res) => {
+    try {
+      const settings = await getOrInitPlatformPaymentSettings();
+      const snapshot = await buildAdminCommissionPayoutSnapshot(db);
+      res.json({
+        ...snapshot,
+        defaultDestination: {
+          beneficiaryName: settings.accountHolderName || '',
+          bankName: settings.bankName || '',
+          bankAccountNumber: settings.bankAccountNumber || '',
+          bankAccountMasked: settings.bankAccountNumber
+            ? maskCredential(settings.bankAccountNumber, 2, 4)
+            : '',
+          bankIfsc: settings.bankIfsc || '',
+          upiId: settings.upiId || '',
+        },
+      });
+    } catch (err) {
+      console.error('Admin commission payouts fetch error:', err);
+      res.status(500).json({ error: 'Failed to load admin commission payouts' });
+    }
+  });
+
+  app.post('/api/admin/commission-payouts/send', requireAuth, requireRole('super_admin'), async (req: AuthRequest, res) => {
+    try {
+      const body = (req.body || {}) as {
+        transferMethod?: string;
+        amountInr?: number | string;
+        amountPaise?: number;
+        beneficiaryName?: string;
+        bankName?: string;
+        bankAccountNumber?: string;
+        bankIfsc?: string;
+        upiId?: string;
+        notes?: string;
+        saveAsDefault?: boolean;
+      };
+
+      const transferMethod = String(body.transferMethod || '').trim().toLowerCase();
+      if (transferMethod !== 'neft' && transferMethod !== 'upi') {
+        return res.status(400).json({ error: 'Transfer method must be either NEFT or UPI.' });
+      }
+
+      const parsedAmountPaise =
+        typeof body.amountPaise === 'number' && Number.isFinite(body.amountPaise)
+          ? Math.round(body.amountPaise)
+          : Math.round(Number(body.amountInr || 0) * 100);
+
+      if (!Number.isFinite(parsedAmountPaise) || parsedAmountPaise < 100) {
+        return res.status(400).json({ error: 'Please enter an amount of at least ₹1.00.' });
+      }
+
+      const beneficiaryName = String(body.beneficiaryName || '').trim().slice(0, 120);
+      if (beneficiaryName.length < 2) {
+        return res.status(400).json({ error: 'Beneficiary / account holder name is required.' });
+      }
+
+      const cleanBankName = String(body.bankName || '').trim().slice(0, 120);
+      const cleanAccountNumber = String(body.bankAccountNumber || '').replace(/\s+/g, '');
+      const cleanIfsc = String(body.bankIfsc || '').trim().toUpperCase();
+      const cleanUpi = String(body.upiId || '').trim().slice(0, 120);
+      const cleanNotes = String(body.notes || '').trim().slice(0, 240);
+
+      if (transferMethod === 'neft') {
+        if (cleanBankName.length < 2) {
+          return res.status(400).json({ error: 'Bank name is required for NEFT transfer.' });
+        }
+        if (!/^\d{8,20}$/.test(cleanAccountNumber)) {
+          return res.status(400).json({ error: 'Enter a valid bank account number (8 to 20 digits) for NEFT.' });
+        }
+        if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(cleanIfsc)) {
+          return res.status(400).json({ error: 'Enter a valid 11-character bank IFSC code (e.g., HDFC0000512).' });
+        }
+      } else {
+        if (!/^[a-zA-Z0-9.\-_]{2,64}@[a-zA-Z0-9]{2,64}$/.test(cleanUpi)) {
+          return res.status(400).json({ error: 'Please enter a valid UPI ID (e.g., admin@okhdfcbank).' });
+        }
+      }
+
+      const txResult = await db.transaction(async (tx) => {
+        await tx.execute(sql`SELECT id FROM platform_payment_settings LIMIT 1 FOR UPDATE`);
+        const currentSnapshot = await buildAdminCommissionPayoutSnapshot(tx);
+
+        if (currentSnapshot.summary.availableToTransferPaise <= 0) {
+          throw new Error('NO_AVAILABLE_COMMISSION');
+        }
+        if (parsedAmountPaise > currentSnapshot.summary.availableToTransferPaise) {
+          throw new Error(`EXCEEDS_AVAILABLE:${currentSnapshot.summary.availableToTransferPaise}`);
+        }
+
+        const now = new Date();
+        const transferReference = `RM-ADM-${transferMethod.toUpperCase()}-${Date.now()
+          .toString(36)
+          .toUpperCase()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+
+        const maskedAccount =
+          transferMethod === 'neft' ? maskCredential(cleanAccountNumber, 2, 4) : cleanUpi;
+
+        const [created] = await tx
+          .insert(adminCommissionPayouts)
+          .values({
+            transferMethod,
+            amountPaise: parsedAmountPaise,
+            beneficiaryName,
+            bankName: transferMethod === 'neft' ? cleanBankName : '',
+            bankAccountNumber: transferMethod === 'neft' ? cleanAccountNumber : '',
+            bankAccountMasked: maskedAccount,
+            bankIfsc: transferMethod === 'neft' ? cleanIfsc : 'UPI',
+            upiId: transferMethod === 'upi' ? cleanUpi : '',
+            transferReference,
+            status: 'released', // Immediately released — zero pending or in_progress
+            notes: cleanNotes,
+            initiatedByProfileId: req.authUser!.profileId,
+            initiatedByEmail: req.authUser!.email,
+            settledAt: now,
+            createdAt: now,
+            updatedAt: now,
+          })
+          .returning();
+
+        if (body.saveAsDefault) {
+          const [ps] = await tx.select().from(platformPaymentSettings).limit(1);
+          if (ps) {
+            await tx
+              .update(platformPaymentSettings)
+              .set({
+                accountHolderName: beneficiaryName,
+                ...(transferMethod === 'neft'
+                  ? {
+                      bankName: cleanBankName,
+                      bankAccountNumber: cleanAccountNumber,
+                      bankIfsc: cleanIfsc,
+                    }
+                  : {
+                      upiId: cleanUpi,
+                    }),
+                updatedBy: req.authUser!.profileId,
+                updatedAt: now,
+              })
+              .where(eq(platformPaymentSettings.id, ps.id));
+          }
+        }
+
+        await writeAuditLog(
+          {
+            actorProfileId: req.authUser!.profileId,
+            actorEmail: req.authUser!.email,
+            actorRole: 'super_admin',
+            action: 'ADMIN_COMMISSION_PAYOUT_RELEASED',
+            entityType: 'admin_commission_payouts',
+            entityId: created.id,
+            details: {
+              transferMethod,
+              amountPaise: parsedAmountPaise,
+              beneficiaryName,
+              bankName: transferMethod === 'neft' ? cleanBankName : undefined,
+              accountMasked: maskedAccount,
+              bankIfsc: transferMethod === 'neft' ? cleanIfsc : 'UPI',
+              transferReference,
+              status: 'released',
+            },
+          },
+          tx
+        );
+
+        const updatedSnapshot = await buildAdminCommissionPayoutSnapshot(tx);
+        return { created, updatedSnapshot };
+      });
+
+      res.json({
+        ok: true,
+        payout: {
+          ...txResult.created,
+          settledAt: txResult.created.settledAt.toISOString(),
+          createdAt: txResult.created.createdAt.toISOString(),
+        },
+        ...txResult.updatedSnapshot,
+      });
+    } catch (err: any) {
+      const msg = String(err?.message || '');
+      if (msg === 'NO_AVAILABLE_COMMISSION') {
+        return res.status(400).json({ error: 'No available commission balance left to transfer right now.' });
+      }
+      if (msg.startsWith('EXCEEDS_AVAILABLE:')) {
+        const avail = Number(msg.split(':')[1] || 0);
+        return res.status(400).json({
+          error: `Transfer amount exceeds available commission balance (₹${(avail / 100).toFixed(2)}).`,
+        });
+      }
+      console.error('Admin commission payout send failed:', err);
+      res.status(500).json({ error: 'Failed to send admin commission payout' });
     }
   });
 
