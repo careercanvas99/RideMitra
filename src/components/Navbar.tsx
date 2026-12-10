@@ -33,9 +33,14 @@ export function Navbar({ currentPage, currentAdminTab, onNavigate }: NavbarProps
       <header className="sticky top-0 z-40 bg-white/95 backdrop-blur-md border-b border-slate-200">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-6">
           {/* Zone 1: Brand Logo */}
-          <button
-            type="button"
-            onClick={() => onNavigate('home')}
+          <a
+            href="/"
+            onClick={(e) => {
+              if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                e.preventDefault();
+                onNavigate('home');
+              }
+            }}
             aria-label="RideMitra Home"
             className="shrink-0 flex items-center cursor-pointer focus-visible:outline-2 focus-visible:outline-blue-600 rounded-lg overflow-hidden h-12 w-40 sm:w-44 bg-white"
           >
@@ -44,13 +49,18 @@ export function Navbar({ currentPage, currentAdminTab, onNavigate }: NavbarProps
               alt="RideMitra — Share Your Ride. Share Your Journey."
               className="w-full h-full object-contain object-left mix-blend-multiply"
             />
-          </button>
+          </a>
 
           {/* Zone 2: Concise single-line navigation links */}
           <nav className="hidden md:flex items-center gap-5 text-sm font-medium text-[#172033]">
-            <button
-              type="button"
-              onClick={() => onNavigate('find')}
+            <a
+              href="/?page=find"
+              onClick={(e) => {
+                if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                  e.preventDefault();
+                  onNavigate('find');
+                }
+              }}
               className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors cursor-pointer ${
                 currentPage === 'find'
                   ? 'border-blue-600 text-[#14213D] font-semibold'
@@ -58,10 +68,15 @@ export function Navbar({ currentPage, currentAdminTab, onNavigate }: NavbarProps
               }`}
             >
               Find a Ride
-            </button>
-            <button
-              type="button"
-              onClick={() => onNavigate('offer')}
+            </a>
+            <a
+              href="/?page=offer"
+              onClick={(e) => {
+                if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                  e.preventDefault();
+                  onNavigate('offer');
+                }
+              }}
               className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors cursor-pointer ${
                 currentPage === 'offer'
                   ? 'border-blue-600 text-[#14213D] font-semibold'
@@ -69,10 +84,15 @@ export function Navbar({ currentPage, currentAdminTab, onNavigate }: NavbarProps
               }`}
             >
               Offer a Ride
-            </button>
-            <button
-              type="button"
-              onClick={() => onNavigate('how-it-works')}
+            </a>
+            <a
+              href="/?page=how-it-works"
+              onClick={(e) => {
+                if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                  e.preventDefault();
+                  onNavigate('how-it-works');
+                }
+              }}
               className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors cursor-pointer ${
                 currentPage === 'how-it-works'
                   ? 'border-blue-600 text-[#14213D] font-semibold'
@@ -80,10 +100,15 @@ export function Navbar({ currentPage, currentAdminTab, onNavigate }: NavbarProps
               }`}
             >
               How It Works
-            </button>
-            <button
-              type="button"
-              onClick={() => onNavigate('safety')}
+            </a>
+            <a
+              href="/?page=safety"
+              onClick={(e) => {
+                if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                  e.preventDefault();
+                  onNavigate('safety');
+                }
+              }}
               className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors cursor-pointer ${
                 currentPage === 'safety'
                   ? 'border-blue-600 text-[#14213D] font-semibold'
@@ -91,7 +116,7 @@ export function Navbar({ currentPage, currentAdminTab, onNavigate }: NavbarProps
               }`}
             >
               Safety
-            </button>
+            </a>
             {(isSignedIn || isAdmin) && (
               <button
                 type="button"
@@ -174,36 +199,51 @@ export function Navbar({ currentPage, currentAdminTab, onNavigate }: NavbarProps
         aria-label="Mobile Navigation"
         className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 grid grid-cols-4 h-14"
       >
-        <button
-          type="button"
-          onClick={() => onNavigate('home')}
+        <a
+          href="/"
+          onClick={(e) => {
+            if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+              e.preventDefault();
+              onNavigate('home');
+            }
+          }}
           className={`flex flex-col items-center justify-center min-h-[44px] text-[11px] font-medium ${
             currentPage === 'home' ? 'text-blue-600' : 'text-slate-600'
           }`}
         >
           <Home className="w-5 h-5" />
           <span className="mt-0.5">Home</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => onNavigate('find')}
+        </a>
+        <a
+          href="/?page=find"
+          onClick={(e) => {
+            if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+              e.preventDefault();
+              onNavigate('find');
+            }
+          }}
           className={`flex flex-col items-center justify-center min-h-[44px] text-[11px] font-medium ${
             currentPage === 'find' ? 'text-blue-600' : 'text-slate-600'
           }`}
         >
           <Compass className="w-5 h-5" />
           <span className="mt-0.5">Find</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => onNavigate('offer')}
+        </a>
+        <a
+          href="/?page=offer"
+          onClick={(e) => {
+            if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+              e.preventDefault();
+              onNavigate('offer');
+            }
+          }}
           className={`flex flex-col items-center justify-center min-h-[44px] text-[11px] font-medium ${
             currentPage === 'offer' ? 'text-blue-600' : 'text-slate-600'
           }`}
         >
           <PlusCircle className="w-5 h-5" />
           <span className="mt-0.5">Offer</span>
-        </button>
+        </a>
         <button
           type="button"
           onClick={() => onNavigate(isAdmin ? 'admin' : isSignedIn ? accountTarget : 'login')}

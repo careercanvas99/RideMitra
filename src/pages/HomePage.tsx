@@ -339,20 +339,30 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
             </div>
           </div>
           <div className="flex flex-wrap gap-3 pt-1">
-            <button
-              type="button"
-              onClick={() => onNavigate('offer')}
-              className="px-5 py-2.5 rounded-xl bg-[#14213D] text-white text-sm font-semibold hover:bg-[#1e2f54] transition-colors cursor-pointer"
+            <a
+              href="/?page=offer"
+              onClick={(e) => {
+                if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                  e.preventDefault();
+                  onNavigate('offer');
+                }
+              }}
+              className="px-5 py-2.5 rounded-xl bg-[#14213D] text-white text-sm font-semibold hover:bg-[#1e2f54] transition-colors cursor-pointer inline-block"
             >
               Offer Empty Seats
-            </button>
-            <button
-              type="button"
-              onClick={() => onNavigate('safety')}
-              className="px-5 py-2.5 rounded-xl border border-slate-300 bg-white text-[#14213D] text-sm font-semibold hover:bg-slate-50 transition-colors cursor-pointer"
+            </a>
+            <a
+              href="/?page=safety"
+              onClick={(e) => {
+                if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                  e.preventDefault();
+                  onNavigate('safety');
+                }
+              }}
+              className="px-5 py-2.5 rounded-xl border border-slate-300 bg-white text-[#14213D] text-sm font-semibold hover:bg-slate-50 transition-colors cursor-pointer inline-block"
             >
               Safety Standards
-            </button>
+            </a>
           </div>
         </div>
       </section>
@@ -368,14 +378,19 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
               Everything passengers and car owners need to know about safe intercity and daily ride sharing.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => onNavigate('how-it-works')}
+          <a
+            href="/?page=how-it-works"
+            onClick={(e) => {
+              if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                e.preventDefault();
+                onNavigate('how-it-works');
+              }
+            }}
             className="text-sm font-semibold text-[#20A66A] hover:text-[#14213D] flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
           >
             <span>See how RideMitra works</span>
             <ArrowRight className="w-4 h-4" />
-          </button>
+          </a>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -421,14 +436,19 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
               ['Ahmedabad', 'Surat'],
               ['Kolkata', 'Bhubaneswar'],
             ].map(([origCity, destCity]) => (
-              <button
+              <a
                 key={`${origCity}-${destCity}`}
-                type="button"
-                onClick={() => onSearch({ from: origCity, to: destCity, date: '', seats: 1 })}
-                className="px-3 py-2 rounded-xl border border-slate-200 hover:border-[#20A66A] hover:bg-emerald-50/40 text-left text-xs font-semibold text-[#14213D] transition-colors cursor-pointer"
+                href={`/?page=find&from=${encodeURIComponent(origCity)}&to=${encodeURIComponent(destCity)}`}
+                onClick={(e) => {
+                  if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                    e.preventDefault();
+                    onSearch({ from: origCity, to: destCity, date: '', seats: 1 });
+                  }
+                }}
+                className="px-3 py-2 rounded-xl border border-slate-200 hover:border-[#20A66A] hover:bg-emerald-50/40 text-left text-xs font-semibold text-[#14213D] transition-colors cursor-pointer block"
               >
                 {origCity} → {destCity}
-              </button>
+              </a>
             ))}
           </div>
         </div>
@@ -446,26 +466,26 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
           <div className="space-y-2">
             <div className="font-semibold text-[#14213D] text-xs">Platform</div>
             <ul className="space-y-1.5 text-xs text-slate-600">
-              <li><button type="button" onClick={() => onNavigate('find')} className="hover:text-[#14213D] cursor-pointer">Find a Ride</button></li>
-              <li><button type="button" onClick={() => onNavigate('offer')} className="hover:text-[#14213D] cursor-pointer">Offer a Ride</button></li>
-              <li><button type="button" onClick={() => onNavigate('how-it-works')} className="hover:text-[#14213D] cursor-pointer">How It Works</button></li>
-              <li><button type="button" onClick={() => onNavigate('safety')} className="hover:text-[#14213D] cursor-pointer">Safety</button></li>
+              <li><a href="/?page=find" onClick={(e) => { if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) { e.preventDefault(); onNavigate('find'); } }} className="hover:text-[#14213D] cursor-pointer">Find a Ride</a></li>
+              <li><a href="/?page=offer" onClick={(e) => { if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) { e.preventDefault(); onNavigate('offer'); } }} className="hover:text-[#14213D] cursor-pointer">Offer a Ride</a></li>
+              <li><a href="/?page=how-it-works" onClick={(e) => { if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) { e.preventDefault(); onNavigate('how-it-works'); } }} className="hover:text-[#14213D] cursor-pointer">How It Works</a></li>
+              <li><a href="/?page=safety" onClick={(e) => { if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) { e.preventDefault(); onNavigate('safety'); } }} className="hover:text-[#14213D] cursor-pointer">Safety</a></li>
             </ul>
           </div>
           <div className="space-y-2">
             <div className="font-semibold text-[#14213D] text-xs">Company</div>
             <ul className="space-y-1.5 text-xs text-slate-600">
-              <li><button type="button" onClick={() => onNavigate('about')} className="hover:text-[#14213D] cursor-pointer">About Us</button></li>
-              <li><button type="button" onClick={() => onNavigate('contact')} className="hover:text-[#14213D] cursor-pointer">Contact Us</button></li>
-              <li><button type="button" onClick={() => onNavigate('login')} className="hover:text-[#14213D] cursor-pointer">Email Sign In</button></li>
+              <li><a href="/?page=about" onClick={(e) => { if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) { e.preventDefault(); onNavigate('about'); } }} className="hover:text-[#14213D] cursor-pointer">About Us</a></li>
+              <li><a href="/?page=contact" onClick={(e) => { if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) { e.preventDefault(); onNavigate('contact'); } }} className="hover:text-[#14213D] cursor-pointer">Contact Us</a></li>
+              <li><a href="/?page=login" onClick={(e) => { if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) { e.preventDefault(); onNavigate('login'); } }} className="hover:text-[#14213D] cursor-pointer">Email Sign In</a></li>
             </ul>
           </div>
           <div className="space-y-2">
             <div className="font-semibold text-[#14213D] text-xs">Policies</div>
             <ul className="space-y-1.5 text-xs text-slate-600">
-              <li><button type="button" onClick={() => onNavigate('terms')} className="hover:text-[#14213D] cursor-pointer">Terms & Conditions</button></li>
-              <li><button type="button" onClick={() => onNavigate('privacy')} className="hover:text-[#14213D] cursor-pointer">Privacy Policy</button></li>
-              <li><button type="button" onClick={() => onNavigate('refund-policy')} className="hover:text-[#14213D] cursor-pointer">Cancellation & Refund</button></li>
+              <li><a href="/?page=terms" onClick={(e) => { if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) { e.preventDefault(); onNavigate('terms'); } }} className="hover:text-[#14213D] cursor-pointer">Terms & Conditions</a></li>
+              <li><a href="/?page=privacy" onClick={(e) => { if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) { e.preventDefault(); onNavigate('privacy'); } }} className="hover:text-[#14213D] cursor-pointer">Privacy Policy</a></li>
+              <li><a href="/?page=refund-policy" onClick={(e) => { if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) { e.preventDefault(); onNavigate('refund-policy'); } }} className="hover:text-[#14213D] cursor-pointer">Cancellation & Refund</a></li>
             </ul>
           </div>
         </div>

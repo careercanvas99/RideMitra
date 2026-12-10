@@ -1,6 +1,8 @@
 import 'dotenv/config';
 import crypto from 'crypto';
 import express from 'express';
+import fs from 'fs';
+import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { and, desc, eq, gte, ilike, inArray, lte, or, sql } from 'drizzle-orm';
@@ -586,6 +588,7 @@ async function processEndOfDayDriverPayouts(options?: {
 
 export async function createExpressApp(options?: {
   includeFrontendMiddleware?: boolean;
+  httpServer?: http.Server;
 }): Promise<express.Express> {
   const app = express();
   app.set('trust proxy', 1);
@@ -10093,16 +10096,184 @@ export async function createExpressApp(options?: {
     const isProd = process.env.NODE_ENV === 'production';
     if (!isProd) {
       const { createServer: createViteServer } = await import('vite');
+      const hmrDisabled = process.env.DISABLE_HMR === 'true';
       const vite = await createViteServer({
-        server: { middlewareMode: true },
+        server: {
+          middlewareMode: true,
+          ...(hmrDisabled
+            ? { hmr: false, ws: false }
+            : options?.httpServer
+              ? { ws: { server: options.httpServer } }
+              : {}),
+        },
+        plugins: hmrDisabled
+          ? [
+              {
+                name: 'disable-hmr-client-ws',
+                transform(code, id) {
+                  if (id.includes('vite/dist/client/client.mjs')) {
+                    return code.replace(
+                      'transport.connect(createHMRHandler(handleMessage));',
+                      '/* HMR disabled via DISABLE_HMR */'
+                    );
+                  }
+                },
+              },
+            ]
+          : [],
         appType: 'spa',
       });
       app.use(vite.middlewares);
     } else {
       const distPath = path.resolve(__dirname, 'dist');
-      app.use(express.static(distPath));
-      app.get('*', (_req, res) => {
-        res.sendFile(path.join(distPath, 'index.html'));
+      const indexHtmlPath = path.join(distPath, 'index.html');
+      const escapeHtmlAttr = (val: string): string =>
+        val
+          .replace(/&/g, '&amp;')
+          .replace(/"/g, '&quot;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;');
+
+      const SEO_PAGE_DEFAULTS: Record<string, { title: string; description: string; indexable: boolean }> = {
+        home: {
+          title: 'RideMitra – Carpooling & Intercity Ride Share India',
+          description:
+            'Book verified intercity carpooling and daily shared rides across India. Split fuel costs on Hyderabad–Bengaluru, Mumbai–Pune & Delhi–Jaipur routes.',
+          indexable: true,
+        },
+        find: {
+          title: 'Find Carpool Rides in India – Search Seats | RideMitra',
+          description:
+            'Search verified intercity carpooling seats by city, travel date, and INR fare. Compare driver ratings, pickup stops, and book shared car rides cleanly.',
+          indexable: true,
+        },
+        offer: {
+          title: 'Offer a Carpool Ride – Split Fuel & Toll Costs | RideMitra',
+          description:
+            'Share empty car seats on Indian highways or daily office commutes. Set per-seat INR fare, add stopovers, and earn 90% directly to your bank or UPI.',
+          indexable: true,
+        },
+        'how-it-works': {
+          title: 'How Carpooling Works on RideMitra – Step-by-Step Guide',
+          description:
+            'Learn how RideMitra works for passengers and car owners: zero upfront booking fee, verified driver contact, live GPS sharing, and post-trip payout.',
+          indexable: true,
+        },
+        safety: {
+          title: 'Carpool Safety & Driver Verification Standards | RideMitra',
+          description:
+            'Explore RideMitra safety standards: driving licence & vehicle RC checks, private phone masking, live GPS trip sharing, and 112 emergency SOS support.',
+          indexable: true,
+        },
+        about: {
+          title: 'About RideMitra – Pan-India Shared Mobility Platform',
+          description:
+            'RideMitra connects verified drivers and co-travellers across all 28 Indian states and 8 union territories to make highway and daily carpooling affordable.',
+          indexable: true,
+        },
+        contact: {
+          title: 'Contact RideMitra – Pan-India Carpool Support Desk',
+          description:
+            'Reach the RideMitra support desk at admin@ridemitra.live for ride assistance, safety reporting, and pan-India carpooling inquiries.',
+          indexable: true,
+        },
+        terms: {
+          title: 'Terms & Conditions – RideMitra Carpooling India',
+          description:
+            'Read RideMitra terms of service covering verified drivers, passenger seat sharing, INR cost-splitting rules, and platform policies.',
+          indexable: true,
+        },
+        privacy: {
+          title: 'Privacy Policy – Data & Location Protection | RideMitra',
+          description:
+            'Learn how RideMitra protects user contact privacy, driving licence records, and consent-based live GPS trip sharing across India.',
+          indexable: true,
+        },
+        'refund-policy': {
+          title: 'Cancellation & Refund Policy – RideMitra Carpooling',
+          description:
+            'Review RideMitra zero-upfront booking policy, driver/passenger ride cancellation windows, and refund rules for shared trips.',
+          indexable: true,
+        },
+      };
+
+      app.use(express.static(distPath, { index: false }));
+      app.get('*', (req, res) => {
+        if (!fs.existsSync(indexHtmlPath)) {
+          res.status(404).send('Frontend build not found.');
+          return;
+        }
+        const baseUrl = resolveSeoBaseUrl(req);
+        const rawPage = String(req.query.page || 'home').trim();
+        const cleanFrom = String(req.query.from || '').trim().slice(0, 60);
+        const cleanTo = String(req.query.to || '').trim().slice(0, 60);
+        const entry = SEO_PAGE_DEFAULTS[rawPage];
+        const isPublic = rawPage === 'home' || Boolean(entry);
+        let pageTitle = entry?.title || SEO_PAGE_DEFAULTS.home.title;
+        let pageDescription = entry?.description || SEO_PAGE_DEFAULTS.home.description;
+
+        if (rawPage === 'find' && (cleanFrom || cleanTo)) {
+          if (cleanFrom && cleanTo) {
+            pageTitle = `${cleanFrom} to ${cleanTo} Carpool & Shared Rides | RideMitra`;
+            pageDescription = `Find affordable ${cleanFrom} to ${cleanTo} carpooling rides on RideMitra. Compare verified drivers, seat prices in INR, pickup points, and book safely.`;
+          } else {
+            const city = cleanFrom || cleanTo;
+            pageTitle = `Carpooling Rides ${cleanFrom ? `from ${city}` : `to ${city}`} | RideMitra`;
+            pageDescription = `Browse verified carpooling seats ${cleanFrom ? `departing ${city}` : `arriving in ${city}`} across India with transparent INR cost-sharing.`;
+          }
+        }
+
+        let canonicalUrl = `${baseUrl}/`;
+        if (rawPage !== 'home' && isPublic) {
+          const qp = new URLSearchParams({ page: rawPage });
+          if (rawPage === 'find' && cleanFrom) qp.set('from', cleanFrom);
+          if (rawPage === 'find' && cleanTo) qp.set('to', cleanTo);
+          canonicalUrl = `${baseUrl}/?${qp.toString()}`;
+        }
+
+        const safeTitle = escapeHtmlAttr(pageTitle);
+        const safeDesc = escapeHtmlAttr(pageDescription);
+        const safeCanonical = escapeHtmlAttr(canonicalUrl);
+        const robotsContent = isPublic
+          ? 'index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1'
+          : 'noindex, nofollow';
+
+        let html = fs.readFileSync(indexHtmlPath, 'utf8');
+        html = html.replace(/https:\/\/ridemitra\.live/g, baseUrl);
+        html = html.replace(/<title>[\s\S]*?<\/title>/, `<title>${safeTitle}</title>`);
+        html = html.replace(
+          /<meta\s+name="description"[\s\S]*?\/>/,
+          `<meta name="description" content="${safeDesc}" />`
+        );
+        html = html.replace(
+          /<meta\s+name="robots"[\s\S]*?\/>/,
+          `<meta name="robots" content="${robotsContent}" />`
+        );
+        html = html.replace(
+          /<meta\s+property="og:title"[\s\S]*?\/>/,
+          `<meta property="og:title" content="${safeTitle}" />`
+        );
+        html = html.replace(
+          /<meta\s+property="og:description"[\s\S]*?\/>/,
+          `<meta property="og:description" content="${safeDesc}" />`
+        );
+        html = html.replace(
+          /<meta\s+property="og:url"[\s\S]*?\/>/,
+          `<meta property="og:url" content="${safeCanonical}" />`
+        );
+        html = html.replace(
+          /<meta\s+name="twitter:title"[\s\S]*?\/>/,
+          `<meta name="twitter:title" content="${safeTitle}" />`
+        );
+        html = html.replace(
+          /<meta\s+name="twitter:description"[\s\S]*?\/>/,
+          `<meta name="twitter:description" content="${safeDesc}" />`
+        );
+        html = html.replace(
+          '</head>',
+          `  <link rel="canonical" href="${safeCanonical}" />\n  </head>`
+        );
+        res.type('text/html').send(html);
       });
     }
   }
@@ -10111,10 +10282,12 @@ export async function createExpressApp(options?: {
 }
 
 if (!process.env.VERCEL) {
-  createExpressApp({ includeFrontendMiddleware: true })
+  const httpServer = http.createServer();
+  createExpressApp({ includeFrontendMiddleware: true, httpServer })
     .then((app) => {
+      httpServer.on('request', app);
       const PORT = Number(process.env.PORT || 3000);
-      app.listen(PORT, '0.0.0.0', () => {
+      httpServer.listen(PORT, '0.0.0.0', () => {
         console.log(`RideMitra server listening on http://0.0.0.0:${PORT}`);
         setTimeout(() => {
           void processEndOfDayDriverPayouts({ forceAllReady: false }).catch((e) =>
