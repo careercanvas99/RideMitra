@@ -192,6 +192,8 @@ export const rides = pgTable(
     instantBook: boolean('instant_book').default(false).notNull(),
     instructions: text('instructions').default(''),
     status: text('status').default('scheduled').notNull(), // 'scheduled' | 'active' | 'completed' | 'cancelled'
+    startedAt: timestamp('started_at'),
+    completedAt: timestamp('completed_at'),
     recurrenceGroupId: uuid('recurrence_group_id'),
     recurrenceRule: text('recurrence_rule').default('none').notNull(), // 'none' | 'daily' | 'weekdays' | 'weekends' | 'weekly'
     commissionOverrideType: text('commission_override_type'), // null | 'fixed' | 'percentage'
@@ -278,6 +280,11 @@ export const bookingPassengers = pgTable('booking_passengers', {
   gender: text('gender').default('Prefer not to say').notNull(),
   seatNumber: integer('seat_number').notNull(),
   emergencyPhone: text('emergency_phone').default(''),
+  onboardingStatus: text('onboarding_status').default('pending').notNull(), // 'pending' | 'onboarded' | 'dropped_off'
+  onboardedAt: timestamp('onboarded_at'),
+  droppedOffAt: timestamp('dropped_off_at'),
+  onboardedByProfileId: uuid('onboarded_by_profile_id'),
+  droppedOffByProfileId: uuid('dropped_off_by_profile_id'),
 });
 
 export const commissionSettings = pgTable('commission_settings', {

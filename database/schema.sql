@@ -148,6 +148,8 @@ CREATE TABLE IF NOT EXISTS rides (
   instant_book BOOLEAN NOT NULL DEFAULT FALSE,
   instructions TEXT DEFAULT '',
   status TEXT NOT NULL DEFAULT 'scheduled', -- 'scheduled' | 'active' | 'completed' | 'cancelled'
+  started_at TIMESTAMPTZ,
+  completed_at TIMESTAMPTZ,
   commission_override_type TEXT, -- NULL | 'fixed' | 'percentage'
   commission_override_value INTEGER,
   is_demo BOOLEAN NOT NULL DEFAULT FALSE,
@@ -213,7 +215,12 @@ CREATE TABLE IF NOT EXISTS booking_passengers (
   age INTEGER NOT NULL DEFAULT 28,
   gender TEXT NOT NULL DEFAULT 'Prefer not to say',
   seat_number INTEGER NOT NULL,
-  emergency_phone TEXT DEFAULT ''
+  emergency_phone TEXT DEFAULT '',
+  onboarding_status TEXT NOT NULL DEFAULT 'pending', -- 'pending' | 'onboarded' | 'dropped_off'
+  onboarded_at TIMESTAMPTZ,
+  dropped_off_at TIMESTAMPTZ,
+  onboarded_by_profile_id UUID,
+  dropped_off_by_profile_id UUID
 );
 
 -- 13. Platform Commission Plans

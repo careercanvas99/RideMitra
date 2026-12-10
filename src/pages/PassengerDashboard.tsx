@@ -62,6 +62,14 @@ interface PassengerBookingItem {
   paymentStatus: string;
   paymentMethod?: string;
   createdAt: string;
+  passengers?: Array<{
+    id: string;
+    fullName: string;
+    seatNumber: number;
+    onboardingStatus?: string;
+    onboardedAt?: string | null;
+    droppedOffAt?: string | null;
+  }>;
   ride: {
     id: string;
     originCity: string;
@@ -981,6 +989,32 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                                 {b.ride?.status || 'scheduled'}
                               </span>
                             </div>
+                            {Array.isArray(b.passengers) && b.passengers.length > 0 && (
+                              <div className="flex flex-wrap gap-1.5 mt-1.5">
+                                {b.passengers.map((pax) => {
+                                  const st = pax.onboardingStatus || 'pending';
+                                  return (
+                                    <span
+                                      key={pax.id}
+                                      className={`text-[11px] font-semibold px-2 py-0.5 rounded-md border ${
+                                        st === 'dropped_off'
+                                          ? 'bg-emerald-50 border-emerald-200 text-[#0B7A53]'
+                                          : st === 'onboarded'
+                                          ? 'bg-blue-50 border-blue-200 text-blue-800'
+                                          : 'bg-slate-50 border-slate-200 text-slate-600'
+                                      }`}
+                                    >
+                                      {pax.fullName} (Seat #{pax.seatNumber}):{' '}
+                                      {st === 'dropped_off'
+                                        ? 'Dropped Off'
+                                        : st === 'onboarded'
+                                        ? 'Onboarded in Car'
+                                        : 'Pending Boarding'}
+                                    </span>
+                                  );
+                                })}
+                              </div>
+                            )}
                           </div>
                           <div className="text-right">
                             <div className="text-lg font-extrabold font-mono tabular-nums text-[#20A66A]">

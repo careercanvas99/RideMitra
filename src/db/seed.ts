@@ -222,7 +222,7 @@ async function ensureCoreAuthSchema(): Promise<void> {
       SELECT table_name
       FROM information_schema.tables
       WHERE table_schema = 'public'
-        AND table_name IN ('team_roles', 'profiles', 'driver_profiles', 'driver_payouts', 'payment_gateway_configs')
+        AND table_name IN ('team_roles', 'profiles', 'driver_profiles', 'driver_payouts', 'payment_gateway_configs', 'rides', 'booking_passengers')
     `);
     const existingTables = new Set(
       (tableRows.rows || []).map((r: any) => String(r.table_name || ''))
@@ -388,6 +388,38 @@ async function ensureCoreAuthSchema(): Promise<void> {
       }
       if (!rideCols.has('recurrence_rule')) {
         await runOptionalDdl(sql`ALTER TABLE public.rides ADD COLUMN IF NOT EXISTS recurrence_rule text NOT NULL DEFAULT 'none'`);
+      }
+      if (!rideCols.has('started_at')) {
+        await runOptionalDdl(sql`ALTER TABLE public.rides ADD COLUMN IF NOT EXISTS started_at timestamptz`);
+      }
+      if (!rideCols.has('completed_at')) {
+        await runOptionalDdl(sql`ALTER TABLE public.rides ADD COLUMN IF NOT EXISTS completed_at timestamptz`);
+      }
+    }
+
+    if (existingTables.has('booking_passengers')) {
+      const bpColsRes = await db.execute(sql`
+        SELECT column_name
+        FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'booking_passengers'
+      `);
+      const bpCols = new Set(
+        (bpColsRes.rows || []).map((r: any) => String(r.column_name || ''))
+      );
+      if (!bpCols.has('onboarding_status')) {
+        await runOptionalDdl(sql`ALTER TABLE public.booking_passengers ADD COLUMN IF NOT EXISTS onboarding_status text NOT NULL DEFAULT 'pending'`);
+      }
+      if (!bpCols.has('onboarded_at')) {
+        await runOptionalDdl(sql`ALTER TABLE public.booking_passengers ADD COLUMN IF NOT EXISTS onboarded_at timestamptz`);
+      }
+      if (!bpCols.has('dropped_off_at')) {
+        await runOptionalDdl(sql`ALTER TABLE public.booking_passengers ADD COLUMN IF NOT EXISTS dropped_off_at timestamptz`);
+      }
+      if (!bpCols.has('onboarded_by_profile_id')) {
+        await runOptionalDdl(sql`ALTER TABLE public.booking_passengers ADD COLUMN IF NOT EXISTS onboarded_by_profile_id uuid`);
+      }
+      if (!bpCols.has('dropped_off_by_profile_id')) {
+        await runOptionalDdl(sql`ALTER TABLE public.booking_passengers ADD COLUMN IF NOT EXISTS dropped_off_by_profile_id uuid`);
       }
     }
 

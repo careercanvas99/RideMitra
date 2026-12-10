@@ -2559,6 +2559,48 @@ export async function createExpressApp(options?: {
               .orderBy(desc(bookings.createdAt))
           : [];
 
+      const bookingIds = bookingRequests.map((br) => br.booking.id);
+      let passengerRows =
+        bookingIds.length > 0
+          ? await db
+              .select()
+              .from(bookingPassengers)
+              .where(inArray(bookingPassengers.bookingId, bookingIds))
+          : [];
+
+      // Ensure legacy confirmed/completed bookings always have named rider rows for onboarding & drop-off
+      const existingByBooking = new Map<string, typeof passengerRows>();
+      for (const pr of passengerRows) {
+        const list = existingByBooking.get(pr.bookingId) || [];
+        list.push(pr);
+        existingByBooking.set(pr.bookingId, list);
+      }
+      for (const br of bookingRequests) {
+        if (
+          (br.booking.bookingStatus === 'confirmed' || br.booking.bookingStatus === 'completed') &&
+          !(existingByBooking.get(br.booking.id)?.length)
+        ) {
+          const seatCount = Math.max(1, br.booking.seatsBooked || 1);
+          const inserted = await db
+            .insert(bookingPassengers)
+            .values(
+              Array.from({ length: seatCount }, (_, idx) => ({
+                bookingId: br.booking.id,
+                fullName:
+                  seatCount === 1
+                    ? br.passengerName
+                    : `${br.passengerName} (Seat ${idx + 1})`,
+                seatNumber: idx + 1,
+                onboardingStatus:
+                  br.booking.bookingStatus === 'completed' ? 'dropped_off' : 'pending',
+              }))
+            )
+            .returning();
+          existingByBooking.set(br.booking.id, inserted);
+          passengerRows = passengerRows.concat(inserted);
+        }
+      }
+
       const safeBookingRequests = bookingRequests.map((br) => ({
         ...br.booking,
         ride: br.ride,
@@ -2568,6 +2610,55 @@ export async function createExpressApp(options?: {
           br.booking.bookingStatus === 'confirmed' || br.booking.bookingStatus === 'completed'
             ? br.passengerPhone
             : 'Shared upon confirmation',
+        passengers: (existingByBooking.get(br.booking.id) || []).sort(
+          (a, b) => a.seatNumber - b.seatNumber
+        ),
+      }));
+
+      const ridePassengersMap = new Map<
+        string,
+        Array<{
+          id: string;
+          bookingId: string;
+          fullName: string;
+          seatNumber: number;
+          age: number;
+          gender: string;
+          pickupStop: string;
+          dropoffStop: string;
+          bookingStatus: string;
+          onboardingStatus: string;
+          onboardedAt: Date | null;
+          droppedOffAt: Date | null;
+        }>
+      >();
+      for (const br of safeBookingRequests) {
+        if (br.bookingStatus !== 'confirmed' && br.bookingStatus !== 'completed') continue;
+        const list = ridePassengersMap.get(br.rideId) || [];
+        for (const p of br.passengers) {
+          list.push({
+            id: p.id,
+            bookingId: br.id,
+            fullName: p.fullName,
+            seatNumber: p.seatNumber,
+            age: p.age,
+            gender: p.gender,
+            pickupStop: br.pickupStop,
+            dropoffStop: br.dropoffStop,
+            bookingStatus: br.bookingStatus,
+            onboardingStatus: p.onboardingStatus || 'pending',
+            onboardedAt: p.onboardedAt || null,
+            droppedOffAt: p.droppedOffAt || null,
+          });
+        }
+        ridePassengersMap.set(br.rideId, list);
+      }
+
+      const ridesWithPassengers = myRides.map((r) => ({
+        ...r,
+        passengers: (ridePassengersMap.get(r.id) || []).sort((a, b) =>
+          a.fullName.localeCompare(b.fullName)
+        ),
       }));
 
       const payouts = await db
@@ -2599,7 +2690,7 @@ export async function createExpressApp(options?: {
         registered: true,
         driverProfile: safeDriverProfile,
         vehicles: driverVehicles,
-        rides: myRides,
+        rides: ridesWithPassengers,
         bookingRequests: safeBookingRequests,
         payouts,
         summary: {
@@ -3581,7 +3672,8 @@ export async function createExpressApp(options?: {
     try {
       const ctx = req.authUser!;
       const rideId = req.params.id;
-      const { status, pricePerSeatInr, instructions } = req.body as Record<string, unknown>;
+      const { status, pricePerSeatInr, instructions, dropoffPassengerIds } =
+        req.body as Record<string, unknown>;
 
       const [ride] = await db.select().from(rides).where(eq(rides.id, rideId));
       if (!ride) return res.status(404).json({ error: 'Ride not found' });
@@ -3599,7 +3691,29 @@ export async function createExpressApp(options?: {
           throw new Error('CANNOT_COMPLETE_CANCELLED_RIDE');
         }
 
-        const updates: Partial<typeof rides.$inferInsert> = { updatedAt: new Date() };
+        const now = new Date();
+        // Enforce same scheduled IST date AND 2-hour pre-departure buffer when driver starts a trip
+        if (status === 'active' && currentRide.status !== 'active' && !isAdmin) {
+          const depTime = new Date(currentRide.departureTime);
+          const istDateFmt = new Intl.DateTimeFormat('en-CA', {
+            timeZone: 'Asia/Kolkata',
+            year: 'numeric',
+            month: '2-digit',
+            day: '2-digit',
+          });
+          const todayIst = istDateFmt.format(now);
+          const depDateIst = istDateFmt.format(depTime);
+          const bufferStartMs = depTime.getTime() - 2 * 60 * 60 * 1000;
+
+          if (todayIst !== depDateIst) {
+            throw new Error(`TRIP_START_WRONG_DATE|${depDateIst}`);
+          }
+          if (now.getTime() < bufferStartMs) {
+            throw new Error(`TRIP_START_BUFFER_NOT_OPEN|${new Date(bufferStartMs).toISOString()}`);
+          }
+        }
+
+        const updates: Partial<typeof rides.$inferInsert> = { updatedAt: now };
         if (typeof pricePerSeatInr === 'number' && pricePerSeatInr >= 50 && currentRide.status === 'scheduled') {
           updates.pricePerSeatPaise = Math.round(pricePerSeatInr * 100);
           updates.totalTripCostPaise = updates.pricePerSeatPaise * currentRide.totalSeats;
@@ -3609,6 +3723,12 @@ export async function createExpressApp(options?: {
         }
         if (typeof status === 'string' && ['scheduled', 'active', 'completed', 'cancelled'].includes(status)) {
           updates.status = status;
+          if (status === 'active' && !currentRide.startedAt) {
+            updates.startedAt = now;
+          }
+          if (status === 'completed' && !currentRide.completedAt) {
+            updates.completedAt = now;
+          }
         }
 
         const [saved] = await tx.update(rides).set(updates).where(eq(rides.id, rideId)).returning();
@@ -3846,6 +3966,44 @@ export async function createExpressApp(options?: {
             .where(eq(tripShareLinks.rideId, rideId));
         }
 
+        // If completing trip with selected passenger IDs to drop off, record drop-off timestamps
+        if (status === 'completed' && Array.isArray(dropoffPassengerIds)) {
+          const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+          const cleanIds = dropoffPassengerIds
+            .map((v) => String(v || '').trim())
+            .filter((v) => uuidRe.test(v));
+          if (cleanIds.length > 0) {
+            const rideBookingRows = await tx
+              .select({ id: bookings.id })
+              .from(bookings)
+              .where(eq(bookings.rideId, rideId));
+            const validBookingIds = rideBookingRows.map((rb) => rb.id);
+            if (validBookingIds.length > 0) {
+              const matchingPassengers = await tx
+                .select()
+                .from(bookingPassengers)
+                .where(
+                  and(
+                    inArray(bookingPassengers.id, cleanIds),
+                    inArray(bookingPassengers.bookingId, validBookingIds)
+                  )
+                );
+              for (const mp of matchingPassengers) {
+                await tx
+                  .update(bookingPassengers)
+                  .set({
+                    onboardingStatus: 'dropped_off',
+                    onboardedAt: mp.onboardedAt || now,
+                    onboardedByProfileId: mp.onboardedByProfileId || ctx.profileId,
+                    droppedOffAt: now,
+                    droppedOffByProfileId: ctx.profileId,
+                  })
+                  .where(eq(bookingPassengers.id, mp.id));
+              }
+            }
+          }
+        }
+
         return { ride: saved, wallet: walletAfter, payoutIdsToRelease };
       });
 
@@ -3899,8 +4057,262 @@ export async function createExpressApp(options?: {
       if (msg === 'CANNOT_COMPLETE_CANCELLED_RIDE') {
         return res.status(400).json({ error: 'Cancelled rides cannot be marked completed.' });
       }
+      if (msg.startsWith('TRIP_START_WRONG_DATE|')) {
+        const depDate = msg.split('|')[1] || '';
+        const formatted = depDate
+          ? new Date(`${depDate}T00:00:00+05:30`).toLocaleDateString('en-IN', {
+              day: 'numeric',
+              month: 'short',
+              year: 'numeric',
+              timeZone: 'Asia/Kolkata',
+            })
+          : 'the scheduled date';
+        return res.status(400).json({
+          error: `Trip can only be started on the same trip date (${formatted}), within 2 hours before scheduled departure.`,
+        });
+      }
+      if (msg.startsWith('TRIP_START_BUFFER_NOT_OPEN|')) {
+        const bufIso = msg.split('|')[1] || '';
+        const formattedBuf = bufIso
+          ? new Date(bufIso).toLocaleTimeString('en-IN', {
+              hour: '2-digit',
+              minute: '2-digit',
+              timeZone: 'Asia/Kolkata',
+            })
+          : '2 hours before departure';
+        return res.status(400).json({
+          error: `Trip start buffer opens 2 hours before departure (from ${formattedBuf} IST on the trip date).`,
+        });
+      }
       console.error('Ride update failed:', err);
       res.status(500).json({ error: 'Failed to update ride' });
+    }
+  });
+
+  // Driver Onboards Selected Rider / Passenger Name(s) Into Car
+  app.post('/api/rides/:id/passengers/onboard', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const ctx = req.authUser!;
+      const rideId = req.params.id;
+      const { passengerIds } = req.body as { passengerIds?: unknown };
+      const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+      const cleanIds = Array.isArray(passengerIds)
+        ? passengerIds.map((v) => String(v || '').trim()).filter((v) => uuidRe.test(v))
+        : [];
+
+      if (cleanIds.length === 0) {
+        return res.status(400).json({ error: 'Select at least one passenger name to onboard.' });
+      }
+
+      const [ride] = await db.select().from(rides).where(eq(rides.id, rideId));
+      if (!ride) return res.status(404).json({ error: 'Ride not found.' });
+
+      const isAdmin = ctx.roles.includes('super_admin');
+      if (ride.driverProfileId !== ctx.driverProfileId && !isAdmin) {
+        return res.status(403).json({ error: 'Only the ride driver can onboard passengers.' });
+      }
+      if (ride.status !== 'active') {
+        return res.status(400).json({
+          error: 'Start the trip within the 2-hour window before onboarding passengers.',
+        });
+      }
+
+      const rideBookings = await db.select().from(bookings).where(eq(bookings.rideId, rideId));
+      const confirmedBookingIds = rideBookings
+        .filter((b) => b.bookingStatus === 'confirmed' || b.bookingStatus === 'completed')
+        .map((b) => b.id);
+      if (confirmedBookingIds.length === 0) {
+        return res.status(400).json({ error: 'No confirmed passengers on this trip yet.' });
+      }
+
+      const targetPassengers = await db
+        .select()
+        .from(bookingPassengers)
+        .where(
+          and(
+            inArray(bookingPassengers.id, cleanIds),
+            inArray(bookingPassengers.bookingId, confirmedBookingIds)
+          )
+        );
+      if (targetPassengers.length === 0) {
+        return res.status(404).json({ error: 'Selected passenger(s) not found on this ride.' });
+      }
+
+      const now = new Date();
+      const updatedList = await db.transaction(async (tx) => {
+        const updatedRows = [];
+        for (const tp of targetPassengers) {
+          if (tp.onboardingStatus === 'dropped_off') continue;
+          const [upd] = await tx
+            .update(bookingPassengers)
+            .set({
+              onboardingStatus: 'onboarded',
+              onboardedAt: tp.onboardedAt || now,
+              onboardedByProfileId: ctx.profileId,
+            })
+            .where(eq(bookingPassengers.id, tp.id))
+            .returning();
+          if (upd) updatedRows.push(upd);
+        }
+
+        const notifiedBookings = new Set<string>();
+        for (const upd of updatedRows) {
+          if (notifiedBookings.has(upd.bookingId)) continue;
+          notifiedBookings.add(upd.bookingId);
+          const b = rideBookings.find((rb) => rb.id === upd.bookingId);
+          if (!b) continue;
+          const [paxProf] = await tx
+            .select()
+            .from(passengerProfiles)
+            .where(eq(passengerProfiles.id, b.passengerProfileId));
+          if (paxProf) {
+            const names = updatedRows
+              .filter((r) => r.bookingId === upd.bookingId)
+              .map((r) => r.fullName)
+              .join(', ');
+            await tx.insert(notifications).values({
+              profileId: paxProf.profileId,
+              title: 'Passenger Onboarded',
+              body: `Driver confirmed ${names} onboarded ${ride.originCity} → ${ride.destinationCity}. Have a safe journey!`,
+              category: 'trip',
+              link: '/passenger',
+            });
+          }
+        }
+        return updatedRows;
+      });
+
+      await writeAuditLog({
+        actorProfileId: ctx.profileId,
+        actorEmail: ctx.email,
+        actorRole: isAdmin ? 'super_admin' : 'driver',
+        action: 'RIDE_PASSENGERS_ONBOARDED',
+        entityType: 'rides',
+        entityId: rideId,
+        details: {
+          passengerNames: updatedList.map((p) => p.fullName),
+          passengerIds: updatedList.map((p) => p.id),
+        },
+      });
+
+      res.json({ onboarded: updatedList });
+    } catch (err) {
+      console.error('Onboard passengers failed:', err);
+      res.status(500).json({ error: 'Failed to onboard selected passengers.' });
+    }
+  });
+
+  // Driver Drops Off Selected Passenger / Rider Name(s)
+  app.post('/api/rides/:id/passengers/dropoff', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const ctx = req.authUser!;
+      const rideId = req.params.id;
+      const { passengerIds } = req.body as { passengerIds?: unknown };
+      const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+      const cleanIds = Array.isArray(passengerIds)
+        ? passengerIds.map((v) => String(v || '').trim()).filter((v) => uuidRe.test(v))
+        : [];
+
+      if (cleanIds.length === 0) {
+        return res.status(400).json({ error: 'Select at least one passenger name to drop off.' });
+      }
+
+      const [ride] = await db.select().from(rides).where(eq(rides.id, rideId));
+      if (!ride) return res.status(404).json({ error: 'Ride not found.' });
+
+      const isAdmin = ctx.roles.includes('super_admin');
+      if (ride.driverProfileId !== ctx.driverProfileId && !isAdmin) {
+        return res.status(403).json({ error: 'Only the ride driver can drop off passengers.' });
+      }
+      if (ride.status !== 'active' && ride.status !== 'completed') {
+        return res.status(400).json({
+          error: 'Passengers can only be dropped off on an active or completed trip.',
+        });
+      }
+
+      const rideBookings = await db.select().from(bookings).where(eq(bookings.rideId, rideId));
+      const validBookingIds = rideBookings
+        .filter((b) => b.bookingStatus === 'confirmed' || b.bookingStatus === 'completed')
+        .map((b) => b.id);
+      if (validBookingIds.length === 0) {
+        return res.status(400).json({ error: 'No confirmed passengers on this trip.' });
+      }
+
+      const targetPassengers = await db
+        .select()
+        .from(bookingPassengers)
+        .where(
+          and(
+            inArray(bookingPassengers.id, cleanIds),
+            inArray(bookingPassengers.bookingId, validBookingIds)
+          )
+        );
+      if (targetPassengers.length === 0) {
+        return res.status(404).json({ error: 'Selected passenger(s) not found on this ride.' });
+      }
+
+      const now = new Date();
+      const updatedList = await db.transaction(async (tx) => {
+        const updatedRows = [];
+        for (const tp of targetPassengers) {
+          const [upd] = await tx
+            .update(bookingPassengers)
+            .set({
+              onboardingStatus: 'dropped_off',
+              onboardedAt: tp.onboardedAt || now,
+              onboardedByProfileId: tp.onboardedByProfileId || ctx.profileId,
+              droppedOffAt: now,
+              droppedOffByProfileId: ctx.profileId,
+            })
+            .where(eq(bookingPassengers.id, tp.id))
+            .returning();
+          if (upd) updatedRows.push(upd);
+        }
+
+        const notifiedBookings = new Set<string>();
+        for (const upd of updatedRows) {
+          if (notifiedBookings.has(upd.bookingId)) continue;
+          notifiedBookings.add(upd.bookingId);
+          const b = rideBookings.find((rb) => rb.id === upd.bookingId);
+          if (!b) continue;
+          const [paxProf] = await tx
+            .select()
+            .from(passengerProfiles)
+            .where(eq(passengerProfiles.id, b.passengerProfileId));
+          if (paxProf) {
+            const names = updatedRows
+              .filter((r) => r.bookingId === upd.bookingId)
+              .map((r) => r.fullName)
+              .join(', ');
+            await tx.insert(notifications).values({
+              profileId: paxProf.profileId,
+              title: 'Passenger Dropped Off',
+              body: `Driver marked ${names} as dropped off for ${ride.originCity} → ${ride.destinationCity}.`,
+              category: 'trip',
+              link: '/passenger',
+            });
+          }
+        }
+        return updatedRows;
+      });
+
+      await writeAuditLog({
+        actorProfileId: ctx.profileId,
+        actorEmail: ctx.email,
+        actorRole: isAdmin ? 'super_admin' : 'driver',
+        action: 'RIDE_PASSENGERS_DROPPED_OFF',
+        entityType: 'rides',
+        entityId: rideId,
+        details: {
+          passengerNames: updatedList.map((p) => p.fullName),
+          passengerIds: updatedList.map((p) => p.id),
+        },
+      });
+
+      res.json({ droppedOff: updatedList });
+    } catch (err) {
+      console.error('Drop off passengers failed:', err);
+      res.status(500).json({ error: 'Failed to mark selected passengers as dropped off.' });
     }
   });
 
@@ -5523,18 +5935,25 @@ export async function createExpressApp(options?: {
         .orderBy(desc(bookings.createdAt));
 
       const bookingIds = rows.map((r) => r.booking.id);
-      const [payRows, ridePayRows, refundRows] =
+      const [payRows, ridePayRows, refundRows, paxRows] =
         bookingIds.length > 0
           ? await Promise.all([
               db.select().from(payments).where(inArray(payments.bookingId, bookingIds)),
               db.select().from(ridePayments).where(inArray(ridePayments.bookingId, bookingIds)),
               db.select().from(refunds).where(inArray(refunds.bookingId, bookingIds)),
+              db.select().from(bookingPassengers).where(inArray(bookingPassengers.bookingId, bookingIds)),
             ])
-          : [[], [], []];
+          : [[], [], [], []];
 
       const payMap = new Map(payRows.map((p) => [p.bookingId, p]));
       const ridePayMap = new Map(ridePayRows.map((rp) => [rp.bookingId, rp]));
       const refundMap = new Map(refundRows.map((rf) => [rf.bookingId, rf]));
+      const paxMap = new Map<string, typeof paxRows>();
+      for (const px of paxRows) {
+        const list = paxMap.get(px.bookingId) || [];
+        list.push(px);
+        paxMap.set(px.bookingId, list);
+      }
 
       const enriched = rows.map((r) => {
         const isAccepted =
@@ -5542,6 +5961,9 @@ export async function createExpressApp(options?: {
         const rp = ridePayMap.get(r.booking.id) || null;
         return {
           ...r.booking,
+          passengers: (paxMap.get(r.booking.id) || []).sort(
+            (a, b) => a.seatNumber - b.seatNumber
+          ),
           ride: {
             ...r.ride,
             driverName: r.driverUser.fullName,
