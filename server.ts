@@ -10013,6 +10013,80 @@ export async function createExpressApp(options?: {
     res.status(404).json({ error: 'API endpoint not found.' });
   });
 
+  // Search Engine Crawler Routes: robots.txt & dynamic XML sitemap
+  const resolveSeoBaseUrl = (req: express.Request): string => {
+    const envUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+    if (envUrl) return envUrl;
+    const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+    const proto = forwardedProto || req.protocol || 'https';
+    const host = req.get('host') || 'ridemitra.live';
+    return `${proto}://${host}`;
+  };
+
+  app.get('/robots.txt', (req, res) => {
+    const baseUrl = resolveSeoBaseUrl(req);
+    const lines = [
+      'User-agent: *',
+      'Allow: /',
+      'Disallow: /api/',
+      'Disallow: /?page=admin',
+      'Disallow: /?page=dashboard',
+      'Disallow: /?page=passenger',
+      'Disallow: /?page=driver',
+      'Disallow: /?page=login',
+      'Disallow: /?page=register',
+      '',
+      `Sitemap: ${baseUrl}/sitemap.xml`,
+    ];
+    res.type('text/plain').send(lines.join('\n'));
+  });
+
+  app.get('/sitemap.xml', (req, res) => {
+    const baseUrl = resolveSeoBaseUrl(req);
+    const lastmod = new Date().toISOString().slice(0, 10);
+    const staticEntries = [
+      { loc: `${baseUrl}/`, changefreq: 'daily', priority: '1.0' },
+      { loc: `${baseUrl}/?page=find`, changefreq: 'hourly', priority: '0.95' },
+      { loc: `${baseUrl}/?page=offer`, changefreq: 'daily', priority: '0.9' },
+      { loc: `${baseUrl}/?page=how-it-works`, changefreq: 'weekly', priority: '0.85' },
+      { loc: `${baseUrl}/?page=safety`, changefreq: 'weekly', priority: '0.8' },
+      { loc: `${baseUrl}/?page=about`, changefreq: 'monthly', priority: '0.7' },
+      { loc: `${baseUrl}/?page=contact`, changefreq: 'monthly', priority: '0.6' },
+      { loc: `${baseUrl}/?page=terms`, changefreq: 'monthly', priority: '0.4' },
+      { loc: `${baseUrl}/?page=privacy`, changefreq: 'monthly', priority: '0.4' },
+      { loc: `${baseUrl}/?page=refund-policy`, changefreq: 'monthly', priority: '0.4' },
+    ];
+    const popularRoutes = [
+      ['Hyderabad', 'Bengaluru'],
+      ['Bengaluru', 'Hyderabad'],
+      ['Mumbai', 'Pune'],
+      ['Pune', 'Mumbai'],
+      ['Delhi', 'Jaipur'],
+      ['Jaipur', 'Delhi'],
+      ['Bengaluru', 'Chennai'],
+      ['Chennai', 'Bengaluru'],
+      ['Ahmedabad', 'Surat'],
+      ['Kolkata', 'Bhubaneswar'],
+      ['Hyderabad', 'Vijayawada'],
+      ['Delhi', 'Chandigarh'],
+    ];
+    const corridorEntries = popularRoutes.map(([fromCity, toCity]) => ({
+      loc: `${baseUrl}/?page=find&amp;from=${encodeURIComponent(fromCity)}&amp;to=${encodeURIComponent(toCity)}`,
+      changefreq: 'daily',
+      priority: '0.85',
+    }));
+
+    const urlTags = [...staticEntries, ...corridorEntries]
+      .map(
+        (u) =>
+          `  <url>\n    <loc>${u.loc}</loc>\n    <lastmod>${lastmod}</lastmod>\n    <changefreq>${u.changefreq}</changefreq>\n    <priority>${u.priority}</priority>\n  </url>`
+      )
+      .join('\n');
+
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urlTags}\n</urlset>`;
+    res.type('application/xml').send(xml);
+  });
+
   // Vite dev middleware or static dist serving (skipped in Vercel serverless mode)
   const includeFrontendMiddleware = options?.includeFrontendMiddleware !== false;
   if (includeFrontendMiddleware) {

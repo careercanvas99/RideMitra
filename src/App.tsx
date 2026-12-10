@@ -18,9 +18,22 @@ import {
 } from './pages/AuthFlowPages';
 import { UserDashboardPage } from './pages/UserDashboardPage';
 import { LiveTripSharePage } from './pages/LiveTripSharePage';
+import { applyPageSeo } from './lib/seo';
 import { AppPage } from './types/ridemitra';
 
 const PROTECTED_PAGES: AppPage[] = ['dashboard', 'passenger', 'driver', 'offer', 'admin'];
+const PUBLIC_URL_PAGES: AppPage[] = [
+  'home',
+  'find',
+  'offer',
+  'how-it-works',
+  'safety',
+  'about',
+  'contact',
+  'terms',
+  'privacy',
+  'refund-policy',
+];
 
 function AppShell({
   mapsEnabled,
@@ -61,33 +74,77 @@ function AppShell({
     else if (pageParam === 'forgot-password') startPage = 'forgot-password';
     else if (pageParam === 'register') startPage = 'register';
     else if (pageParam === 'login') startPage = 'login';
+    else if (pageParam === 'find') startPage = 'find';
+    else if (pageParam === 'how-it-works') startPage = 'how-it-works';
+    else if (pageParam === 'safety') startPage = 'safety';
+    else if (pageParam === 'about') startPage = 'about';
+    else if (pageParam === 'contact') startPage = 'contact';
+    else if (pageParam === 'terms') startPage = 'terms';
+    else if (pageParam === 'privacy') startPage = 'privacy';
+    else if (pageParam === 'refund-policy') startPage = 'refund-policy';
     else if (pageParam === 'dashboard') startPage = 'dashboard';
     else if (pageParam === 'passenger') startPage = 'passenger';
     else if (pageParam === 'driver') startPage = 'driver';
     else if (pageParam === 'offer') startPage = 'offer';
     else if (pageParam === 'admin') startPage = 'admin';
 
-    return { startPage, trackToken, cfOrderId };
+    return {
+      startPage,
+      trackToken,
+      cfOrderId,
+      initialSearch: {
+        from: params.get('from') || '',
+        to: params.get('to') || '',
+        date: params.get('date') || '',
+        seats: Math.max(1, Math.min(4, Number(params.get('seats') || 1) || 1)),
+      },
+    };
   });
 
   const [currentPage, setCurrentPage] = useState<AppPage>(initialUrlState.startPage);
   const [activeTrackToken, setActiveTrackToken] = useState<string>(initialUrlState.trackToken);
   const [adminRequestedTab, setAdminRequestedTab] = useState<AdminTab>('dashboard');
-  const [searchParams, setSearchParams] = useState({
-    from: '',
-    to: '',
-    date: '',
-    seats: 1,
-  });
+  const [searchParams, setSearchParams] = useState(initialUrlState.initialSearch);
 
   const isSuperAdmin = Array.isArray(roles) && roles.includes('super_admin');
   const hasAdminAccess = Boolean(adminUser) || (Boolean(profile) && isSuperAdmin);
   const verifiedReturnOrderRef = React.useRef<string>('');
 
   useEffect(() => {
+    applyPageSeo(currentPage, { from: searchParams.from, to: searchParams.to });
+  }, [currentPage, searchParams.from, searchParams.to]);
+
+  useEffect(() => {
+    const onPopState = () => {
+      const p = new URLSearchParams(window.location.search);
+      const nextPage = (p.get('page') || 'home') as AppPage;
+      const track = p.get('track') || '';
+      if (track) {
+        setActiveTrackToken(track);
+        setCurrentPage('live-trip');
+        return;
+      }
+      if (PUBLIC_URL_PAGES.includes(nextPage)) {
+        setCurrentPage(nextPage);
+        if (nextPage === 'find') {
+          setSearchParams({
+            from: p.get('from') || '',
+            to: p.get('to') || '',
+            date: p.get('date') || '',
+            seats: Math.max(1, Math.min(4, Number(p.get('seats') || 1) || 1)),
+          });
+        }
+      } else {
+        setCurrentPage('home');
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  useEffect(() => {
     if (loading) return;
     if (
-      window.location.search.includes('page=') ||
       window.location.search.includes('code=') ||
       window.location.search.includes('type=') ||
       window.location.search.includes('cf_order_id=')
@@ -172,13 +229,26 @@ function AppShell({
     if (page !== 'live-trip' && window.location.search.includes('track=')) {
       window.history.replaceState({}, '', window.location.pathname);
     }
+    if (PUBLIC_URL_PAGES.includes(page)) {
+      const nextUrl = page === 'home' ? '/' : `/?page=${encodeURIComponent(page)}`;
+      if (`${window.location.pathname}${window.location.search}` !== nextUrl) {
+        window.history.pushState({}, '', nextUrl);
+      }
+    }
     setCurrentPage(page);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   const handleHeroSearch = (params: { from: string; to: string; date: string; seats: number }) => {
     setSearchParams(params);
-    navigate('find');
+    const qs = new URLSearchParams({ page: 'find' });
+    if (params.from.trim()) qs.set('from', params.from.trim());
+    if (params.to.trim()) qs.set('to', params.to.trim());
+    if (params.date) qs.set('date', params.date);
+    if (params.seats > 1) qs.set('seats', String(params.seats));
+    window.history.pushState({}, '', `/?${qs.toString()}`);
+    setCurrentPage('find');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   return (

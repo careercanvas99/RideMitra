@@ -77,16 +77,16 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
         <div className="max-w-7xl mx-auto px-4 sm:px-6 py-12 lg:py-16 grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
           <div className="lg:col-span-7 flex flex-col justify-center space-y-6">
             <p className="text-xs font-semibold tracking-wide text-[#FFB703]">
-              Pan-India Shared Mobility · Access From Anywhere Across India
+              Pan-India Carpooling · Verified Drivers &amp; Co-Travellers
             </p>
             <h1
               className="text-3xl sm:text-5xl font-extrabold tracking-tight leading-tight text-white"
               style={{ textWrap: 'balance' }}
             >
-              Your Next Journey Starts With a Shared Ride.
+              India&apos;s Trusted Intercity Carpooling &amp; Shared Ride Platform.
             </h1>
             <p className="text-base sm:text-lg text-slate-200 max-w-xl leading-relaxed">
-              Find people travelling your way across all Indian states and cities. Share the journey. Save money.
+              Share empty car seats across Hyderabad, Bengaluru, Mumbai, Pune, Delhi &amp; all Indian highways. Split fuel and toll costs transparently in INR.
             </p>
 
             {/* Primary Search Form */}
@@ -353,6 +353,83 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
             >
               Safety Standards
             </button>
+          </div>
+        </div>
+      </section>
+
+      {/* Carpooling FAQ & Popular City Routes (Aligned with FAQPage Schema.org) */}
+      <section className="max-w-7xl mx-auto px-4 sm:px-6 space-y-8" aria-labelledby="carpool-faq-heading">
+        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+          <div>
+            <h2 id="carpool-faq-heading" className="text-2xl sm:text-3xl font-bold text-[#14213D] tracking-tight">
+              Carpooling in India — Frequently Asked Questions
+            </h2>
+            <p className="text-sm text-slate-600 mt-1">
+              Everything passengers and car owners need to know about safe intercity and daily ride sharing.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('how-it-works')}
+            className="text-sm font-semibold text-[#20A66A] hover:text-[#14213D] flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+          >
+            <span>See how RideMitra works</span>
+            <ArrowRight className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          {[
+            {
+              q: 'How does carpooling on RideMitra work?',
+              a: 'Search your starting city and destination across India, pick a verified driver with open seats, and reserve your seat with zero upfront payment. Driver contact unlocks on acceptance, and fare payment opens after trip completion.',
+            },
+            {
+              q: 'Are RideMitra carpooling drivers and vehicles verified?',
+              a: 'Yes. Every driver completes email verification and submits driving licence and vehicle RC registration details before receiving verified badges, plus live GPS trip sharing and 112 SOS support.',
+            },
+            {
+              q: 'Which Indian routes and cities are supported for carpooling?',
+              a: 'RideMitra supports intercity highway corridors and daily commutes across all 28 Indian states and 8 union territories, including Hyderabad–Bengaluru, Mumbai–Pune, Delhi–Jaipur, Bengaluru–Chennai, Ahmedabad–Surat, and Kolkata–Bhubaneswar.',
+            },
+            {
+              q: 'When do passengers pay for a shared ride on RideMitra?',
+              a: 'Passengers reserve seats with ₹0 upfront charge and pay the transparent INR fare online via UPI, cards, netbanking, or wallets only after the driver completes the trip.',
+            },
+            {
+              q: 'How can car owners offer empty seats and split fuel costs?',
+              a: 'Car owners can sign in, register their vehicle and driving licence in minutes, publish one-time or recurring carpooling rides with stopovers, and receive direct bank or UPI payouts for completed trips.',
+            },
+          ].map((item) => (
+            <article key={item.q} className="bg-white rounded-2xl border border-slate-200 p-5 space-y-2">
+              <h3 className="text-sm sm:text-base font-bold text-[#14213D]">{item.q}</h3>
+              <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">{item.a}</p>
+            </article>
+          ))}
+        </div>
+
+        <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3">
+          <h3 className="text-sm font-bold text-[#14213D]">
+            Direct Carpooling Search by Indian City Corridor
+          </h3>
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+            {[
+              ['Hyderabad', 'Bengaluru'],
+              ['Mumbai', 'Pune'],
+              ['Delhi', 'Jaipur'],
+              ['Bengaluru', 'Chennai'],
+              ['Ahmedabad', 'Surat'],
+              ['Kolkata', 'Bhubaneswar'],
+            ].map(([origCity, destCity]) => (
+              <button
+                key={`${origCity}-${destCity}`}
+                type="button"
+                onClick={() => onSearch({ from: origCity, to: destCity, date: '', seats: 1 })}
+                className="px-3 py-2 rounded-xl border border-slate-200 hover:border-[#20A66A] hover:bg-emerald-50/40 text-left text-xs font-semibold text-[#14213D] transition-colors cursor-pointer"
+              >
+                {origCity} → {destCity}
+              </button>
+            ))}
           </div>
         </div>
       </section>
