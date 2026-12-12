@@ -1722,17 +1722,32 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
                             {formatINR(p.netPayoutPaise)}
                           </td>
                           <td className="py-2.5 pr-4 font-semibold">
-                            <span
+                            <div
                               className={
                                 p.payoutStatus === 'released'
-                                  ? 'text-[#20A66A]'
+                                  ? p.gatewayProvider === 'cashfree_payouts' && Boolean(p.gatewayTransferId)
+                                    ? 'text-[#20A66A]'
+                                    : p.failureReason
+                                    ? 'text-red-700'
+                                    : 'text-amber-700'
                                   : p.payoutStatus === 'bank_details_required'
                                   ? 'text-red-700'
                                   : 'text-amber-700'
                               }
                             >
-                              {formatPayoutStatusLabel(p.payoutStatus)}
-                            </span>
+                              {p.payoutStatus === 'released'
+                                ? p.gatewayProvider === 'cashfree_payouts' && Boolean(p.gatewayTransferId)
+                                  ? 'Sent Live to Bank/UPI'
+                                  : p.failureReason
+                                  ? 'Gateway Error (Pending Retry)'
+                                  : 'Released (Ledger)'
+                                : formatPayoutStatusLabel(p.payoutStatus)}
+                            </div>
+                            {p.failureReason && (
+                              <div className="text-[11px] font-normal text-red-700 max-w-[200px] break-words">
+                                {p.failureReason}
+                              </div>
+                            )}
                           </td>
                           <td className="py-2.5 pr-4 text-slate-500 tabular-nums">
                             {p.settledAt
@@ -1748,7 +1763,10 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
                               : '—'}
                           </td>
                           <td className="py-2.5 font-mono text-[11px] text-slate-600">
-                            {p.upiOrBankRef || p.bankAccountMasked || '—'}
+                            <div>{p.upiOrBankRef || p.bankAccountMasked || '—'}</div>
+                            {p.gatewayTransferId && (
+                              <div className="text-[10px] text-slate-400">CF #{p.gatewayTransferId}</div>
+                            )}
                           </td>
                         </tr>
                       ))}

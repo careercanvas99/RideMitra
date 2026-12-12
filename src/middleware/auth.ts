@@ -194,9 +194,21 @@ function inferAdminPermissionFromPath(pathStr: string): string {
   const p = pathStr.toLowerCase();
   if (p.startsWith('/api/admin/overview')) return 'dashboard';
   if (p.startsWith('/api/admin/team-roles') || p.startsWith('/api/admin/team-members')) return 'team_roles';
-  if (p.startsWith('/api/admin/payment-settings') || p.startsWith('/api/admin/gateway-config')) return 'upi_settings';
+  if (
+    p.startsWith('/api/admin/payment-settings') ||
+    p.startsWith('/api/admin/gateway-config') ||
+    p.startsWith('/api/admin/payout-gateway-config')
+  ) {
+    return 'upi_settings';
+  }
   if (p.startsWith('/api/admin/settlements') || p.startsWith('/api/admin/refunds')) return 'payment_verification';
-  if (p.startsWith('/api/admin/commission') || p.startsWith('/api/admin/driver-payouts')) return 'commissions';
+  if (
+    p.startsWith('/api/admin/commission') ||
+    p.startsWith('/api/admin/driver-payouts') ||
+    p.startsWith('/api/admin/cashfree-settlements')
+  ) {
+    return 'commissions';
+  }
   if (p.startsWith('/api/admin/drivers') && p.includes('/ledger')) return 'commissions';
   if (
     p.startsWith('/api/admin/drivers') ||

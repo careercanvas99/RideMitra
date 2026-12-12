@@ -259,14 +259,36 @@ export interface DriverPayoutItem {
   bankAccountMasked: string;
   bankIfscCode: string;
   upiOrBankRef: string;
+  gatewayProvider?: string;
+  gatewayTransferId?: string;
+  gatewayTransferStatus?: string;
   failureReason: string;
   settledAt?: string | null;
   eodProcessedAt?: string | null;
   createdAt: string;
   driverName?: string;
+  driverUpiId?: string;
   originCity?: string;
   destinationCity?: string;
   routeLabel?: string;
+}
+
+export interface CashfreeSettlementItem {
+  paymentId: string;
+  bookingId: string;
+  orderId: string;
+  amountPaise: number;
+  paymentStatus: string;
+  createdAt: string;
+  ok: boolean;
+  settlementAmount?: number;
+  settlementCurrency?: string;
+  cfSettlementId?: string | null;
+  transferId?: string | null;
+  transferTime?: string | null;
+  transferUtr?: string | null;
+  paymentTime?: string | null;
+  error?: string;
 }
 
 export interface AdminCommissionPayoutItem {
@@ -279,11 +301,30 @@ export interface AdminCommissionPayoutItem {
   bankIfsc: string;
   upiId: string;
   transferReference: string;
+  gatewayProvider?: string;
+  gatewayTransferId?: string;
+  gatewayTransferStatus?: string;
   status: string;
   notes: string;
   initiatedByEmail: string;
   settledAt: string;
   createdAt: string;
+}
+
+export interface PayoutGatewayConfigMeta {
+  provider: 'cashfree_payouts';
+  configured: boolean;
+  pgDirectConfigured?: boolean;
+  payoutsMode?: 'payouts_v2' | 'pg_direct' | 'none';
+  environment: 'production' | 'sandbox';
+  apiVersion: string;
+  clientIdMasked: string;
+  secretKeyMasked: string;
+  isActive: boolean;
+  source: 'database' | 'env' | 'none';
+  serverOutboundIp?: string;
+  matchesPgKeys?: boolean;
+  statusHint?: string;
 }
 
 export interface AdminCommissionPayoutSummary {

@@ -40,7 +40,9 @@ import {
   AdminCommissionPayoutItem,
   AdminCommissionPayoutSummary,
   AppPage,
+  CashfreeSettlementItem,
   DriverPayoutItem,
+  PayoutGatewayConfigMeta,
   RefundItem,
   SosAlertItem,
   TripwisePaymentsResponse,
@@ -211,8 +213,14 @@ export function AdminDashboard({
   const [adminPayoutIfsc, setAdminPayoutIfsc] = useState('');
   const [adminPayoutUpiId, setAdminPayoutUpiId] = useState('');
   const [adminPayoutNotes, setAdminPayoutNotes] = useState('');
+  const [adminPayoutCustomRef, setAdminPayoutCustomRef] = useState('');
   const [adminPayoutSaveDefault, setAdminPayoutSaveDefault] = useState(true);
   const [sendingAdminPayout, setSendingAdminPayout] = useState(false);
+  const [cfSettlements, setCfSettlements] = useState<CashfreeSettlementItem[]>([]);
+  const [loadingCfSettlements, setLoadingCfSettlements] = useState(false);
+  const [editingPayoutRefId, setEditingPayoutRefId] = useState<string | null>(null);
+  const [payoutRefDraft, setPayoutRefDraft] = useState('');
+  const [savingPayoutRefId, setSavingPayoutRefId] = useState<string | null>(null);
   const [gatewayConfig, setGatewayConfig] = useState<{
     provider: string;
     displayName?: string;
@@ -224,6 +232,15 @@ export function AdminDashboard({
     isActive: boolean;
     source: string;
   } | null>(null);
+  const [payoutGatewayConfig, setPayoutGatewayConfig] = useState<PayoutGatewayConfigMeta | null>(null);
+  const [payoutClientIdInput, setPayoutClientIdInput] = useState('');
+  const [payoutSecretKeyInput, setPayoutSecretKeyInput] = useState('');
+  const [payoutEnvInput, setPayoutEnvInput] = useState<'production' | 'sandbox'>('production');
+  const [savingPayoutGateway, setSavingPayoutGateway] = useState(false);
+  const [testingPayoutGateway, setTestingPayoutGateway] = useState(false);
+  const [payoutTestResult, setPayoutTestResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const [adminPayoutError, setAdminPayoutError] = useState('');
+  const [driverPayoutError, setDriverPayoutError] = useState('');
   const [gatewayDisplayName, setGatewayDisplayName] = useState('Online Payment');
   const [savingGatewayName, setSavingGatewayName] = useState(false);
   const gwName = gatewayConfig?.displayName || systemStatus.paymentGatewayName || 'Online Payment';
@@ -409,7 +426,7 @@ export function AdminDashboard({
       const safeFetch = (allowed: boolean, url: string) =>
         allowed ? authFetch(url) : Promise.resolve(null);
 
-      const [ovRes, cmRes, twRes, paySetRes, uRes, rRes, bRes, cRes, revRes, tRes, aRes, emRes, txRes, gwRes, docVerRes, sosRes, refRes, admPayRes] =
+      const [ovRes, cmRes, twRes, paySetRes, uRes, rRes, bRes, cRes, revRes, tRes, aRes, emRes, txRes, gwRes, payoutGwRes, docVerRes, sosRes, refRes, admPayRes, cfSettleRes] =
         await Promise.all([
           safeFetch(hasPerm('dashboard'), `/api/admin/overview?scope=${scope}`),
           safeFetch(
@@ -428,10 +445,12 @@ export function AdminDashboard({
           safeFetch(hasPerm('notifications') || hasPerm('settings'), '/api/admin/email-status'),
           safeFetch(hasPerm('commissions') || hasPerm('reports'), '/api/admin/transactions'),
           safeFetch(hasPerm('upi_settings') || hasPerm('settings'), '/api/admin/gateway-config'),
+          safeFetch(hasPerm('upi_settings') || hasPerm('commissions') || hasPerm('settings'), '/api/admin/payout-gateway-config'),
           safeFetch(hasPerm('drivers'), '/api/admin/verifications'),
           safeFetch(hasPerm('tickets'), '/api/admin/sos'),
           safeFetch(hasPerm('payment_verification') || hasPerm('commissions'), '/api/admin/refunds'),
           safeFetch(hasPerm('commissions') || hasPerm('upi_settings'), '/api/admin/commission-payouts'),
+          safeFetch(hasPerm('commissions') || hasPerm('upi_settings'), '/api/admin/cashfree-settlements'),
         ]);
 
       if (ovRes?.ok) setOverview(await ovRes.json());
@@ -469,6 +488,9 @@ export function AdminDashboard({
         const apJson = await admPayRes.json();
         setAdminCommPayouts(Array.isArray(apJson.payouts) ? apJson.payouts : []);
         setAdminCommSummary(apJson.summary || null);
+        if (apJson.payoutGateway) {
+          setPayoutGatewayConfig((prev) => prev || apJson.payoutGateway);
+        }
         if (apJson.defaultDestination) {
           setAdminPayoutHolder((prev) => prev || apJson.defaultDestination.beneficiaryName || '');
           setAdminPayoutBankName((prev) => prev || apJson.defaultDestination.bankName || '');
@@ -489,6 +511,13 @@ export function AdminDashboard({
           setGatewayDisplayName(gwJson.config.displayName);
         }
       }
+      if (payoutGwRes?.ok) {
+        const pgwJson = await payoutGwRes.json();
+        if (pgwJson.config) {
+          setPayoutGatewayConfig(pgwJson.config);
+          setPayoutEnvInput(pgwJson.config.environment === 'sandbox' ? 'sandbox' : 'production');
+        }
+      }
       if (docVerRes?.ok) {
         setDocVerifications((await docVerRes.json()).documents || []);
       }
@@ -497,6 +526,10 @@ export function AdminDashboard({
       }
       if (refRes?.ok) {
         setRefundList((await refRes.json()).refunds || []);
+      }
+      if (cfSettleRes?.ok) {
+        const csJson = await cfSettleRes.json();
+        setCfSettlements(Array.isArray(csJson.settlements) ? csJson.settlements : []);
       }
     } catch (err) {
       console.error('Admin load error:', err);
@@ -778,21 +811,203 @@ export function AdminDashboard({
     showToast('Excel-ready CSV report downloaded.', 'success');
   };
 
-  const handleReleaseDriverPayout = async (payoutId: string) => {
-    setReleasingPayoutId(payoutId);
+  const handleRefreshCashfreeSettlements = async () => {
+    setLoadingCfSettlements(true);
     try {
-      const res = await authFetch(`/api/admin/driver-payouts/${payoutId}/release`, {
-        method: 'POST',
+      const res = await authFetch('/api/admin/cashfree-settlements');
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(d.error || 'Could not fetch live Cashfree PG settlements.', 'error');
+        return;
+      }
+      setCfSettlements(Array.isArray(d.settlements) ? d.settlements : []);
+      showToast('Synced live Cashfree PG settlement statuses.', 'success');
+    } catch {
+      showToast('Network error fetching Cashfree settlements.', 'error');
+    } finally {
+      setLoadingCfSettlements(false);
+    }
+  };
+
+  const handleSaveDriverPayoutRef = async (
+    payoutId: string,
+    payoutMethod: 'bank_transfer' | 'upi'
+  ) => {
+    const cleanRef = payoutRefDraft.trim();
+    if (cleanRef.length < 3) {
+      showToast('Please enter a valid Bank NEFT UTR or UPI Transaction Reference (min 3 characters).', 'error');
+      return;
+    }
+    setSavingPayoutRefId(payoutId);
+    try {
+      const res = await authFetch(`/api/admin/driver-payouts/${payoutId}/reference`, {
+        method: 'PATCH',
+        body: JSON.stringify({ upiOrBankRef: cleanRef, payoutMethod }),
       });
       const d = await res.json().catch(() => ({}));
       if (!res.ok) {
-        showToast(d.error || 'Unable to release payout to bank account.', 'error');
+        showToast(d.error || 'Failed to save UTR reference.', 'error');
         return;
       }
-      showToast('Driver bank payout released successfully.', 'success');
+      setEditingPayoutRefId(null);
+      setPayoutRefDraft('');
+      showToast('Driver Bank/UPI UTR reference saved.', 'success');
       await loadAll();
     } catch {
-      showToast('Network error releasing driver payout.', 'error');
+      showToast('Network error saving UTR reference.', 'error');
+    } finally {
+      setSavingPayoutRefId(null);
+    }
+  };
+
+  const handleSavePayoutGateway = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingPayoutGateway(true);
+    setPayoutTestResult(null);
+    try {
+      const res = await authFetch('/api/admin/payout-gateway-config', {
+        method: 'PUT',
+        body: JSON.stringify({
+          clientId: payoutClientIdInput.trim(),
+          secretKey: payoutSecretKeyInput.trim(),
+          environment: payoutEnvInput,
+          isActive: true,
+        }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const msg = d.error || 'Could not verify/save Cashfree credentials.';
+        setPayoutTestResult({ ok: false, message: msg });
+        showToast(msg, 'error');
+        return;
+      }
+      setPayoutClientIdInput('');
+      setPayoutSecretKeyInput('');
+      if (d.config) {
+        setPayoutGatewayConfig((prev) => ({
+          ...(prev || {}),
+          ...d.config,
+          serverOutboundIp: d.config.serverOutboundIp || prev?.serverOutboundIp || '',
+        }));
+      }
+      const mode = d.verification?.mode;
+      const ipOk = d.verification?.ipWhitelisted !== false;
+      const msg =
+        mode === 'pg_direct'
+          ? 'Cashfree App ID & Secret Key verified & saved in PG Direct Settlement Mode.'
+          : ipOk
+          ? 'Cashfree Payouts V2 credentials verified & saved. Automated Bank & UPI transfers are live.'
+          : d.verification?.message ||
+            'Cashfree Payouts V2 keys saved; whitelist your Server Outbound IP in Cashfree Dashboard.';
+      setPayoutTestResult({ ok: true, message: msg });
+      showToast(msg, 'success');
+      await loadAll();
+    } catch {
+      const msg = 'Network error saving Cashfree credentials.';
+      setPayoutTestResult({ ok: false, message: msg });
+      showToast(msg, 'error');
+    } finally {
+      setSavingPayoutGateway(false);
+    }
+  };
+
+  const handleTestPayoutGateway = async () => {
+    setTestingPayoutGateway(true);
+    setPayoutTestResult(null);
+    try {
+      const res = await authFetch('/api/admin/payout-gateway-config/test', {
+        method: 'POST',
+        body: JSON.stringify({
+          clientId: payoutClientIdInput.trim() || undefined,
+          secretKey: payoutSecretKeyInput.trim() || undefined,
+          environment: payoutEnvInput,
+        }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (d.config) {
+        setPayoutGatewayConfig((prev) => ({
+          ...(prev || {}),
+          ...d.config,
+          serverOutboundIp: d.config.serverOutboundIp || prev?.serverOutboundIp || '',
+        }));
+      }
+      if (!res.ok) {
+        const msg = d.error || 'Cashfree connection test failed.';
+        setPayoutTestResult({ ok: false, message: msg });
+        showToast(msg, 'error');
+        return;
+      }
+      const msg = d.message || 'Cashfree credentials verified.';
+      setPayoutTestResult({ ok: true, message: msg });
+      showToast(msg, 'success');
+    } catch {
+      const msg = 'Network error testing Cashfree connection.';
+      setPayoutTestResult({ ok: false, message: msg });
+      showToast(msg, 'error');
+    } finally {
+      setTestingPayoutGateway(false);
+    }
+  };
+
+  const handleClearPayoutGateway = async () => {
+    setTestingPayoutGateway(true);
+    setPayoutTestResult(null);
+    try {
+      const res = await authFetch('/api/admin/payout-gateway-config', {
+        method: 'DELETE',
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(d.error || 'Could not clear Payouts configuration.', 'error');
+        return;
+      }
+      if (d.config) {
+        setPayoutGatewayConfig((prev) => ({
+          ...(prev || {}),
+          ...d.config,
+          serverOutboundIp: prev?.serverOutboundIp || '',
+        }));
+      }
+      setPayoutClientIdInput('');
+      setPayoutSecretKeyInput('');
+      showToast('Cleared Payouts V2 keys. PG Direct Settlement Mode remains active.', 'info');
+      await loadAll();
+    } catch {
+      showToast('Network error clearing Payouts configuration.', 'error');
+    } finally {
+      setTestingPayoutGateway(false);
+    }
+  };
+
+  const handleReleaseDriverPayout = async (payoutId: string, retryLiveGateway = false) => {
+    setReleasingPayoutId(payoutId);
+    setDriverPayoutError('');
+    try {
+      const res = await authFetch(`/api/admin/driver-payouts/${payoutId}/release`, {
+        method: 'POST',
+        body: JSON.stringify({ retryLiveGateway }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const errMsg = d.error || 'Unable to release payout to driver bank/UPI.';
+        setDriverPayoutError(errMsg);
+        showToast(errMsg, 'error');
+        await loadAll();
+        return;
+      }
+      if (d.gatewayProvider === 'cashfree_payouts') {
+        showToast('Live Cashfree Payouts transfer initiated to driver Bank/UPI!', 'success');
+      } else {
+        showToast(
+          'Driver payout settled immediately. Use Pay UPI or Record Bank UTR if transferring directly from merchant bank.',
+          'success'
+        );
+      }
+      await loadAll();
+    } catch {
+      const msg = 'Network error releasing driver payout.';
+      setDriverPayoutError(msg);
+      showToast(msg, 'error');
     } finally {
       setReleasingPayoutId(null);
     }
@@ -800,28 +1015,47 @@ export function AdminDashboard({
 
   const handleRunEodSweep = async () => {
     setRunningEod(true);
+    setDriverPayoutError('');
     try {
       const res = await authFetch('/api/admin/driver-payouts/run-eod', {
         method: 'POST',
       });
       const d = await res.json().catch(() => ({}));
       if (!res.ok) {
-        showToast(d.error || 'EOD sweep failed.', 'error');
+        const msg = d.error || 'EOD sweep failed.';
+        setDriverPayoutError(msg);
+        showToast(msg, 'error');
         return;
       }
       const released = d.summary?.released ?? 0;
       const neftCount = d.summary?.neftCount ?? 0;
       const upiCount = d.summary?.upiCount ?? 0;
       const totalPaise = d.summary?.totalReleasedPaise ?? 0;
-      showToast(
-        released > 0
-          ? `Immediate Sweep complete: ${released} payout(s) (${formatINR(totalPaise)}) sent via ${neftCount} NEFT & ${upiCount} UPI — 0 pending.`
-          : 'All driver payouts are already released — 0 pending or in-progress.',
-        'success'
-      );
+      const failedCount = d.summary?.failedCount ?? 0;
+      const errors: string[] = Array.isArray(d.summary?.errors) ? d.summary.errors : [];
+      const liveConfigured = Boolean(d.summary?.livePayoutGatewayConfigured);
+
+      if (failedCount > 0) {
+        setDriverPayoutError(errors[0] || `${failedCount} payout transfer(s) could not be completed.`);
+      }
+
+      if (failedCount > 0 && released === 0) {
+        showToast(errors[0] || `${failedCount} payout transfer(s) failed.`, 'error');
+      } else if (released > 0) {
+        showToast(
+          liveConfigured
+            ? `Cashfree Live Sweep: ${released} payout(s) (${formatINR(totalPaise)}) sent to banks/UPI (${neftCount} NEFT, ${upiCount} UPI)${failedCount > 0 ? ` · ${failedCount} failed` : ''}.`
+            : `EOD Sweep Complete: ${released} payout(s) (${formatINR(totalPaise)}) settled immediately (${neftCount} NEFT, ${upiCount} UPI).`,
+          'success'
+        );
+      } else {
+        showToast('All driver payouts are already settled — 0 pending.', 'success');
+      }
       await loadAll();
     } catch {
-      showToast('Network error running End-of-Day sweep.', 'error');
+      const msg = 'Network error running End-of-Day sweep.';
+      setDriverPayoutError(msg);
+      showToast(msg, 'error');
     } finally {
       setRunningEod(false);
     }
@@ -829,9 +1063,12 @@ export function AdminDashboard({
 
   const handleSendAdminCommissionPayout = async (e: React.FormEvent) => {
     e.preventDefault();
+    setAdminPayoutError('');
     const amountNum = Number(adminPayoutAmountInr);
     if (!Number.isFinite(amountNum) || amountNum < 1) {
-      showToast('Please enter a commission payout amount of at least ₹1.00.', 'error');
+      const msg = 'Please enter a commission payout amount of at least ₹1.00.';
+      setAdminPayoutError(msg);
+      showToast(msg, 'error');
       return;
     }
     setSendingAdminPayout(true);
@@ -847,26 +1084,35 @@ export function AdminDashboard({
           bankIfsc: adminPayoutIfsc.trim().toUpperCase(),
           upiId: adminPayoutUpiId.trim(),
           notes: adminPayoutNotes.trim(),
+          manualReference: adminPayoutCustomRef.trim() || undefined,
           saveAsDefault: adminPayoutSaveDefault,
         }),
       });
       const d = await res.json().catch(() => ({}));
       if (!res.ok) {
-        showToast(d.error || 'Failed to send admin commission payout.', 'error');
+        const msg = d.error || 'Failed to send admin commission payout.';
+        setAdminPayoutError(msg);
+        showToast(msg, 'error');
         return;
       }
       setAdminCommPayouts(Array.isArray(d.payouts) ? d.payouts : []);
       setAdminCommSummary(d.summary || null);
       setAdminPayoutNotes('');
+      setAdminPayoutCustomRef('');
       const nextAvail = d.summary?.availableToTransferPaise ?? 0;
       setAdminPayoutAmountInr(nextAvail > 0 ? (nextAvail / 100).toFixed(2) : '');
+      const isLiveGateway = d.payout?.gatewayProvider === 'cashfree_payouts' && Boolean(d.payout?.gatewayTransferId);
       showToast(
-        `₹${amountNum.toFixed(2)} commission sent immediately via ${adminPayoutMethod.toUpperCase()} (${d.payout?.transferReference || 'Released'}) — 0 pending.`,
+        isLiveGateway
+          ? `₹${amountNum.toFixed(2)} transferred live via Cashfree Payouts ${adminPayoutMethod.toUpperCase()} (${d.payout?.transferReference || 'Sent'}).`
+          : `₹${amountNum.toFixed(2)} commission settled via ${adminPayoutMethod.toUpperCase()} (${d.payout?.transferReference}).`,
         'success'
       );
       await loadAll();
     } catch {
-      showToast('Network error sending admin commission payout.', 'error');
+      const msg = 'Network error sending admin commission payout.';
+      setAdminPayoutError(msg);
+      showToast(msg, 'error');
     } finally {
       setSendingAdminPayout(false);
     }
@@ -2261,6 +2507,155 @@ export function AdminDashboard({
               </div>
             )}
 
+            {/* Cashfree Settlement Mode Banner */}
+            <div
+              className={`rounded-2xl border p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                payoutGatewayConfig?.payoutsMode === 'payouts_v2' ||
+                payoutGatewayConfig?.payoutsMode === 'pg_direct' ||
+                payoutGatewayConfig?.configured
+                  ? 'bg-emerald-50 border-emerald-200'
+                  : 'bg-amber-50 border-amber-300'
+              }`}
+            >
+              <div className="flex items-start gap-3">
+                {payoutGatewayConfig?.payoutsMode === 'payouts_v2' ||
+                payoutGatewayConfig?.payoutsMode === 'pg_direct' ||
+                payoutGatewayConfig?.configured ? (
+                  <CheckCircle2 className="w-5 h-5 text-[#20A66A] shrink-0 mt-0.5" />
+                ) : (
+                  <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+                )}
+                <div className="space-y-0.5">
+                  <div
+                    className={`text-xs font-extrabold ${
+                      payoutGatewayConfig?.payoutsMode === 'payouts_v2' ||
+                      payoutGatewayConfig?.payoutsMode === 'pg_direct' ||
+                      payoutGatewayConfig?.configured
+                        ? 'text-[#0B7A53]'
+                        : 'text-amber-950'
+                    }`}
+                  >
+                    {payoutGatewayConfig?.payoutsMode === 'payouts_v2' || payoutGatewayConfig?.configured
+                      ? `Cashfree Payouts V2 Auto-Transfer Live (${payoutGatewayConfig.environment.toUpperCase()} · ${payoutGatewayConfig.clientIdMasked})`
+                      : payoutGatewayConfig?.payoutsMode === 'pg_direct'
+                      ? `Cashfree App ID & Secret Key Active (${payoutGatewayConfig.environment.toUpperCase()} · ${payoutGatewayConfig.clientIdMasked}) — PG Direct Settlement Mode`
+                      : 'Cashfree Credentials Needed'}
+                  </div>
+                  <p
+                    className={`text-xs ${
+                      payoutGatewayConfig?.payoutsMode === 'payouts_v2' ||
+                      payoutGatewayConfig?.payoutsMode === 'pg_direct' ||
+                      payoutGatewayConfig?.configured
+                        ? 'text-emerald-900'
+                        : 'text-amber-900'
+                    }`}
+                  >
+                    {payoutGatewayConfig?.payoutsMode === 'payouts_v2' || payoutGatewayConfig?.configured
+                      ? 'Driver NEFT/UPI payouts and Admin Commission transfers execute directly through Cashfree Payouts V2.'
+                      : payoutGatewayConfig?.payoutsMode === 'pg_direct'
+                      ? 'Passenger fares settle from Cashfree PG directly to your merchant bank account. Use Live Cashfree Settlements below, 1-click Pay UPI links, or Bank NEFT UTR tracking for driver and commission settlements.'
+                      : 'Save your Cashfree App ID & Secret Key under Platform UPI & QR to enable live settlement tracking and payouts.'}
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={testingPayoutGateway}
+                  onClick={handleTestPayoutGateway}
+                  className="px-3 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-[#14213D] text-xs font-bold cursor-pointer disabled:opacity-60"
+                >
+                  {testingPayoutGateway ? 'Testing...' : 'Test Connection'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('upi-settings')}
+                  className="px-3.5 py-2 rounded-xl bg-white border border-emerald-300 text-[#0B7A53] hover:bg-emerald-100 text-xs font-bold cursor-pointer"
+                >
+                  Cashfree Keys Settings
+                </button>
+              </div>
+            </div>
+
+            {/* Live Cashfree PG Settlements Sync */}
+            <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-bold text-[#14213D]">
+                    Live Cashfree PG Order Settlements ({cfSettlements.length})
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Real-time settlement schedule, amount, and bank UTR pulled directly from Cashfree PG using your App ID &amp; Secret Key.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={loadingCfSettlements}
+                  onClick={handleRefreshCashfreeSettlements}
+                  className="px-3.5 py-2 rounded-xl border border-slate-200 bg-[#F8FAFC] hover:bg-slate-100 text-[#14213D] text-xs font-bold cursor-pointer disabled:opacity-60"
+                >
+                  {loadingCfSettlements ? 'Syncing Cashfree...' : 'Sync Cashfree Settlements'}
+                </button>
+              </div>
+              {cfSettlements.length === 0 ? (
+                <p className="text-xs text-slate-500">
+                  No live Cashfree PG orders found yet. Once passengers pay via Cashfree, live bank settlement schedules appear here.
+                </p>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs text-left">
+                    <thead>
+                      <tr className="border-b border-slate-200 text-slate-500">
+                        <th className="py-2 pr-4">Cashfree Order ID</th>
+                        <th className="py-2 pr-4 text-right">Collected</th>
+                        <th className="py-2 pr-4 text-right">PG Settlement</th>
+                        <th className="py-2 pr-4">Scheduled / Settled Time</th>
+                        <th className="py-2 pr-4">Settlement UTR / ID</th>
+                        <th className="py-2">PG Status</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {cfSettlements.map((cs) => (
+                        <tr key={cs.paymentId}>
+                          <td className="py-2.5 pr-4 font-mono font-semibold text-[#14213D]">
+                            {cs.orderId}
+                          </td>
+                          <td className="py-2.5 pr-4 text-right font-mono tabular-nums">
+                            {formatINR(cs.amountPaise)}
+                          </td>
+                          <td className="py-2.5 pr-4 text-right font-mono tabular-nums font-bold text-[#20A66A]">
+                            {cs.ok && typeof cs.settlementAmount === 'number'
+                              ? `₹${cs.settlementAmount.toFixed(2)}`
+                              : '—'}
+                          </td>
+                          <td className="py-2.5 pr-4 text-slate-600 tabular-nums">
+                            {cs.transferTime
+                              ? new Date(cs.transferTime).toLocaleString('en-IN', {
+                                  dateStyle: 'medium',
+                                  timeStyle: 'short',
+                                })
+                              : 'Pending bank cycle'}
+                          </td>
+                          <td className="py-2.5 pr-4 font-mono text-[11px] text-slate-600">
+                            {cs.transferUtr || cs.cfSettlementId || 'Awaiting bank UTR'}
+                          </td>
+                          <td className="py-2.5">
+                            {cs.ok ? (
+                              <span className="font-semibold text-[#0B7A53]">
+                                {cs.transferUtr ? 'Settled to Merchant Bank' : 'Scheduled by Cashfree PG'}
+                              </span>
+                            ) : (
+                              <span className="text-slate-500">{cs.error || cs.paymentStatus}</span>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+
             {/* Admin Commission Immediate Payout to Bank Account (NEFT) or UPI ID */}
             <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-5">
               <div className="flex flex-wrap items-start justify-between gap-3">
@@ -2415,7 +2810,19 @@ export function AdminDashboard({
                     </div>
                   )}
 
-                  <div className={adminPayoutMethod === 'neft' ? 'lg:col-span-2' : 'lg:col-span-1'}>
+                  <div className={adminPayoutMethod === 'neft' ? 'lg:col-span-1' : 'lg:col-span-1'}>
+                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                      Bank NEFT UTR / UPI Ref (Optional)
+                    </label>
+                    <input
+                      type="text"
+                      value={adminPayoutCustomRef}
+                      onChange={(e) => setAdminPayoutCustomRef(e.target.value)}
+                      placeholder="Paste bank UTR / UPI txn ref"
+                      className="w-full h-10 px-3 rounded-xl border border-slate-200 font-mono text-xs"
+                    />
+                  </div>
+                  <div className={adminPayoutMethod === 'neft' ? 'lg:col-span-1' : 'lg:col-span-1'}>
                     <label className="block text-[11px] font-semibold text-slate-600 mb-1">
                       Transfer Note (Optional)
                     </label>
@@ -2429,6 +2836,13 @@ export function AdminDashboard({
                   </div>
                 </div>
 
+                {adminPayoutError && (
+                  <div className="rounded-xl border border-red-300 bg-red-50 p-3 text-xs text-red-800 flex items-start gap-2">
+                    <ShieldAlert className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                    <div>{adminPayoutError}</div>
+                  </div>
+                )}
+
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <label className="inline-flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
                     <input
@@ -2439,16 +2853,29 @@ export function AdminDashboard({
                     />
                     Save as default admin {adminPayoutMethod === 'neft' ? 'NEFT bank account' : 'UPI ID'}
                   </label>
-                  <button
-                    type="submit"
-                    disabled={sendingAdminPayout}
-                    className="px-4 py-2 rounded-xl bg-[#20A66A] hover:bg-[#198e59] disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <Send className="w-3.5 h-3.5" />
-                    {sendingAdminPayout
-                      ? 'Sending Immediately...'
-                      : `Send via ${adminPayoutMethod.toUpperCase()} Immediately (No Pending)`}
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {adminPayoutMethod === 'upi' &&
+                      adminPayoutUpiId.trim() &&
+                      Number(adminPayoutAmountInr) >= 1 && (
+                        <a
+                          href={`upi://pay?pa=${encodeURIComponent(adminPayoutUpiId.trim())}&pn=${encodeURIComponent(adminPayoutHolder.trim() || 'RideMitra Admin')}&am=${Number(adminPayoutAmountInr).toFixed(2)}&cu=INR&tn=${encodeURIComponent('RideMitra Admin Commission')}`}
+                          className="px-3.5 py-2 rounded-xl border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-[#0B7A53] text-xs font-bold inline-flex items-center gap-1.5"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                          Open UPI App ({formatINR(Math.round(Number(adminPayoutAmountInr) * 100))})
+                        </a>
+                      )}
+                    <button
+                      type="submit"
+                      disabled={sendingAdminPayout}
+                      className="px-4 py-2 rounded-xl bg-[#20A66A] hover:bg-[#198e59] disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                      {sendingAdminPayout
+                        ? 'Sending Immediately...'
+                        : `Send via ${adminPayoutMethod.toUpperCase()} Immediately (No Pending)`}
+                    </button>
+                  </div>
                 </div>
               </form>
 
@@ -2492,10 +2919,20 @@ export function AdminDashboard({
                             {formatINR(ap.amountPaise)}
                           </td>
                           <td className="py-2.5 pr-4 font-mono text-[11px] text-slate-600">
-                            {ap.transferReference}
+                            <div>{ap.transferReference}</div>
+                            {ap.gatewayTransferId && (
+                              <div className="text-[10px] text-slate-400">CF #{ap.gatewayTransferId}</div>
+                            )}
                           </td>
-                          <td className="py-2.5 font-semibold text-[#20A66A] capitalize">
-                            {ap.status} (Instant)
+                          <td className="py-2.5">
+                            <div className="font-semibold text-[#20A66A] capitalize">
+                              {ap.status} ({ap.gatewayProvider === 'cashfree_payouts' ? 'Cashfree Live' : 'Ledger Only'})
+                            </div>
+                            {ap.gatewayTransferStatus && (
+                              <div className="text-[10px] text-slate-500 font-mono">
+                                {ap.gatewayTransferStatus}
+                              </div>
+                            )}
                           </td>
                         </tr>
                       ))}
@@ -2525,6 +2962,12 @@ export function AdminDashboard({
                   {runningEod ? 'Sending Payouts...' : 'Run End-of-Day Bank Payout Sweep'}
                 </button>
               </div>
+              {driverPayoutError && (
+                <div className="rounded-xl border border-red-300 bg-red-50 p-3 text-xs text-red-800 flex items-start gap-2">
+                  <ShieldAlert className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                  <div>{driverPayoutError}</div>
+                </div>
+              )}
               {driverPayouts.length === 0 ? (
                 <p className="text-xs text-slate-500">No driver payout records yet.</p>
               ) : (
@@ -2542,7 +2985,10 @@ export function AdminDashboard({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {driverPayouts.map((dp) => (
+                    {driverPayouts.map((dp) => {
+                      const isLiveCashfreeSettled =
+                        dp.gatewayProvider === 'cashfree_payouts' && Boolean(dp.gatewayTransferId);
+                      return (
                       <tr key={dp.id}>
                         <td className="py-2.5 pr-4">
                           <div className="font-semibold text-[#14213D]">{dp.driverName || 'Driver'}</div>
@@ -2566,23 +3012,47 @@ export function AdminDashboard({
                         <td className="py-2.5 pr-4 text-right font-mono tabular-nums font-bold text-[#20A66A]">
                           {formatINR(dp.netPayoutPaise)}
                         </td>
-                        <td className="py-2.5 pr-4 font-semibold capitalize">
-                          <span
+                        <td className="py-2.5 pr-4 font-semibold">
+                          <div
                             className={
                               dp.payoutStatus === 'released'
-                                ? 'text-[#20A66A]'
+                                ? isLiveCashfreeSettled ||
+                                  dp.gatewayTransferStatus === 'PG_DIRECT_UTR_RECORDED'
+                                  ? 'text-[#20A66A]'
+                                  : dp.failureReason
+                                  ? 'text-red-700'
+                                  : 'text-[#0B7A53]'
                                 : dp.payoutStatus === 'bank_details_required'
                                 ? 'text-red-700'
                                 : 'text-amber-700'
                             }
                           >
                             {dp.payoutStatus === 'released'
-                              ? 'Released (Instant)'
+                              ? isLiveCashfreeSettled
+                                ? 'Sent Live (Cashfree)'
+                                : dp.gatewayTransferStatus === 'PG_DIRECT_UTR_RECORDED'
+                                ? 'Bank / UPI UTR Verified'
+                                : dp.failureReason
+                                ? 'Gateway Error — Retry'
+                                : 'Settled (PG Direct)'
                               : dp.payoutStatus.replace(/_/g, ' ')}
-                          </span>
+                          </div>
+                          {dp.gatewayTransferStatus && (
+                            <div className="text-[10px] font-mono text-slate-500">
+                              {dp.gatewayTransferStatus}
+                            </div>
+                          )}
+                          {dp.failureReason && (
+                            <div className="text-[11px] font-normal text-red-700 max-w-[240px] break-words">
+                              {dp.failureReason}
+                            </div>
+                          )}
                         </td>
                         <td className="py-2.5 pr-4 font-mono text-[11px] text-slate-500">
                           <div>{dp.upiOrBankRef || '—'}</div>
+                          {dp.gatewayTransferId && (
+                            <div className="text-[10px] text-slate-400">CF #{dp.gatewayTransferId}</div>
+                          )}
                           {dp.settledAt ? (
                             <div>
                               {new Date(dp.settledAt).toLocaleDateString('en-IN')}
@@ -2594,19 +3064,86 @@ export function AdminDashboard({
                           ) : null}
                         </td>
                         <td className="py-2.5 text-right">
-                          {dp.payoutStatus !== 'released' && (
+                          {dp.payoutStatus !== 'released' ? (
                             <button
                               type="button"
                               disabled={releasingPayoutId === dp.id}
-                              onClick={() => handleReleaseDriverPayout(dp.id)}
+                              onClick={() => handleReleaseDriverPayout(dp.id, false)}
                               className="px-2.5 py-1 rounded-lg bg-[#14213D] text-white font-semibold cursor-pointer disabled:opacity-60"
                             >
                               {releasingPayoutId === dp.id ? 'Sending...' : 'Send Now'}
                             </button>
+                          ) : !isLiveCashfreeSettled && payoutGatewayConfig?.configured ? (
+                            <button
+                              type="button"
+                              disabled={releasingPayoutId === dp.id}
+                              onClick={() => handleReleaseDriverPayout(dp.id, true)}
+                              className="px-2.5 py-1 rounded-lg bg-[#20A66A] hover:bg-[#198e59] text-white font-semibold cursor-pointer disabled:opacity-60"
+                            >
+                              {releasingPayoutId === dp.id ? 'Sending Live...' : 'Send Live to Bank/UPI'}
+                            </button>
+                          ) : editingPayoutRefId === dp.id ? (
+                            <div className="flex items-center justify-end gap-1.5">
+                              <input
+                                type="text"
+                                value={payoutRefDraft}
+                                onChange={(e) => setPayoutRefDraft(e.target.value)}
+                                placeholder="Enter Bank UTR / UPI Ref"
+                                className="h-8 w-36 px-2 rounded-lg border border-slate-300 font-mono text-[11px]"
+                              />
+                              <button
+                                type="button"
+                                disabled={savingPayoutRefId === dp.id}
+                                onClick={() =>
+                                  handleSaveDriverPayoutRef(
+                                    dp.id,
+                                    dp.transferMode === 'upi' ? 'upi' : 'bank_transfer'
+                                  )
+                                }
+                                className="px-2.5 py-1 rounded-lg bg-[#20A66A] text-white text-[11px] font-bold cursor-pointer disabled:opacity-60"
+                              >
+                                {savingPayoutRefId === dp.id ? 'Saving...' : 'Save'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingPayoutRefId(null);
+                                  setPayoutRefDraft('');
+                                }}
+                                className="px-2 py-1 rounded-lg border border-slate-200 text-slate-600 text-[11px] font-semibold cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : !isLiveCashfreeSettled ? (
+                            <div className="flex flex-wrap items-center justify-end gap-1.5">
+                              {dp.driverUpiId && (
+                                <a
+                                  href={`upi://pay?pa=${encodeURIComponent(dp.driverUpiId)}&pn=${encodeURIComponent(dp.beneficiaryName || dp.driverName || 'Driver')}&am=${(dp.netPayoutPaise / 100).toFixed(2)}&cu=INR&tn=${encodeURIComponent(`RideMitra ${dp.originCity || ''} ${dp.destinationCity || ''}`.trim())}`}
+                                  className="px-2.5 py-1 rounded-lg bg-[#20A66A] hover:bg-[#198e59] text-white text-[11px] font-bold inline-flex items-center gap-1"
+                                >
+                                  <ExternalLink className="w-3 h-3" />
+                                  Pay UPI
+                                </a>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingPayoutRefId(dp.id);
+                                  setPayoutRefDraft(dp.upiOrBankRef || '');
+                                }}
+                                className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[#14213D] text-[11px] font-semibold cursor-pointer"
+                              >
+                                Record Bank UTR
+                              </button>
+                            </div>
+                          ) : (
+                            <span className="text-[11px] font-semibold text-[#0B7A53]">Bank Settled</span>
                           )}
                         </td>
                       </tr>
-                    ))}
+                    );
+                    })}
                   </tbody>
                 </table>
               )}
@@ -3135,6 +3672,142 @@ export function AdminDashboard({
                 </div>
               </div>
             )}
+
+            {/* Cashfree API Keys & Settlement Mode (App ID & Secret Key / Payouts V2) */}
+            <div className="lg:col-span-12 bg-white rounded-2xl border border-slate-200 p-6 space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-bold text-[#14213D] flex items-center gap-2">
+                    <KeyRound className="w-4 h-4 text-[#20A66A]" />
+                    Cashfree API Keys &amp; Settlement Mode (App ID &amp; Secret Key / Payouts V2)
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Works directly with your Cashfree Payment Gateway App ID &amp; Secret Key (PG Direct Settlement Mode). If you also activate Cashfree Payouts V2 later, paste your Payouts keys below for automated bank/UPI disbursements.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {payoutGatewayConfig?.configured && (
+                    <button
+                      type="button"
+                      disabled={testingPayoutGateway}
+                      onClick={handleClearPayoutGateway}
+                      className="px-3 py-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer disabled:opacity-60"
+                    >
+                      Clear Separate Payouts Keys
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={testingPayoutGateway}
+                    onClick={handleTestPayoutGateway}
+                    className="px-3 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-[#14213D] text-xs font-bold cursor-pointer disabled:opacity-60"
+                  >
+                    {testingPayoutGateway ? 'Testing...' : 'Test Connection'}
+                  </button>
+                  <span
+                    className={`px-3 py-1 rounded-lg text-xs font-bold border ${
+                      payoutGatewayConfig?.payoutsMode === 'payouts_v2' ||
+                      payoutGatewayConfig?.payoutsMode === 'pg_direct' ||
+                      payoutGatewayConfig?.configured
+                        ? 'bg-emerald-50 border-emerald-200 text-[#0B7A53]'
+                        : 'bg-amber-50 border-amber-200 text-amber-800'
+                    }`}
+                  >
+                    {payoutGatewayConfig?.payoutsMode === 'payouts_v2' || payoutGatewayConfig?.configured
+                      ? `Payouts V2 Auto-Transfer Live (${payoutGatewayConfig.environment.toUpperCase()})`
+                      : payoutGatewayConfig?.payoutsMode === 'pg_direct'
+                      ? `App ID & Secret Key Active (${payoutGatewayConfig.environment.toUpperCase()} · PG Direct)`
+                      : 'Not Configured'}
+                  </span>
+                </div>
+              </div>
+
+              {payoutTestResult && (
+                <div
+                  className={`rounded-xl border p-3.5 text-xs flex items-start gap-2 ${
+                    payoutTestResult.ok
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                      : 'bg-red-50 border-red-300 text-red-900'
+                  }`}
+                >
+                  {payoutTestResult.ok ? (
+                    <CheckCircle2 className="w-4 h-4 text-[#20A66A] shrink-0 mt-0.5" />
+                  ) : (
+                    <ShieldAlert className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                  )}
+                  <div>{payoutTestResult.message}</div>
+                </div>
+              )}
+
+              {payoutGatewayConfig?.serverOutboundIp && (
+                <div className="rounded-xl bg-sky-50 border border-sky-200 p-3.5 text-xs text-sky-950 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <span className="font-bold">Server Outbound IP (for optional Cashfree Payouts IP Whitelist):</span>{' '}
+                    <span className="font-mono font-extrabold bg-white px-2 py-0.5 rounded border border-sky-200">
+                      {payoutGatewayConfig.serverOutboundIp}
+                    </span>
+                  </div>
+                  <span className="text-[11px] text-sky-800">
+                    PG Direct Settlement Mode requires zero IP whitelisting.
+                  </span>
+                </div>
+              )}
+
+              <form onSubmit={handleSavePayoutGateway} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 items-end">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">
+                    Cashfree App ID / Client ID
+                  </label>
+                  <input
+                    type="text"
+                    required={!payoutGatewayConfig?.clientIdMasked}
+                    value={payoutClientIdInput}
+                    onChange={(e) => setPayoutClientIdInput(e.target.value)}
+                    placeholder={payoutGatewayConfig?.clientIdMasked || 'Cashfree App ID or Payouts Client ID'}
+                    className="w-full h-10 px-3 rounded-xl border border-slate-200 font-mono text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">
+                    Cashfree Secret Key
+                  </label>
+                  <input
+                    type="password"
+                    required={!payoutGatewayConfig?.secretKeyMasked}
+                    value={payoutSecretKeyInput}
+                    onChange={(e) => setPayoutSecretKeyInput(e.target.value)}
+                    placeholder={payoutGatewayConfig?.secretKeyMasked || 'cfsk_ma_prod_...'}
+                    className="w-full h-10 px-3 rounded-xl border border-slate-200 font-mono text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">
+                    Environment
+                  </label>
+                  <select
+                    value={payoutEnvInput}
+                    onChange={(e) => setPayoutEnvInput(e.target.value === 'sandbox' ? 'sandbox' : 'production')}
+                    className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-[#14213D]"
+                  >
+                    <option value="production">Production (Real INR)</option>
+                    <option value="sandbox">Sandbox (Test)</option>
+                  </select>
+                </div>
+                <button
+                  type="submit"
+                  disabled={savingPayoutGateway}
+                  className="h-10 px-4 rounded-xl bg-[#20A66A] hover:bg-[#198e59] disabled:opacity-60 text-white text-xs font-bold cursor-pointer"
+                >
+                  {savingPayoutGateway ? 'Verifying & Saving...' : 'Verify & Save Cashfree Keys'}
+                </button>
+              </form>
+
+              <div className="rounded-xl bg-[#F8FAFC] border border-slate-200 p-4 text-xs text-slate-600 space-y-1">
+                <div className="font-bold text-[#14213D]">Supported Cashfree Settlement Modes:</div>
+                <div><strong>1. PG Direct Settlement Mode (Active with App ID &amp; Secret Key):</strong> Collects passenger fares into your merchant bank account, syncs live Cashfree PG settlements &amp; UTRs, and supports 1-click Pay UPI + Bank NEFT UTR recording for Driver and Admin payouts.</div>
+                <div><strong>2. Cashfree Payouts V2 Auto-Transfer (Optional):</strong> If you enable the Payouts product in Cashfree Merchant Dashboard later, paste your Payouts Client ID &amp; Secret above and whitelist the Server Outbound IP to automate bank/UPI transfers.</div>
+              </div>
+            </div>
           </div>
         )}
 

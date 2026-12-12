@@ -97,6 +97,13 @@ import {
   verifyCashfreeOrder,
   verifyCashfreeWebhookSignature,
 } from './src/lib/cashfree.ts';
+import {
+  fetchCashfreePgOrderSettlement,
+  getCashfreePayoutCredentials,
+  getCashfreePayoutPublicMeta,
+  sendCashfreePayoutTransfer,
+  verifyCashfreePayoutCredentials,
+} from './src/lib/cashfreePayouts.ts';
 
 
 const __filename = fileURLToPath(import.meta.url);
@@ -406,6 +413,8 @@ async function releaseDriverBankPayout(
   options?: {
     isEodSweep?: boolean;
     immediateSweep?: boolean;
+    retryLiveGateway?: boolean;
+    requireLiveGateway?: boolean;
     actorEmail?: string;
     actorProfileId?: string | null;
   }
@@ -413,38 +422,37 @@ async function releaseDriverBankPayout(
   status: string;
   payout: typeof driverPayouts.$inferSelect | null;
   transferMode?: 'neft' | 'upi';
+  gatewayProvider?: string;
+  livePayoutGatewayConfigured?: boolean;
   reason?: string;
 }> {
-  const forceImmediate = Boolean(options?.isEodSweep || options?.immediateSweep);
+  const forceImmediate = Boolean(options?.isEodSweep || options?.immediateSweep || options?.retryLiveGateway);
+  const cfPayoutCfg = await getCashfreePayoutCredentials();
 
-  return db.transaction(async (tx) => {
+  // Phase 1: Inspect payout + destination details before external API call
+  const prep = await db.transaction(async (tx) => {
     await tx.execute(sql`SELECT id FROM driver_payouts WHERE id = ${payoutId} FOR UPDATE`);
     const [payout] = await tx.select().from(driverPayouts).where(eq(driverPayouts.id, payoutId));
-    if (!payout) return { status: 'not_found', payout: null, reason: 'Payout not found.' };
-    if (payout.payoutStatus === 'released' || payout.payoutStatus === 'paid') {
+    if (!payout) return { kind: 'not_found' as const };
+
+    const alreadyReleased = payout.payoutStatus === 'released' || payout.payoutStatus === 'paid';
+    const alreadySentViaLiveGateway = payout.gatewayProvider === 'cashfree_payouts' && Boolean(payout.gatewayTransferId);
+    if (alreadyReleased && (!options?.retryLiveGateway || alreadySentViaLiveGateway)) {
       if (payout.payoutStatus === 'paid') {
         const [normalized] = await tx
           .update(driverPayouts)
           .set({ payoutStatus: 'released', updatedAt: new Date() })
           .where(eq(driverPayouts.id, payoutId))
           .returning();
-        return {
-          status: 'released',
-          payout: normalized,
-          transferMode: normalized.transferMode === 'upi' ? 'upi' : 'neft',
-        };
+        return { kind: 'already_released' as const, payout: normalized };
       }
-      return {
-        status: 'released',
-        payout,
-        transferMode: payout.transferMode === 'upi' ? 'upi' : 'neft',
-      };
+      return { kind: 'already_released' as const, payout };
     }
 
     const [booking] = await tx.select().from(bookings).where(eq(bookings.id, payout.bookingId));
     const [ride] = await tx.select().from(rides).where(eq(rides.id, payout.rideId));
     if (!forceImmediate && (!booking || !ride || ride.status !== 'completed')) {
-      return { status: payout.payoutStatus, payout, reason: 'Trip is not completed yet.' };
+      return { kind: 'blocked' as const, status: payout.payoutStatus, payout, reason: 'Trip is not completed yet.' };
     }
 
     const isRiderPaid = Boolean(
@@ -460,7 +468,7 @@ async function releaseDriverBankPayout(
         })
         .where(eq(driverPayouts.id, payoutId))
         .returning();
-      return { status: 'awaiting_rider_payment', payout: waiting, reason: 'Waiting for rider payment.' };
+      return { kind: 'blocked' as const, status: 'awaiting_rider_payment', payout: waiting, reason: 'Waiting for rider payment.' };
     }
 
     const [drv] = await tx
@@ -468,7 +476,7 @@ async function releaseDriverBankPayout(
       .from(driverProfiles)
       .where(eq(driverProfiles.id, payout.driverProfileId));
     if (!drv) {
-      return { status: 'failed', payout, reason: 'Driver profile not found.' };
+      return { kind: 'blocked' as const, status: 'failed', payout, reason: 'Driver profile not found.' };
     }
 
     const [drvProfile] = await tx
@@ -505,35 +513,150 @@ async function releaseDriverBankPayout(
         link: '/driver',
       });
 
-      return { status: 'bank_details_required', payout: needsBank, reason: 'Driver bank or UPI details missing.' };
+      return { kind: 'blocked' as const, status: 'bank_details_required', payout: needsBank, reason: 'Driver bank or UPI details missing.' };
     }
 
-    const now = new Date();
-    const useBank = hasBankDetails;
-    const transferMode: 'neft' | 'upi' = useBank ? 'neft' : 'upi';
-    const payoutRef = `${useBank ? 'RM-NEFT' : 'RM-UPI'}-${Date.now().toString(36).toUpperCase()}-${crypto
-      .randomBytes(3)
-      .toString('hex')
-      .toUpperCase()}`;
+    return {
+      kind: 'ready' as const,
+      payout,
+      booking,
+      ride,
+      drv,
+      drvProfile,
+      hasBankDetails,
+      hasUpiDetails,
+    };
+  });
 
-    const phoneDigits = String(drvProfile?.phone || '').replace(/\D/g, '').slice(-10);
-    const fallbackUpi =
-      phoneDigits.length === 10
-        ? `${phoneDigits}@upi`
-        : drvProfile?.email?.trim() || 'driver@upi';
+  if (prep.kind === 'not_found') {
+    return { status: 'not_found', payout: null, reason: 'Payout not found.' };
+  }
+  if (prep.kind === 'already_released') {
+    return {
+      status: 'released',
+      payout: prep.payout,
+      transferMode: prep.payout.transferMode === 'upi' ? 'upi' : 'neft',
+      gatewayProvider: prep.payout.gatewayProvider,
+      livePayoutGatewayConfigured: cfPayoutCfg.configured,
+    };
+  }
+  if (prep.kind === 'blocked') {
+    return {
+      status: prep.status,
+      payout: prep.payout,
+      reason: prep.reason,
+      livePayoutGatewayConfigured: cfPayoutCfg.configured,
+    };
+  }
 
-    const maskedAcc = useBank
-      ? maskCredential(drv.bankAccountNumber, 2, 4)
-      : hasUpiDetails
-      ? drv.upiId.trim()
-      : fallbackUpi;
-    const beneficiary =
-      drv.bankAccountHolderName?.trim() ||
-      drvProfile?.fullName?.trim() ||
-      (useBank ? 'Driver Bank Account' : 'Driver UPI Account');
-    const ifscCode = useBank ? drv.bankIfscCode.trim().toUpperCase() : 'UPI';
+  const { payout, booking, ride, drv, drvProfile, hasBankDetails, hasUpiDetails } = prep;
+  const useBank = hasBankDetails;
+  const transferMode: 'neft' | 'upi' = useBank ? 'neft' : 'upi';
+  const generatedRef = `${useBank ? 'RM-NEFT' : 'RM-UPI'}-${Date.now().toString(36).toUpperCase()}-${crypto
+    .randomBytes(3)
+    .toString('hex')
+    .toUpperCase()}`;
 
-    const [released] = await tx
+  const phoneDigits = String(drvProfile?.phone || '').replace(/\D/g, '').slice(-10);
+  const fallbackUpi =
+    phoneDigits.length === 10
+      ? `${phoneDigits}@upi`
+      : drvProfile?.email?.trim() || 'driver@upi';
+
+  const destinationUpi = hasUpiDetails ? drv.upiId.trim() : fallbackUpi;
+  const maskedAcc = useBank ? maskCredential(drv.bankAccountNumber, 2, 4) : destinationUpi;
+  const beneficiary =
+    drv.bankAccountHolderName?.trim() ||
+    drvProfile?.fullName?.trim() ||
+    (useBank ? 'Driver Bank Account' : 'Driver UPI Account');
+  const ifscCode = useBank ? drv.bankIfscCode.trim().toUpperCase() : 'UPI';
+
+  const payoutMeta = await getCashfreePayoutPublicMeta();
+  if ((options?.requireLiveGateway || options?.retryLiveGateway) && payoutMeta.payoutsMode === 'none') {
+    return {
+      status: 'payout_gateway_not_configured',
+      payout,
+      transferMode,
+      livePayoutGatewayConfigured: false,
+      reason:
+        payoutMeta.statusHint ||
+        'Cashfree credentials are not configured. Save your Cashfree App ID & Secret Key (or Payouts V2 keys) in Platform UPI & Gateway settings.',
+    };
+  }
+
+  let gatewayProvider: 'cashfree_payouts' | 'ledger' = 'ledger';
+  let gatewayTransferId = '';
+  let gatewayTransferStatus = 'LEDGER_RECORDED';
+  let finalRef = generatedRef;
+
+  // Phase 2: Call real Cashfree Payouts V2 API if configured (and not already sent live)
+  if (payoutMeta.configured && (payout.gatewayProvider !== 'cashfree_payouts' || !payout.gatewayTransferId)) {
+    if (!useBank && !hasUpiDetails) {
+      const [needsBank] = await db
+        .update(driverPayouts)
+        .set({
+          payoutStatus: 'bank_details_required',
+          failureReason: 'Driver bank account or UPI ID is required for live Cashfree Payouts transfer.',
+          updatedAt: new Date(),
+        })
+        .where(eq(driverPayouts.id, payoutId))
+        .returning();
+      return {
+        status: 'bank_details_required',
+        payout: needsBank,
+        transferMode,
+        livePayoutGatewayConfigured: true,
+        reason: 'Driver has not saved a real Bank Account or UPI ID yet for live Cashfree Payouts transfer.',
+      };
+    }
+
+    const transferAttemptId = `RM_DP_${payout.id.replace(/-/g, '').slice(0, 12)}_${Date.now().toString(36).toUpperCase()}`;
+    const cfRes = await sendCashfreePayoutTransfer({
+      transferId: transferAttemptId,
+      amountPaise: payout.netPayoutPaise,
+      transferMode,
+      beneficiarySeed: `drv_${drv.id}`,
+      beneficiaryName: beneficiary,
+      beneficiaryEmail: drvProfile?.email || undefined,
+      beneficiaryPhone: drvProfile?.phone || undefined,
+      bankAccountNumber: useBank ? drv.bankAccountNumber.trim() : undefined,
+      bankIfsc: useBank ? ifscCode : undefined,
+      vpa: !useBank ? destinationUpi : undefined,
+      remarks: ride ? `RideMitra ${ride.originCity} to ${ride.destinationCity}` : 'RideMitra Driver Payout',
+    });
+
+    if (!cfRes.ok) {
+      const [failedRow] = await db
+        .update(driverPayouts)
+        .set({
+          gatewayProvider: 'ledger',
+          gatewayTransferId: '',
+          gatewayTransferStatus: cfRes.status,
+          failureReason: cfRes.errorMessage || 'Cashfree Payouts transfer failed.',
+          updatedAt: new Date(),
+        })
+        .where(eq(driverPayouts.id, payoutId))
+        .returning();
+      return {
+        status: 'gateway_error',
+        payout: failedRow,
+        transferMode,
+        gatewayProvider: 'ledger',
+        livePayoutGatewayConfigured: payoutMeta.configured,
+        reason: cfRes.errorMessage || 'Cashfree Payouts transfer failed.',
+      };
+    }
+
+    gatewayProvider = 'cashfree_payouts';
+    gatewayTransferId = cfRes.cfTransferId;
+    gatewayTransferStatus = cfRes.status;
+    finalRef = cfRes.utr || cfRes.transferId || generatedRef;
+  }
+
+  // Phase 3: Commit released status in PostgreSQL
+  const now = new Date();
+  const released = await db.transaction(async (tx) => {
+    const [updated] = await tx
       .update(driverPayouts)
       .set({
         payoutStatus: 'released',
@@ -543,7 +666,10 @@ async function releaseDriverBankPayout(
         beneficiaryName: beneficiary,
         bankAccountMasked: maskedAcc,
         bankIfscCode: ifscCode,
-        upiOrBankRef: payoutRef,
+        upiOrBankRef: finalRef,
+        gatewayProvider,
+        gatewayTransferId,
+        gatewayTransferStatus,
         failureReason: '',
         settledAt: now,
         eodProcessedAt: options?.isEodSweep ? now : payout.eodProcessedAt,
@@ -552,13 +678,12 @@ async function releaseDriverBankPayout(
       .where(eq(driverPayouts.id, payoutId))
       .returning();
 
-    // Sync matching trip_commissions row as 'paid' when 10% commission was deducted from payout
     if (booking && booking.paymentStatus !== 'cash_collected') {
       await tx
         .update(tripCommissions)
         .set({
           status: 'paid',
-          paymentReference: payoutRef,
+          paymentReference: finalRef,
           updatedAt: now,
         })
         .where(
@@ -575,9 +700,9 @@ async function releaseDriverBankPayout(
       title: options?.isEodSweep
         ? `End-of-Day ${useBank ? 'NEFT Bank' : 'UPI'} Payout Released`
         : `Trip Earnings Released to ${useBank ? 'NEFT Bank Account' : 'UPI ID'}`,
-      body: `₹${(payout.netPayoutPaise / 100).toFixed(2)} (after 10% commission) sent immediately to ${
-        useBank ? drv.bankName || 'Bank Account' : 'UPI'
-      } (${maskedAcc}) · Ref ${payoutRef}.`,
+      body: `₹${(payout.netPayoutPaise / 100).toFixed(2)} (after 10% commission) ${
+        gatewayProvider === 'cashfree_payouts' ? 'transferred via Cashfree Payouts' : 'settled in ledger'
+      } to ${useBank ? drv.bankName || 'Bank Account' : 'UPI'} (${maskedAcc}) · Ref ${finalRef}.`,
       category: 'payment',
       link: '/driver',
     });
@@ -598,20 +723,32 @@ async function releaseDriverBankPayout(
           payoutMethod: useBank ? 'bank_transfer' : 'upi',
           transferMode,
           immediateSweep: forceImmediate,
+          gatewayProvider,
+          gatewayTransferId,
+          gatewayTransferStatus,
           bankAccountMasked: maskedAcc,
           bankIfscCode: ifscCode,
-          bankRef: payoutRef,
+          bankRef: finalRef,
         },
       },
       tx
     );
 
-    return { status: 'released', payout: released, transferMode };
+    return updated;
   });
+
+  return {
+    status: 'released',
+    payout: released,
+    transferMode,
+    gatewayProvider,
+    livePayoutGatewayConfigured: cfPayoutCfg.configured,
+  };
 }
 
 async function processEndOfDayDriverPayouts(options?: {
   forceAllReady?: boolean;
+  includeUnsentLivePayouts?: boolean;
   actorEmail?: string;
   actorProfileId?: string | null;
 }): Promise<{
@@ -620,6 +757,9 @@ async function processEndOfDayDriverPayouts(options?: {
   neftCount: number;
   upiCount: number;
   totalReleasedPaise: number;
+  failedCount: number;
+  errors: string[];
+  livePayoutGatewayConfigured: boolean;
   awaitingBank: number;
   awaitingRider: number;
   bankDetailsMissing: number;
@@ -627,6 +767,8 @@ async function processEndOfDayDriverPayouts(options?: {
 }> {
   await ensureSeedData();
   const now = new Date();
+  const cfPayoutCfg = await getCashfreePayoutCredentials();
+  const payoutMeta = await getCashfreePayoutPublicMeta();
 
   // Backfill any completed ride bookings missing a driver_payouts record so 0 payouts are missed
   const completedBookingsWithoutPayout = await runDbWithTransientRetry(() =>
@@ -680,13 +822,24 @@ async function processEndOfDayDriverPayouts(options?: {
     }
   }
 
-  // Sweep EVERY non-released payout (including pending, scheduled_eod, ready_for_release, bank_details_required, awaiting_rider_payment, in_progress, processing)
+  // Sweep non-released payouts, plus (when live Cashfree Payouts is configured) any ledger-only or unsent rows
   const candidates = await runDbWithTransientRetry(() =>
     db
       .select()
       .from(driverPayouts)
       .where(
-        notInArray(driverPayouts.payoutStatus, ['released', 'paid', 'reversed', 'cancelled'])
+        payoutMeta.configured && options?.includeUnsentLivePayouts !== false
+          ? or(
+              notInArray(driverPayouts.payoutStatus, ['released', 'paid', 'reversed', 'cancelled']),
+              and(
+                eq(driverPayouts.payoutStatus, 'released'),
+                or(
+                  notInArray(driverPayouts.gatewayProvider, ['cashfree_payouts']),
+                  eq(driverPayouts.gatewayTransferId, '')
+                )
+              )
+            )
+          : notInArray(driverPayouts.payoutStatus, ['released', 'paid', 'reversed', 'cancelled'])
       )
   );
 
@@ -695,6 +848,8 @@ async function processEndOfDayDriverPayouts(options?: {
   let neftCount = 0;
   let upiCount = 0;
   let totalReleasedPaise = 0;
+  let failedCount = 0;
+  const errors: string[] = [];
 
   for (const p of candidates) {
     const isDue = !p.payoutDueAt || new Date(p.payoutDueAt).getTime() <= now.getTime();
@@ -705,6 +860,7 @@ async function processEndOfDayDriverPayouts(options?: {
     const res = await releaseDriverBankPayout(p.id, {
       isEodSweep: true,
       immediateSweep: true,
+      retryLiveGateway: payoutMeta.configured,
       actorEmail: options?.actorEmail,
       actorProfileId: options?.actorProfileId,
     });
@@ -713,6 +869,9 @@ async function processEndOfDayDriverPayouts(options?: {
       totalReleasedPaise += res.payout.netPayoutPaise || 0;
       if (res.transferMode === 'upi') upiCount += 1;
       else neftCount += 1;
+    } else if (res.reason) {
+      failedCount += 1;
+      errors.push(res.reason);
     }
   }
 
@@ -722,10 +881,13 @@ async function processEndOfDayDriverPayouts(options?: {
     neftCount,
     upiCount,
     totalReleasedPaise,
+    failedCount,
+    errors,
+    livePayoutGatewayConfigured: payoutMeta.configured,
     awaitingBank: 0,
     awaitingRider: 0,
     bankDetailsMissing: 0,
-    pendingRemaining: 0,
+    pendingRemaining: failedCount,
   };
 }
 
@@ -9823,6 +9985,7 @@ export async function createExpressApp(options?: {
         .select({
           payout: driverPayouts,
           driverName: profiles.fullName,
+          driverUpiId: driverProfiles.upiId,
           originCity: rides.originCity,
           destinationCity: rides.destinationCity,
         })
@@ -9839,6 +10002,7 @@ export async function createExpressApp(options?: {
         payouts: allPayouts.map((p) => ({
           ...p.payout,
           driverName: p.driverName,
+          driverUpiId: p.driverUpiId || '',
           originCity: p.originCity,
           destinationCity: p.destinationCity,
         })),
@@ -9850,16 +10014,141 @@ export async function createExpressApp(options?: {
     }
   });
 
+  app.patch('/api/admin/driver-payouts/:id/reference', requireAuth, requireRole('super_admin'), async (req: AuthRequest, res) => {
+    try {
+      const payoutId = req.params.id;
+      const body = (req.body || {}) as {
+        upiOrBankRef?: string;
+        payoutMethod?: 'bank_transfer' | 'upi';
+      };
+      const cleanRef = String(body.upiOrBankRef || '').trim().slice(0, 80);
+      if (cleanRef.length < 3) {
+        return res.status(400).json({ error: 'Please enter a valid Bank NEFT UTR or UPI Transaction Reference (min 3 characters).' });
+      }
+
+      const [existing] = await db
+        .select()
+        .from(driverPayouts)
+        .where(eq(driverPayouts.id, payoutId))
+        .limit(1);
+      if (!existing) {
+        return res.status(404).json({ error: 'Driver payout record not found.' });
+      }
+
+      const now = new Date();
+      const nextMethod =
+        body.payoutMethod === 'upi' || body.payoutMethod === 'bank_transfer'
+          ? body.payoutMethod
+          : existing.payoutMethod === 'upi'
+          ? 'upi'
+          : 'bank_transfer';
+      const nextTransferMode = nextMethod === 'upi' ? 'upi' : 'neft';
+
+      const [updated] = await db
+        .update(driverPayouts)
+        .set({
+          upiOrBankRef: cleanRef,
+          payoutMethod: nextMethod,
+          transferMode: nextTransferMode,
+          payoutStatus: 'released',
+          gatewayTransferStatus: 'PG_DIRECT_UTR_RECORDED',
+          failureReason: '',
+          settledAt: existing.settledAt || now,
+          updatedAt: now,
+        })
+        .where(eq(driverPayouts.id, payoutId))
+        .returning();
+
+      await db
+        .update(tripCommissions)
+        .set({
+          paymentReference: cleanRef,
+          status: 'paid',
+          updatedAt: now,
+        })
+        .where(eq(tripCommissions.bookingId, existing.bookingId));
+
+      await writeAuditLog({
+        actorProfileId: req.authUser!.profileId,
+        actorEmail: req.authUser!.email,
+        actorRole: 'super_admin',
+        action: 'DRIVER_PAYOUT_UTR_UPDATED',
+        entityType: 'driver_payouts',
+        entityId: payoutId,
+        details: {
+          upiOrBankRef: cleanRef,
+          payoutMethod: nextMethod,
+          netPayoutPaise: existing.netPayoutPaise,
+        },
+      });
+
+      res.json({ ok: true, payout: updated });
+    } catch (err) {
+      console.error('Update driver payout reference failed:', err);
+      res.status(500).json({ error: 'Failed to save driver payout UTR reference' });
+    }
+  });
+
+  app.get('/api/admin/cashfree-settlements', requireAuth, requireRole('super_admin'), async (_req, res) => {
+    try {
+      const payoutMeta = await getCashfreePayoutPublicMeta();
+      const recentPayments = await db
+        .select()
+        .from(payments)
+        .where(eq(payments.isDemo, false))
+        .orderBy(desc(payments.createdAt))
+        .limit(20);
+
+      const cfPayments = recentPayments.filter((p) => {
+        const ref = String(p.paymentRef || '');
+        const raw = (p.rawPayload || {}) as Record<string, unknown>;
+        const rawOrder = String(raw.order_id || raw.orderId || '');
+        return p.paymentMethod === 'cashfree' || ref.startsWith('RM_CF_') || rawOrder.startsWith('RM_CF_');
+      });
+
+      const settlements = await Promise.all(
+        cfPayments.slice(0, 12).map(async (p) => {
+          const raw = (p.rawPayload || {}) as Record<string, unknown>;
+          const orderId = String(raw.order_id || raw.orderId || p.paymentRef || '').trim();
+          const live = await fetchCashfreePgOrderSettlement(orderId);
+          return {
+            ...live,
+            paymentId: p.id,
+            bookingId: p.bookingId,
+            orderId,
+            amountPaise: p.amountPaise,
+            paymentStatus: p.status,
+            createdAt: p.createdAt.toISOString(),
+          };
+        })
+      );
+
+      res.json({
+        ok: true,
+        payoutsMode: payoutMeta.payoutsMode,
+        settlements,
+      });
+    } catch (err) {
+      console.error('Admin Cashfree settlements lookup failed:', err);
+      res.status(500).json({ error: 'Failed to fetch Cashfree PG settlements' });
+    }
+  });
+
   app.post('/api/admin/driver-payouts/:id/release', requireAuth, requireRole('super_admin'), async (req: AuthRequest, res) => {
     try {
       const payoutId = req.params.id;
+      const body = (req.body || {}) as { retryLiveGateway?: boolean };
       const result = await releaseDriverBankPayout(payoutId, {
         immediateSweep: true,
+        retryLiveGateway: Boolean(body.retryLiveGateway),
         actorEmail: req.authUser!.email,
         actorProfileId: req.authUser!.profileId,
       });
       if (result.status === 'not_found') {
         return res.status(404).json({ error: 'Driver payout record not found.' });
+      }
+      if (result.status === 'gateway_error' || result.status === 'payout_gateway_not_configured' || result.status === 'bank_details_required') {
+        return res.status(400).json({ error: result.reason || 'Live Cashfree Payouts transfer failed.', ...result });
       }
       res.json(result);
     } catch (err) {
@@ -9872,6 +10161,7 @@ export async function createExpressApp(options?: {
     try {
       const summary = await processEndOfDayDriverPayouts({
         forceAllReady: true,
+        includeUnsentLivePayouts: true,
         actorEmail: req.authUser!.email,
         actorProfileId: req.authUser!.profileId,
       });
@@ -9925,6 +10215,9 @@ export async function createExpressApp(options?: {
         bankIfsc: p.bankIfsc,
         upiId: p.upiId,
         transferReference: p.transferReference,
+        gatewayProvider: p.gatewayProvider,
+        gatewayTransferId: p.gatewayTransferId,
+        gatewayTransferStatus: p.gatewayTransferStatus,
         status: p.status,
         notes: p.notes,
         initiatedByEmail: p.initiatedByEmail,
@@ -9934,12 +10227,218 @@ export async function createExpressApp(options?: {
     };
   };
 
+  const lookupServerOutboundIp = async (): Promise<string> => {
+    try {
+      const ipRes = await fetch('https://api.ipify.org?format=json', {
+        signal: AbortSignal.timeout(2000),
+      });
+      if (ipRes.ok) {
+        const ipJson = (await ipRes.json().catch(() => ({}))) as { ip?: string };
+        return String(ipJson.ip || '').trim();
+      }
+    } catch {
+      // Non-fatal
+    }
+    return '';
+  };
+
+  app.get('/api/admin/payout-gateway-config', requireAuth, requireRole('super_admin'), async (_req, res) => {
+    try {
+      const [meta, serverOutboundIp] = await Promise.all([
+        getCashfreePayoutPublicMeta(),
+        lookupServerOutboundIp(),
+      ]);
+      res.json({ config: { ...meta, serverOutboundIp } });
+    } catch (err) {
+      console.error('Admin payout gateway config read error:', err);
+      res.status(500).json({ error: 'Failed to load Cashfree configuration' });
+    }
+  });
+
+  app.put('/api/admin/payout-gateway-config', requireAuth, requireRole('super_admin'), async (req: AuthRequest, res) => {
+    try {
+      const { clientId, secretKey, environment, isActive } = req.body as {
+        clientId?: string;
+        secretKey?: string;
+        environment?: 'production' | 'sandbox';
+        isActive?: boolean;
+      };
+      const existing = await getCashfreePayoutCredentials();
+      const pgExisting = await getCashfreeCredentials();
+      const nextClientId = String(clientId || '').trim() || existing.clientId || pgExisting.appId;
+      const nextSecret = String(secretKey || '').trim() || existing.secretKey || pgExisting.secretKey;
+      const nextEnv =
+        environment === 'sandbox' || environment === 'production'
+          ? environment
+          : existing.configured
+          ? existing.environment
+          : pgExisting.environment;
+      const nextActive = typeof isActive === 'boolean' ? isActive : existing.isActive;
+
+      if (!nextClientId || !nextSecret) {
+        return res.status(400).json({
+          error: 'Cashfree App ID / Client ID and Secret Key are required.',
+        });
+      }
+
+      const verification = await verifyCashfreePayoutCredentials({
+        clientId: nextClientId,
+        secretKey: nextSecret,
+        environment: nextEnv,
+      });
+
+      if (!verification.ok) {
+        return res.status(400).json({
+          error: verification.message,
+          code: verification.errorCode,
+          matchesPgKeys: verification.matchesPgKeys,
+        });
+      }
+
+      if (verification.mode === 'pg_direct') {
+        await db.delete(paymentGatewayConfigs).where(eq(paymentGatewayConfigs.provider, 'cashfree_payouts'));
+        await db
+          .insert(paymentGatewayConfigs)
+          .values({
+            provider: 'cashfree',
+            displayName: pgExisting.displayName || 'Online Payment',
+            environment: nextEnv,
+            appId: nextClientId,
+            secretKey: nextSecret,
+            apiVersion: pgExisting.apiVersion || '2025-01-01',
+            isActive: nextActive,
+          })
+          .onConflictDoUpdate({
+            target: paymentGatewayConfigs.provider,
+            set: {
+              environment: nextEnv,
+              appId: nextClientId,
+              secretKey: nextSecret,
+              isActive: nextActive,
+              updatedAt: new Date(),
+            },
+          });
+      } else {
+        await db
+          .insert(paymentGatewayConfigs)
+          .values({
+            provider: 'cashfree_payouts',
+            displayName: 'Cashfree Payouts',
+            environment: nextEnv,
+            appId: nextClientId,
+            secretKey: nextSecret,
+            apiVersion: '2024-01-01',
+            isActive: nextActive,
+          })
+          .onConflictDoUpdate({
+            target: paymentGatewayConfigs.provider,
+            set: {
+              displayName: 'Cashfree Payouts',
+              environment: nextEnv,
+              appId: nextClientId,
+              secretKey: nextSecret,
+              apiVersion: '2024-01-01',
+              isActive: nextActive,
+              updatedAt: new Date(),
+            },
+          });
+      }
+
+      await writeAuditLog({
+        actorProfileId: req.authUser!.profileId,
+        actorEmail: req.authUser!.email,
+        actorRole: 'super_admin',
+        action: 'PAYOUT_GATEWAY_CONFIG_UPDATED',
+        entityType: 'payment_gateway_configs',
+        entityId: verification.mode === 'pg_direct' ? 'cashfree' : 'cashfree_payouts',
+        details: {
+          mode: verification.mode,
+          environment: nextEnv,
+          clientIdMasked: maskCredential(nextClientId, 6, 4),
+          isActive: nextActive,
+          ipWhitelisted: verification.ipWhitelisted,
+        },
+      });
+
+      const [meta, serverOutboundIp] = await Promise.all([
+        getCashfreePayoutPublicMeta(),
+        lookupServerOutboundIp(),
+      ]);
+      res.json({ ok: true, config: { ...meta, serverOutboundIp }, verification });
+    } catch (err) {
+      console.error('Admin payout gateway config update error:', err);
+      res.status(500).json({ error: 'Failed to save Cashfree credentials' });
+    }
+  });
+
+  app.post('/api/admin/payout-gateway-config/test', requireAuth, requireRole('super_admin'), async (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        clientId?: string;
+        secretKey?: string;
+        environment?: 'production' | 'sandbox';
+      };
+      const candidate =
+        body.clientId || body.secretKey || body.environment
+          ? {
+              clientId: body.clientId?.trim() || undefined,
+              secretKey: body.secretKey?.trim() || undefined,
+              environment: body.environment,
+            }
+          : undefined;
+      const verification = await verifyCashfreePayoutCredentials(candidate);
+      const [meta, serverOutboundIp] = await Promise.all([
+        getCashfreePayoutPublicMeta(),
+        lookupServerOutboundIp(),
+      ]);
+      if (!verification.ok) {
+        return res.status(400).json({
+          ok: false,
+          error: verification.message,
+          verification,
+          config: { ...meta, serverOutboundIp },
+        });
+      }
+      res.json({
+        ok: true,
+        message: verification.message,
+        verification,
+        config: { ...meta, serverOutboundIp },
+      });
+    } catch (err) {
+      console.error('Admin payout gateway config test error:', err);
+      res.status(500).json({ error: 'Failed to test Cashfree connection' });
+    }
+  });
+
+  app.delete('/api/admin/payout-gateway-config', requireAuth, requireRole('super_admin'), async (req: AuthRequest, res) => {
+    try {
+      await db.delete(paymentGatewayConfigs).where(eq(paymentGatewayConfigs.provider, 'cashfree_payouts'));
+      await writeAuditLog({
+        actorProfileId: req.authUser!.profileId,
+        actorEmail: req.authUser!.email,
+        actorRole: 'super_admin',
+        action: 'PAYOUT_GATEWAY_CONFIG_CLEARED',
+        entityType: 'payment_gateway_configs',
+        entityId: 'cashfree_payouts',
+        details: {},
+      });
+      const meta = await getCashfreePayoutPublicMeta();
+      res.json({ ok: true, config: meta });
+    } catch (err) {
+      console.error('Admin payout gateway config clear error:', err);
+      res.status(500).json({ error: 'Failed to clear Cashfree Payouts configuration' });
+    }
+  });
+
   app.get('/api/admin/commission-payouts', requireAuth, requireRole('super_admin'), async (_req, res) => {
     try {
       const settings = await getOrInitPlatformPaymentSettings();
       const snapshot = await buildAdminCommissionPayoutSnapshot(db);
+      const payoutGateway = await getCashfreePayoutPublicMeta();
       res.json({
         ...snapshot,
+        payoutGateway,
         defaultDestination: {
           beneficiaryName: settings.accountHolderName || '',
           bankName: settings.bankName || '',
@@ -9970,6 +10469,7 @@ export async function createExpressApp(options?: {
         upiId?: string;
         notes?: string;
         saveAsDefault?: boolean;
+        requireLiveGateway?: boolean;
       };
 
       const transferMethod = String(body.transferMethod || '').trim().toLowerCase();
@@ -10013,6 +10513,71 @@ export async function createExpressApp(options?: {
         }
       }
 
+      const preSnapshot = await buildAdminCommissionPayoutSnapshot(db);
+      if (preSnapshot.summary.availableToTransferPaise <= 0) {
+        return res.status(400).json({ error: 'No available commission balance left to transfer right now.' });
+      }
+      if (parsedAmountPaise > preSnapshot.summary.availableToTransferPaise) {
+        return res.status(400).json({
+          error: `Transfer amount exceeds available commission balance (₹${(
+            preSnapshot.summary.availableToTransferPaise / 100
+          ).toFixed(2)}).`,
+        });
+      }
+
+      const payoutMeta = await getCashfreePayoutPublicMeta();
+      if (body.requireLiveGateway && payoutMeta.payoutsMode === 'none') {
+        return res.status(400).json({
+          error:
+            payoutMeta.statusHint ||
+            'Cashfree credentials are not configured. Save your Cashfree App ID & Secret Key under Platform UPI & Gateway settings first.',
+        });
+      }
+
+      const transferAttemptId = `RM_ADM_${transferMethod.toUpperCase()}_${Date.now().toString(36).toUpperCase()}_${crypto
+        .randomBytes(2)
+        .toString('hex')
+        .toUpperCase()}`;
+
+      let gatewayProvider: 'cashfree_payouts' | 'ledger' = 'ledger';
+      let gatewayTransferId = '';
+      let gatewayTransferStatus = 'LEDGER_RECORDED';
+      const customRef = String((body as { manualReference?: string }).manualReference || '')
+        .trim()
+        .slice(0, 64);
+      let finalTransferReference =
+        customRef ||
+        `RM-ADM-${transferMethod.toUpperCase()}-${Date.now()
+          .toString(36)
+          .toUpperCase()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+
+      if (payoutMeta.configured) {
+        const cfRes = await sendCashfreePayoutTransfer({
+          transferId: transferAttemptId,
+          amountPaise: parsedAmountPaise,
+          transferMode: transferMethod as 'neft' | 'upi',
+          beneficiarySeed: `admin_${req.authUser!.profileId}`,
+          beneficiaryName,
+          beneficiaryEmail: req.authUser!.email,
+          bankAccountNumber: transferMethod === 'neft' ? cleanAccountNumber : undefined,
+          bankIfsc: transferMethod === 'neft' ? cleanIfsc : undefined,
+          vpa: transferMethod === 'upi' ? cleanUpi : undefined,
+          remarks: cleanNotes || 'RideMitra Admin Commission Payout',
+        });
+
+        if (!cfRes.ok) {
+          return res.status(400).json({
+            error: cfRes.errorMessage || 'Cashfree Payouts rejected admin commission transfer.',
+            gatewayErrorCode: cfRes.errorCode,
+          });
+        }
+
+        gatewayProvider = 'cashfree_payouts';
+        gatewayTransferId = cfRes.cfTransferId;
+        gatewayTransferStatus = cfRes.status;
+        finalTransferReference = cfRes.utr || cfRes.transferId || finalTransferReference;
+      }
+
       const txResult = await db.transaction(async (tx) => {
         await tx.execute(sql`SELECT id FROM platform_payment_settings LIMIT 1 FOR UPDATE`);
         const currentSnapshot = await buildAdminCommissionPayoutSnapshot(tx);
@@ -10025,10 +10590,6 @@ export async function createExpressApp(options?: {
         }
 
         const now = new Date();
-        const transferReference = `RM-ADM-${transferMethod.toUpperCase()}-${Date.now()
-          .toString(36)
-          .toUpperCase()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
-
         const maskedAccount =
           transferMethod === 'neft' ? maskCredential(cleanAccountNumber, 2, 4) : cleanUpi;
 
@@ -10043,7 +10604,10 @@ export async function createExpressApp(options?: {
             bankAccountMasked: maskedAccount,
             bankIfsc: transferMethod === 'neft' ? cleanIfsc : 'UPI',
             upiId: transferMethod === 'upi' ? cleanUpi : '',
-            transferReference,
+            transferReference: finalTransferReference,
+            gatewayProvider,
+            gatewayTransferId,
+            gatewayTransferStatus,
             status: 'released', // Immediately released — zero pending or in_progress
             notes: cleanNotes,
             initiatedByProfileId: req.authUser!.profileId,
@@ -10092,7 +10656,10 @@ export async function createExpressApp(options?: {
               bankName: transferMethod === 'neft' ? cleanBankName : undefined,
               accountMasked: maskedAccount,
               bankIfsc: transferMethod === 'neft' ? cleanIfsc : 'UPI',
-              transferReference,
+              transferReference: finalTransferReference,
+              gatewayProvider,
+              gatewayTransferId,
+              gatewayTransferStatus,
               status: 'released',
             },
           },
@@ -10105,6 +10672,7 @@ export async function createExpressApp(options?: {
 
       res.json({
         ok: true,
+        livePayoutGatewayConfigured: payoutMeta.configured,
         payout: {
           ...txResult.created,
           settledAt: txResult.created.settledAt.toISOString(),
@@ -10897,6 +11465,10 @@ export async function createExpressApp(options?: {
 
     const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urlTags}\n</urlset>`;
     res.type('application/xml').send(xml);
+  });
+
+  app.get('/googleeb327e7b720b7cd9.html', (_req, res) => {
+    res.type('text/html').send('google-site-verification: googleeb327e7b720b7cd9.html');
   });
 
   // Vite dev middleware or static dist serving (skipped in Vercel serverless mode)

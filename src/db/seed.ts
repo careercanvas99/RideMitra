@@ -378,6 +378,15 @@ async function ensureCoreAuthSchema(): Promise<void> {
       if (!dpCols.has('immediate_sweep')) {
         await runOptionalDdl(sql`ALTER TABLE public.driver_payouts ADD COLUMN IF NOT EXISTS immediate_sweep boolean NOT NULL DEFAULT false`);
       }
+      if (!dpCols.has('gateway_provider')) {
+        await runOptionalDdl(sql`ALTER TABLE public.driver_payouts ADD COLUMN IF NOT EXISTS gateway_provider text NOT NULL DEFAULT 'ledger'`);
+      }
+      if (!dpCols.has('gateway_transfer_id')) {
+        await runOptionalDdl(sql`ALTER TABLE public.driver_payouts ADD COLUMN IF NOT EXISTS gateway_transfer_id text NOT NULL DEFAULT ''`);
+      }
+      if (!dpCols.has('gateway_transfer_status')) {
+        await runOptionalDdl(sql`ALTER TABLE public.driver_payouts ADD COLUMN IF NOT EXISTS gateway_transfer_status text NOT NULL DEFAULT ''`);
+      }
     }
 
     if (!existingTables.has('admin_commission_payouts')) {
@@ -393,6 +402,9 @@ async function ensureCoreAuthSchema(): Promise<void> {
           bank_ifsc text NOT NULL DEFAULT '',
           upi_id text NOT NULL DEFAULT '',
           transfer_reference text NOT NULL UNIQUE,
+          gateway_provider text NOT NULL DEFAULT 'ledger',
+          gateway_transfer_id text NOT NULL DEFAULT '',
+          gateway_transfer_status text NOT NULL DEFAULT '',
           status text NOT NULL DEFAULT 'released',
           notes text NOT NULL DEFAULT '',
           initiated_by_profile_id uuid REFERENCES public.profiles(id) ON DELETE SET NULL,
@@ -410,6 +422,24 @@ async function ensureCoreAuthSchema(): Promise<void> {
         CREATE INDEX IF NOT EXISTS admin_commission_payouts_method_idx
         ON public.admin_commission_payouts (transfer_method)
       `);
+    } else {
+      const acpColsRes = await db.execute(sql`
+        SELECT column_name
+        FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'admin_commission_payouts'
+      `);
+      const acpCols = new Set(
+        (acpColsRes.rows || []).map((r: any) => String(r.column_name || ''))
+      );
+      if (!acpCols.has('gateway_provider')) {
+        await runOptionalDdl(sql`ALTER TABLE public.admin_commission_payouts ADD COLUMN IF NOT EXISTS gateway_provider text NOT NULL DEFAULT 'ledger'`);
+      }
+      if (!acpCols.has('gateway_transfer_id')) {
+        await runOptionalDdl(sql`ALTER TABLE public.admin_commission_payouts ADD COLUMN IF NOT EXISTS gateway_transfer_id text NOT NULL DEFAULT ''`);
+      }
+      if (!acpCols.has('gateway_transfer_status')) {
+        await runOptionalDdl(sql`ALTER TABLE public.admin_commission_payouts ADD COLUMN IF NOT EXISTS gateway_transfer_status text NOT NULL DEFAULT ''`);
+      }
     }
 
     if (existingTables.has('rides')) {

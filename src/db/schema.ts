@@ -427,6 +427,9 @@ export const driverPayouts = pgTable('driver_payouts', {
   bankAccountMasked: text('bank_account_masked').default('').notNull(),
   bankIfscCode: text('bank_ifsc_code').default('').notNull(),
   upiOrBankRef: text('upi_or_bank_ref').default(''),
+  gatewayProvider: text('gateway_provider').default('ledger').notNull(), // 'cashfree_payouts' | 'ledger'
+  gatewayTransferId: text('gateway_transfer_id').default('').notNull(),
+  gatewayTransferStatus: text('gateway_transfer_status').default('').notNull(),
   failureReason: text('failure_reason').default('').notNull(),
   settledAt: timestamp('settled_at'),
   eodProcessedAt: timestamp('eod_processed_at'),
@@ -448,6 +451,9 @@ export const adminCommissionPayouts = pgTable(
     bankIfsc: text('bank_ifsc').default('').notNull(),
     upiId: text('upi_id').default('').notNull(),
     transferReference: text('transfer_reference').notNull().unique(),
+    gatewayProvider: text('gateway_provider').default('ledger').notNull(), // 'cashfree_payouts' | 'ledger'
+    gatewayTransferId: text('gateway_transfer_id').default('').notNull(),
+    gatewayTransferStatus: text('gateway_transfer_status').default('').notNull(),
     status: text('status').default('released').notNull(), // Always 'released' immediately (zero pending/in_progress)
     notes: text('notes').default('').notNull(),
     initiatedByProfileId: uuid('initiated_by_profile_id').references(() => profiles.id, {
