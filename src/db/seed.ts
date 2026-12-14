@@ -538,6 +538,33 @@ async function ensureCoreAuthSchema(): Promise<void> {
         created_at timestamptz NOT NULL DEFAULT now()
       )
     `);
+    await runOptionalDdl(sql`
+      CREATE TABLE IF NOT EXISTS public.email_gateway_configs (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        provider text NOT NULL UNIQUE DEFAULT 'smtp',
+        smtp_host text NOT NULL DEFAULT 'smtpout.secureserver.net',
+        smtp_port integer NOT NULL DEFAULT 465,
+        smtp_secure boolean NOT NULL DEFAULT true,
+        smtp_user text NOT NULL DEFAULT 'admin@ridemitra.live',
+        smtp_pass text NOT NULL DEFAULT '',
+        from_address text NOT NULL DEFAULT 'RideMitra <admin@ridemitra.live>',
+        support_smtp_host text NOT NULL DEFAULT 'smtp.gmail.com',
+        support_smtp_port integer NOT NULL DEFAULT 465,
+        support_smtp_secure boolean NOT NULL DEFAULT true,
+        support_smtp_user text NOT NULL DEFAULT 'info@ridemitra.live',
+        support_smtp_pass text NOT NULL DEFAULT '',
+        support_from_address text NOT NULL DEFAULT 'RideMitra Support <info@ridemitra.live>',
+        reply_to text NOT NULL DEFAULT 'info@ridemitra.live',
+        resend_api_key text NOT NULL DEFAULT '',
+        is_active boolean NOT NULL DEFAULT true,
+        updated_by uuid,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now()
+      )
+    `);
+    await runOptionalDdl(sql`ALTER TABLE public.email_gateway_configs ADD COLUMN IF NOT EXISTS support_smtp_host text NOT NULL DEFAULT 'smtp.gmail.com'`);
+    await runOptionalDdl(sql`ALTER TABLE public.email_gateway_configs ADD COLUMN IF NOT EXISTS support_smtp_port integer NOT NULL DEFAULT 465`);
+    await runOptionalDdl(sql`ALTER TABLE public.email_gateway_configs ADD COLUMN IF NOT EXISTS support_smtp_secure boolean NOT NULL DEFAULT true`);
   } catch (err) {
     console.warn('ensureCoreAuthSchema warning:', err instanceof Error ? err.message : err);
   }

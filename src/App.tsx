@@ -355,7 +355,9 @@ function AppShell({
             <p className="text-slate-400 leading-relaxed">
               Your Journey. Your People. Your Savings. Pan-India Shared Mobility Accessible From Anywhere Across India.
             </p>
-            <p className="text-[11px] text-slate-400">ridemitra.live · admin@ridemitra.live · INR (₹)</p>
+            <p className="text-[11px] text-slate-400">
+              ridemitra.live · info@ridemitra.live · admin@ridemitra.live · INR (₹)
+            </p>
           </div>
 
           <div className="space-y-2">

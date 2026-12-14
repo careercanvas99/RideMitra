@@ -17,6 +17,7 @@ import {
   KeyRound,
   Landmark,
   LifeBuoy,
+  Mail,
   Menu,
   Percent,
   QrCode,
@@ -335,12 +336,54 @@ export function AdminDashboard({
   const [emailStatus, setEmailStatus] = useState<{
     domain: string;
     adminEmail: string;
+    infoEmail?: string;
     fromAddress: string;
+    supportFromAddress?: string;
+    replyTo?: string;
     provider: string;
     configured: boolean;
+    source?: 'database' | 'env' | 'none';
+    smtpHost?: string;
+    smtpPort?: number;
+    smtpSecure?: boolean;
+    smtpUserMasked?: string;
+    supportSmtpHost?: string;
+    supportSmtpPort?: number;
+    supportSmtpSecure?: boolean;
+    supportSmtpUserMasked?: string;
+    hasSmtpPass?: boolean;
+    hasSupportPass?: boolean;
+    hasResendKey?: boolean;
+    adminMailboxConfigured?: boolean;
+    supportMailboxConfigured?: boolean;
   } | null>(null);
-  const [testEmailTo, setTestEmailTo] = useState('admin@ridemitra.live');
+  const [testEmailTo, setTestEmailTo] = useState('info@ridemitra.live');
+  const [testMailbox, setTestMailbox] = useState<'info' | 'admin'>('info');
   const [sendingTestEmail, setSendingTestEmail] = useState(false);
+
+  // Domain SMTP Configuration Form:
+  // 1) admin@ridemitra.live -> GoDaddy Email & Office (smtpout.secureserver.net:465 SSL)
+  // 2) info@ridemitra.live  -> Google Workspace (smtp.gmail.com:465 SSL)
+  const [smtpHostInput, setSmtpHostInput] = useState('smtpout.secureserver.net');
+  const [smtpPortInput, setSmtpPortInput] = useState('465');
+  const [smtpSecureInput, setSmtpSecureInput] = useState(true);
+  const [smtpUserInput, setSmtpUserInput] = useState('admin@ridemitra.live');
+  const [smtpPassInput, setSmtpPassInput] = useState('');
+  const [supportSmtpHostInput, setSupportSmtpHostInput] = useState('smtp.gmail.com');
+  const [supportSmtpPortInput, setSupportSmtpPortInput] = useState('465');
+  const [supportSmtpSecureInput, setSupportSmtpSecureInput] = useState(true);
+  const [supportSmtpUserInput, setSupportSmtpUserInput] = useState('info@ridemitra.live');
+  const [supportSmtpPassInput, setSupportSmtpPassInput] = useState('');
+  const [savingEmailConfig, setSavingEmailConfig] = useState(false);
+  const [emailConfigFeedback, setEmailConfigFeedback] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
+
+  // Support Tickets Filter State
+  const [ticketStatusFilter, setTicketStatusFilter] = useState('all');
+  const [ticketCategoryFilter, setTicketCategoryFilter] = useState('all');
+  const [ticketSearch, setTicketSearch] = useState('');
 
   // Tab search & filters for Users, Drivers, Rides, Bookings
   const [userSearch, setUserSearch] = useState('');
@@ -479,7 +522,24 @@ export function AdminDashboard({
       if (revRes?.ok) setReviews((await revRes.json()).reviews || []);
       if (tRes?.ok) setTickets((await tRes.json()).tickets || []);
       if (aRes?.ok) setAuditLogs((await aRes.json()).logs || []);
-      if (emRes?.ok) setEmailStatus(await emRes.json());
+      if (emRes?.ok) {
+        const emData = await emRes.json();
+        setEmailStatus(emData);
+        if (emData.smtpHost) {
+          setSmtpHostInput(emData.smtpHost);
+        }
+        if (emData.smtpPort) {
+          setSmtpPortInput(String(emData.smtpPort));
+          setSmtpSecureInput(Boolean(emData.smtpSecure));
+        }
+        if (emData.supportSmtpHost) {
+          setSupportSmtpHostInput(emData.supportSmtpHost);
+        }
+        if (emData.supportSmtpPort) {
+          setSupportSmtpPortInput(String(emData.supportSmtpPort));
+          setSupportSmtpSecureInput(Boolean(emData.supportSmtpSecure));
+        }
+      }
       if (txRes?.ok) {
         const txJson = await txRes.json();
         setDriverPayouts(Array.isArray(txJson.payouts) ? txJson.payouts : []);
@@ -1274,11 +1334,18 @@ export function AdminDashboard({
   const handleUpdateTicket = async (ticketId: string, status: string) => {
     const res = await authFetch(`/api/admin/support-tickets/${ticketId}`, {
       method: 'PATCH',
-      body: JSON.stringify({ status }),
+      body: JSON.stringify({ status, sendEmail: true }),
     });
+    const d = await res.json().catch(() => ({}));
     if (res.ok) {
-      showToast('Support ticket updated.', 'success');
+      if (d.emailSent) {
+        showToast(`Ticket updated & resolution email sent from ${d.fromAddress || 'info@ridemitra.live'}.`, 'success');
+      } else {
+        showToast('Support ticket updated (in-app alert sent to user).', 'success');
+      }
       loadAll();
+    } else {
+      showToast(d.error || 'Could not update ticket.', 'error');
     }
   };
 
@@ -1312,12 +1379,81 @@ export function AdminDashboard({
     }
   };
 
+  const handleApplyAdminPreset = (preset: 'godaddy_secureserver' | 'm365' | 'zoho_in' | 'hostinger') => {
+    if (preset === 'godaddy_secureserver') {
+      setSmtpHostInput('smtpout.secureserver.net');
+      setSmtpPortInput('465');
+      setSmtpSecureInput(true);
+    } else if (preset === 'm365') {
+      setSmtpHostInput('smtp.office365.com');
+      setSmtpPortInput('587');
+      setSmtpSecureInput(false);
+    } else if (preset === 'zoho_in') {
+      setSmtpHostInput('smtp.zoho.in');
+      setSmtpPortInput('465');
+      setSmtpSecureInput(true);
+    } else if (preset === 'hostinger') {
+      setSmtpHostInput('smtp.hostinger.com');
+      setSmtpPortInput('465');
+      setSmtpSecureInput(true);
+    }
+    setEmailConfigFeedback(null);
+  };
+
+  const handleSaveEmailConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingEmailConfig(true);
+    setEmailConfigFeedback(null);
+    try {
+      const portNum = Number(smtpPortInput) || 465;
+      const supportPortNum = Number(supportSmtpPortInput) || 465;
+      const res = await authFetch('/api/admin/email-config', {
+        method: 'PUT',
+        body: JSON.stringify({
+          provider: 'smtp',
+          smtpHost: smtpHostInput.trim() || 'smtpout.secureserver.net',
+          smtpPort: portNum,
+          smtpSecure: smtpSecureInput || portNum === 465,
+          smtpUser: smtpUserInput.trim() || 'admin@ridemitra.live',
+          smtpPass: smtpPassInput.trim() || undefined,
+          supportSmtpHost: supportSmtpHostInput.trim() || 'smtp.gmail.com',
+          supportSmtpPort: supportPortNum,
+          supportSmtpSecure: supportSmtpSecureInput || supportPortNum === 465,
+          supportSmtpUser: supportSmtpUserInput.trim() || 'info@ridemitra.live',
+          supportSmtpPass: supportSmtpPassInput.trim() || undefined,
+          fromAddress: `RideMitra <${smtpUserInput.trim() || 'admin@ridemitra.live'}>`,
+          supportFromAddress: `RideMitra Support <${supportSmtpUserInput.trim() || 'info@ridemitra.live'}>`,
+          replyTo: supportSmtpUserInput.trim() || 'info@ridemitra.live',
+        }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const msg = d.error || 'Could not verify or save SMTP mailbox configuration.';
+        setEmailConfigFeedback({ ok: false, message: msg });
+        showToast(msg, 'error');
+        return;
+      }
+      if (d.status) setEmailStatus(d.status);
+      setSmtpPassInput('');
+      setSupportSmtpPassInput('');
+      const msg = d.message || 'SMTP mailboxes verified & connected.';
+      setEmailConfigFeedback({ ok: true, message: msg });
+      showToast(msg, 'success');
+    } catch {
+      const msg = 'Network error saving domain email settings.';
+      setEmailConfigFeedback({ ok: false, message: msg });
+      showToast(msg, 'error');
+    } finally {
+      setSavingEmailConfig(false);
+    }
+  };
+
   const handleSendTestEmail = async () => {
     setSendingTestEmail(true);
     try {
       const res = await authFetch('/api/admin/email-test', {
         method: 'POST',
-        body: JSON.stringify({ to: testEmailTo }),
+        body: JSON.stringify({ to: testEmailTo, mailbox: testMailbox }),
       });
       const d = await res.json();
       if (res.ok) {
@@ -1790,11 +1926,18 @@ export function AdminDashboard({
         status: editTicketModal.status,
         priority: editTicketModal.priority,
         adminNotes: editTicketModal.adminNotes,
+        sendEmail: editTicketModal.sendEmail !== false,
       }),
     });
     const d = await res.json();
     if (res.ok) {
-      showToast('Support ticket saved.', 'success');
+      if (d.emailSent) {
+        showToast(`Ticket saved & resolution emailed from ${d.fromAddress || 'info@ridemitra.live'}.`, 'success');
+      } else if (editTicketModal.sendEmail !== false && d.emailError) {
+        showToast(`Ticket saved (in-app alert sent). Email note: ${d.emailError}`, 'info');
+      } else {
+        showToast('Support ticket saved & user notified.', 'success');
+      }
       setEditTicketModal(null);
       await loadAll();
     } else {
@@ -4766,147 +4909,491 @@ export function AdminDashboard({
         )}
 
         {/* TAB: SUPPORT TICKETS */}
-        {effectiveActiveTab === 'tickets' && (
-          <div className="bg-white rounded-2xl border border-slate-200 p-5 divide-y divide-slate-100">
-            {tickets.length === 0 && <div className="py-6 text-center text-xs text-slate-500">No support tickets found.</div>}
-            {tickets.map((t) => (
-              <div key={t.id} className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
-                <div>
-                  <div className="font-bold text-[#14213D]">{t.subject}</div>
-                  <div className="text-slate-500">
-                    {t.userName} ({t.userEmail}) · Category: {t.category} · Priority: {t.priority}
+        {effectiveActiveTab === 'tickets' && (() => {
+          const openCount = tickets.filter((t) => t.status === 'open').length;
+          const inReviewCount = tickets.filter((t) => t.status === 'in_review').length;
+          const resolvedCount = tickets.filter((t) => t.status === 'resolved' || t.status === 'closed').length;
+          const filteredTickets = tickets.filter((t) => {
+            if (ticketStatusFilter !== 'all' && t.status !== ticketStatusFilter) return false;
+            if (ticketCategoryFilter !== 'all' && t.category !== ticketCategoryFilter) return false;
+            const q = ticketSearch.trim().toLowerCase();
+            if (q) {
+              const hay = `${t.subject || ''} ${t.description || ''} ${t.userName || ''} ${t.userEmail || ''} ${t.id || ''}`.toLowerCase();
+              if (!hay.includes(q)) return false;
+            }
+            return true;
+          });
+
+          return (
+            <div className="space-y-4">
+              <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-base font-bold text-[#14213D]">Technical Support &amp; Issue Resolution Queue</h2>
+                    <p className="text-xs text-slate-500">
+                      New tickets alert <strong className="font-mono">info@ridemitra.live</strong> &amp; <strong className="font-mono">admin@ridemitra.live</strong>. Resolving a ticket emails the user from <strong className="font-mono">info@ridemitra.live</strong>.
+                    </p>
                   </div>
-                  <p className="text-slate-600 mt-1">{t.description}</p>
-                  {t.adminNotes && (
-                    <p className="text-[11px] text-[#20A66A] font-semibold mt-1">Admin Note: {t.adminNotes}</p>
-                  )}
+                  <div className="flex flex-wrap gap-2 text-xs">
+                    <span className="px-2.5 py-1 rounded-lg bg-amber-50 text-amber-800 font-semibold border border-amber-200">
+                      Open: {openCount}
+                    </span>
+                    <span className="px-2.5 py-1 rounded-lg bg-blue-50 text-blue-800 font-semibold border border-blue-200">
+                      In Review: {inReviewCount}
+                    </span>
+                    <span className="px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-800 font-semibold border border-emerald-200">
+                      Resolved: {resolvedCount}
+                    </span>
+                  </div>
                 </div>
-                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <input
+                    type="text"
+                    value={ticketSearch}
+                    onChange={(e) => setTicketSearch(e.target.value)}
+                    placeholder="Search ticket subject, user name, email..."
+                    className="h-9 px-3 rounded-xl border border-slate-200 text-xs"
+                  />
                   <select
-                    value={t.status}
-                    onChange={(e) => handleUpdateTicket(t.id, e.target.value)}
-                    className="h-9 px-2.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold"
+                    value={ticketStatusFilter}
+                    onChange={(e) => setTicketStatusFilter(e.target.value)}
+                    className="h-9 px-3 rounded-xl border border-slate-200 bg-white text-xs font-semibold"
                   >
+                    <option value="all">All Statuses</option>
                     <option value="open">Open</option>
                     <option value="in_review">In Review</option>
                     <option value="resolved">Resolved</option>
                     <option value="closed">Closed</option>
                   </select>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setEditTicketModal({
-                        id: t.id,
-                        subject: t.subject,
-                        status: t.status,
-                        priority: t.priority,
-                        adminNotes: t.adminNotes || '',
-                      })
-                    }
-                    className="px-2.5 py-1.5 rounded-lg border border-slate-200 text-[#14213D] font-semibold cursor-pointer"
+                  <select
+                    value={ticketCategoryFilter}
+                    onChange={(e) => setTicketCategoryFilter(e.target.value)}
+                    className="h-9 px-3 rounded-xl border border-slate-200 bg-white text-xs font-semibold"
                   >
-                    Edit
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setConfirmDelete({
-                        title: 'Delete Support Ticket',
-                        message: `Delete support ticket "${t.subject}"?`,
-                        endpoint: `/api/admin/support-tickets/${t.id}`,
-                      })
-                    }
-                    className="px-2.5 py-1.5 rounded-lg border border-red-200 text-red-700 font-semibold cursor-pointer"
-                  >
-                    Delete
-                  </button>
+                    <option value="all">All Categories</option>
+                    <option value="technical">Technical / App Issue</option>
+                    <option value="payment">Online Payment</option>
+                    <option value="refund">Refund Request</option>
+                    <option value="safety">Safety Report</option>
+                    <option value="driver_issue">Driver / Ride Concern</option>
+                    <option value="general">General Support</option>
+                  </select>
                 </div>
               </div>
-            ))}
-          </div>
-        )}
+
+              <div className="bg-white rounded-2xl border border-slate-200 p-5 divide-y divide-slate-100">
+                {filteredTickets.length === 0 && (
+                  <div className="py-6 text-center text-xs text-slate-500">No support tickets match the selected filters.</div>
+                )}
+                {filteredTickets.map((t) => (
+                  <div key={t.id} className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+                    <div className="space-y-1">
+                      <div className="font-bold text-[#14213D] flex flex-wrap items-center gap-2">
+                        <span>{t.subject}</span>
+                        <span className="font-mono text-[11px] font-normal text-slate-400">
+                          #{String(t.id).slice(0, 8).toUpperCase()}
+                        </span>
+                      </div>
+                      <div className="text-slate-500">
+                        {t.userName} ({t.userEmail}) · Category: <strong className="capitalize">{t.category}</strong> · Priority: <strong className="capitalize">{t.priority}</strong>
+                      </div>
+                      <p className="text-slate-600">{t.description}</p>
+                      {t.adminNotes && (
+                        <p className="text-[11px] text-[#20A66A] font-semibold">Resolution Note: {t.adminNotes}</p>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <select
+                        value={t.status}
+                        onChange={(e) => handleUpdateTicket(t.id, e.target.value)}
+                        className="h-9 px-2.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold"
+                      >
+                        <option value="open">Open</option>
+                        <option value="in_review">In Review</option>
+                        <option value="resolved">Resolved</option>
+                        <option value="closed">Closed</option>
+                      </select>
+                      {t.status !== 'resolved' && t.status !== 'closed' && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setEditTicketModal({
+                              id: t.id,
+                              subject: t.subject,
+                              userName: t.userName,
+                              userEmail: t.userEmail,
+                              status: 'resolved',
+                              priority: t.priority,
+                              adminNotes: t.adminNotes || '',
+                              sendEmail: true,
+                            })
+                          }
+                          className="px-2.5 py-1.5 rounded-lg bg-[#20A66A] hover:bg-[#1a8d59] text-white font-semibold cursor-pointer inline-flex items-center gap-1"
+                        >
+                          <Mail className="w-3.5 h-3.5" />
+                          <span>Resolve &amp; Email</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setEditTicketModal({
+                            id: t.id,
+                            subject: t.subject,
+                            userName: t.userName,
+                            userEmail: t.userEmail,
+                            status: t.status,
+                            priority: t.priority,
+                            adminNotes: t.adminNotes || '',
+                            sendEmail: true,
+                          })
+                        }
+                        className="px-2.5 py-1.5 rounded-lg border border-slate-200 text-[#14213D] font-semibold cursor-pointer"
+                      >
+                        Edit
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setConfirmDelete({
+                            title: 'Delete Support Ticket',
+                            message: `Delete support ticket "${t.subject}"?`,
+                            endpoint: `/api/admin/support-tickets/${t.id}`,
+                          })
+                        }
+                        className="px-2.5 py-1.5 rounded-lg border border-red-200 text-red-700 font-semibold cursor-pointer"
+                      >
+                        Delete
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          );
+        })()}
 
         {/* TAB: NOTIFICATIONS & EMAIL BROADCAST */}
         {effectiveActiveTab === 'notifications' && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-            <form
-              onSubmit={handleBroadcast}
-              className="lg:col-span-7 bg-white rounded-2xl border border-slate-200 p-6 space-y-4"
-            >
-              <div className="space-y-1">
-                <h2 className="text-base font-bold text-[#14213D]">
-                  Email &amp; In-App Broadcast to All Users
-                </h2>
-                <p className="text-xs text-slate-500">
-                  Send platform updates to all active RideMitra riders &amp; drivers via in-app notification and official domain email (<strong>{emailStatus?.adminEmail || 'admin@ridemitra.live'}</strong>).
-                </p>
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-slate-600 mb-1">Update Subject / Title</label>
-                <input
-                  type="text"
-                  required
-                  value={bcTitle}
-                  onChange={(e) => setBcTitle(e.target.value)}
-                  placeholder="e.g. RideMitra Live Pan-India Launch & New Highway Corridors"
-                  className="w-full h-11 px-3 rounded-xl border border-slate-200 text-sm"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-slate-600 mb-1">Message Body</label>
-                <textarea
-                  rows={4}
-                  required
-                  value={bcBody}
-                  onChange={(e) => setBcBody(e.target.value)}
-                  placeholder="Write your announcement or service update for all RideMitra users..."
-                  className="w-full p-3 rounded-xl border border-slate-200 text-sm"
-                />
-              </div>
-
-              <label className="flex items-center gap-2.5 text-xs font-medium text-[#14213D] cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={bcSendEmail}
-                  onChange={(e) => setBcSendEmail(e.target.checked)}
-                  className="w-4 h-4 rounded border-slate-300 text-[#20A66A]"
-                />
-                <span>
-                  Also email all active registered users from{' '}
-                  <strong className="font-mono">{emailStatus?.adminEmail || 'admin@ridemitra.live'}</strong>
-                </span>
-              </label>
-
-              {broadcastResult && (
-                <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3.5 text-xs text-emerald-900 space-y-1">
-                  <div className="font-bold">Broadcast Dispatched</div>
-                  <div>In-app alerts delivered: {broadcastResult.sentCount}</div>
-                  <div>
-                    Email recipients matched: {broadcastResult.totalEmailRecipients} · Emails sent:{' '}
-                    <strong>{broadcastResult.emailedCount}</strong>
-                    {broadcastResult.emailFailedCount > 0 ? ` · Failed: ${broadcastResult.emailFailedCount}` : ''}
-                  </div>
-                  {!broadcastResult.mailConfigured && (
-                    <div className="text-amber-800 pt-1">
-                      Note: Server SMTP / Resend Secrets are not set yet, so only in-app notifications were created.
-                    </div>
-                  )}
-                </div>
-              )}
-
-              <button
-                type="submit"
-                disabled={sendingBroadcast}
-                className="px-5 py-2.5 rounded-xl bg-[#14213D] hover:bg-[#1e2f54] disabled:opacity-60 text-white text-sm font-semibold cursor-pointer"
+            <div className="lg:col-span-7 space-y-6">
+              {/* Connect admin@ridemitra.live (GoDaddy Email & Office) & info@ridemitra.live (Google Workspace) */}
+              <form
+                onSubmit={handleSaveEmailConfig}
+                className="bg-white rounded-2xl border border-slate-200 p-6 space-y-5"
               >
-                {sendingBroadcast ? 'Sending Update...' : 'Send Update to All Users'}
-              </button>
-            </form>
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-base font-bold text-[#14213D] flex items-center gap-2">
+                      <Mail className="w-4 h-4 text-[#20A66A]" />
+                      <span>Domain SMTP Setup (GoDaddy + Google Workspace)</span>
+                    </h2>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Pre-configured from your DNS screenshots: <strong>admin@ridemitra.live</strong> via GoDaddy Email &amp; Office (<code className="font-mono">smtpout.secureserver.net</code>) and <strong>info@ridemitra.live</strong> via Google Workspace (<code className="font-mono">smtp.gmail.com</code>).
+                    </p>
+                  </div>
+                  <span
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold shrink-0 ${
+                      emailStatus?.configured
+                        ? 'bg-emerald-50 text-[#20A66A] border border-emerald-200'
+                        : 'bg-amber-50 text-amber-800 border border-amber-200'
+                    }`}
+                  >
+                    {emailStatus?.configured ? 'SMTP Connected' : 'Password Needed'}
+                  </span>
+                </div>
+
+                {/* Mailbox 1: admin@ridemitra.live (GoDaddy Email & Office) */}
+                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="text-xs font-bold text-[#14213D]">
+                        1. admin@ridemitra.live — GoDaddy Email &amp; Office (Trips, Admin &amp; Broadcasts)
+                      </div>
+                      <div className="text-[11px] text-slate-500">
+                        MX: <code className="font-mono">smtp.secureserver.net</code> · Outgoing SMTP: <code className="font-mono">smtpout.secureserver.net</code>
+                      </div>
+                    </div>
+                    <span
+                      className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${
+                        emailStatus?.adminMailboxConfigured
+                          ? 'bg-emerald-100 text-[#166534]'
+                          : 'bg-amber-100 text-amber-800'
+                      }`}
+                    >
+                      {emailStatus?.adminMailboxConfigured ? 'Connected' : 'Enter Password'}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap gap-1.5">
+                    {[
+                      { id: 'godaddy_secureserver' as const, label: 'GoDaddy Workspace (smtpout.secureserver.net)' },
+                      { id: 'm365' as const, label: 'Microsoft 365 (smtp.office365.com)' },
+                      { id: 'zoho_in' as const, label: 'Zoho India' },
+                      { id: 'hostinger' as const, label: 'Hostinger' },
+                    ].map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() => handleApplyAdminPreset(p.id)}
+                        className="px-2 py-1 rounded-lg bg-white border border-slate-200 hover:border-[#20A66A] text-[11px] font-semibold text-[#14213D] cursor-pointer"
+                      >
+                        {p.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div className="sm:col-span-2">
+                      <label className="block text-xs font-semibold text-slate-600 mb-1">Admin SMTP Host</label>
+                      <input
+                        type="text"
+                        required
+                        value={smtpHostInput}
+                        onChange={(e) => setSmtpHostInput(e.target.value)}
+                        placeholder="smtpout.secureserver.net"
+                        className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-xs font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-600 mb-1">Port &amp; SSL</label>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="number"
+                          required
+                          value={smtpPortInput}
+                          onChange={(e) => {
+                            setSmtpPortInput(e.target.value);
+                            if (e.target.value === '465') setSmtpSecureInput(true);
+                            if (e.target.value === '587') setSmtpSecureInput(false);
+                          }}
+                          className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-xs font-mono"
+                        />
+                        <label className="flex items-center gap-1 text-[11px] text-slate-600 shrink-0 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={smtpSecureInput}
+                            onChange={(e) => setSmtpSecureInput(e.target.checked)}
+                          />
+                          <span>SSL</span>
+                        </label>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-600 mb-1">Admin Mailbox Email</label>
+                      <input
+                        type="email"
+                        required
+                        value={smtpUserInput}
+                        onChange={(e) => setSmtpUserInput(e.target.value)}
+                        className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-xs font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-600 mb-1">
+                        admin@ Password {emailStatus?.hasSmtpPass ? '(Saved)' : ''}
+                      </label>
+                      <input
+                        type="password"
+                        value={smtpPassInput}
+                        onChange={(e) => setSmtpPassInput(e.target.value)}
+                        placeholder={emailStatus?.hasSmtpPass ? 'Leave blank to keep saved password' : 'Enter GoDaddy email password'}
+                        className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-xs"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                {/* Mailbox 2: info@ridemitra.live (Google Workspace) */}
+                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="text-xs font-bold text-[#14213D]">
+                        2. info@ridemitra.live — Google Workspace (Support Tickets &amp; Resolutions)
+                      </div>
+                      <div className="text-[11px] text-slate-500">
+                        MX: <code className="font-mono">smtp.google.com</code> · Outgoing SMTP: <code className="font-mono">smtp.gmail.com:465</code> (Use a 16-char Google App Password)
+                      </div>
+                    </div>
+                    <span
+                      className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${
+                        emailStatus?.supportMailboxConfigured
+                          ? 'bg-emerald-100 text-[#166534]'
+                          : 'bg-amber-100 text-amber-800'
+                      }`}
+                    >
+                      {emailStatus?.supportMailboxConfigured ? 'Connected' : 'Enter App Password'}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div className="sm:col-span-2">
+                      <label className="block text-xs font-semibold text-slate-600 mb-1">Support SMTP Host</label>
+                      <input
+                        type="text"
+                        required
+                        value={supportSmtpHostInput}
+                        onChange={(e) => setSupportSmtpHostInput(e.target.value)}
+                        placeholder="smtp.gmail.com"
+                        className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-xs font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-600 mb-1">Port &amp; SSL</label>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="number"
+                          required
+                          value={supportSmtpPortInput}
+                          onChange={(e) => {
+                            setSupportSmtpPortInput(e.target.value);
+                            if (e.target.value === '465') setSupportSmtpSecureInput(true);
+                            if (e.target.value === '587') setSupportSmtpSecureInput(false);
+                          }}
+                          className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-xs font-mono"
+                        />
+                        <label className="flex items-center gap-1 text-[11px] text-slate-600 shrink-0 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={supportSmtpSecureInput}
+                            onChange={(e) => setSupportSmtpSecureInput(e.target.checked)}
+                          />
+                          <span>SSL</span>
+                        </label>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-600 mb-1">Support Mailbox Email</label>
+                      <input
+                        type="email"
+                        required
+                        value={supportSmtpUserInput}
+                        onChange={(e) => setSupportSmtpUserInput(e.target.value)}
+                        className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-xs font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-600 mb-1">
+                        info@ Google App Password {emailStatus?.hasSupportPass ? '(Saved)' : ''}
+                      </label>
+                      <input
+                        type="password"
+                        value={supportSmtpPassInput}
+                        onChange={(e) => setSupportSmtpPassInput(e.target.value)}
+                        placeholder={emailStatus?.hasSupportPass ? 'Leave blank to keep saved password' : '16-char Google App Password'}
+                        className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-xs"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                {emailConfigFeedback && (
+                  <div
+                    className={`rounded-xl border p-3 text-xs ${
+                      emailConfigFeedback.ok
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                        : 'bg-red-50 border-red-200 text-red-900'
+                    }`}
+                  >
+                    {emailConfigFeedback.message}
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={savingEmailConfig}
+                  className="px-5 py-2.5 rounded-xl bg-[#20A66A] hover:bg-[#1a8d59] disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
+                >
+                  {savingEmailConfig ? 'Verifying SMTP Connections...' : 'Verify & Connect Configured Mailboxes'}
+                </button>
+              </form>
+
+              {/* Broadcast form */}
+              <form
+                onSubmit={handleBroadcast}
+                className="bg-white rounded-2xl border border-slate-200 p-6 space-y-4"
+              >
+                <div className="space-y-1">
+                  <h2 className="text-base font-bold text-[#14213D]">
+                    Email &amp; In-App Broadcast to All Users
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    Send platform updates to all active RideMitra riders &amp; drivers via in-app notification and official domain email (<strong>{emailStatus?.adminEmail || 'admin@ridemitra.live'}</strong>).
+                  </p>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">Update Subject / Title</label>
+                  <input
+                    type="text"
+                    required
+                    value={bcTitle}
+                    onChange={(e) => setBcTitle(e.target.value)}
+                    placeholder="e.g. RideMitra Live Pan-India Launch & New Highway Corridors"
+                    className="w-full h-11 px-3 rounded-xl border border-slate-200 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">Message Body</label>
+                  <textarea
+                    rows={4}
+                    required
+                    value={bcBody}
+                    onChange={(e) => setBcBody(e.target.value)}
+                    placeholder="Write your announcement or service update for all RideMitra users..."
+                    className="w-full p-3 rounded-xl border border-slate-200 text-sm"
+                  />
+                </div>
+
+                <label className="flex items-center gap-2.5 text-xs font-medium text-[#14213D] cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={bcSendEmail}
+                    onChange={(e) => setBcSendEmail(e.target.checked)}
+                    className="w-4 h-4 rounded border-slate-300 text-[#20A66A]"
+                  />
+                  <span>
+                    Also email all active registered users from{' '}
+                    <strong className="font-mono">{emailStatus?.adminEmail || 'admin@ridemitra.live'}</strong>
+                  </span>
+                </label>
+
+                {broadcastResult && (
+                  <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3.5 text-xs text-emerald-900 space-y-1">
+                    <div className="font-bold">Broadcast Dispatched</div>
+                    <div>In-app alerts delivered: {broadcastResult.sentCount}</div>
+                    <div>
+                      Email recipients matched: {broadcastResult.totalEmailRecipients} · Emails sent:{' '}
+                      <strong>{broadcastResult.emailedCount}</strong>
+                      {broadcastResult.emailFailedCount > 0 ? ` · Failed: ${broadcastResult.emailFailedCount}` : ''}
+                    </div>
+                    {!broadcastResult.mailConfigured && (
+                      <div className="text-amber-800 pt-1">
+                        Note: Domain SMTP credentials are not connected yet, so only in-app notifications were created.
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={sendingBroadcast}
+                  className="px-5 py-2.5 rounded-xl bg-[#14213D] hover:bg-[#1e2f54] disabled:opacity-60 text-white text-sm font-semibold cursor-pointer"
+                >
+                  {sendingBroadcast ? 'Sending Update...' : 'Send Update to All Users'}
+                </button>
+              </form>
+            </div>
 
             <div className="lg:col-span-5 bg-white rounded-2xl border border-slate-200 p-6 space-y-4">
               <h3 className="text-sm font-bold text-[#14213D]">
-                Domain &amp; Automated Trip Email Status
+                Domain &amp; Support Mailbox Routing Status
               </h3>
               <div className="divide-y divide-slate-100 text-xs">
                 <div className="py-2.5 flex justify-between gap-2">
@@ -4916,46 +5403,46 @@ export function AdminDashboard({
                   </span>
                 </div>
                 <div className="py-2.5 flex justify-between gap-2">
-                  <span className="text-slate-600">Admin Sender Email</span>
-                  <span className="font-mono font-semibold text-[#14213D]">
-                    {emailStatus?.adminEmail || 'admin@ridemitra.live'}
+                  <span className="text-slate-600">admin@ridemitra.live (GoDaddy)</span>
+                  <span className={`font-mono font-semibold ${emailStatus?.adminMailboxConfigured ? 'text-[#20A66A]' : 'text-amber-700'}`}>
+                    {emailStatus?.smtpHost || 'smtpout.secureserver.net'} · {emailStatus?.adminMailboxConfigured ? 'Connected' : 'Password Needed'}
                   </span>
                 </div>
                 <div className="py-2.5 flex justify-between gap-2">
-                  <span className="text-slate-600">Mail Transport</span>
-                  <span
-                    className={`font-semibold ${
-                      emailStatus?.configured ? 'text-[#20A66A]' : 'text-amber-700'
-                    }`}
-                  >
-                    {emailStatus?.configured
-                      ? `Connected (${emailStatus.provider.toUpperCase()})`
-                      : 'Awaiting SMTP / Resend Secrets'}
+                  <span className="text-slate-600">info@ridemitra.live (Google)</span>
+                  <span className={`font-mono font-semibold ${emailStatus?.supportMailboxConfigured ? 'text-[#20A66A]' : 'text-amber-700'}`}>
+                    {emailStatus?.supportSmtpHost || 'smtp.gmail.com'} · {emailStatus?.supportMailboxConfigured ? 'Connected' : 'App Password Needed'}
                   </span>
                 </div>
               </div>
 
               <div className="rounded-xl bg-slate-50 border border-slate-200 p-3.5 text-xs text-slate-600 space-y-1.5">
-                <div className="font-semibold text-[#14213D]">Automated Email Triggers Active:</div>
+                <div className="font-semibold text-[#14213D]">Active Automated Email Workflows:</div>
                 <ul className="list-disc pl-4 space-y-1">
-                  <li>Rider Trip Details &amp; Payment Receipt on Booking / Confirmation / Cancellation</li>
-                  <li>Driver Offer-a-Ride Confirmation &amp; Booking Alerts</li>
-                  <li>Welcome &amp; Security Password Reset Emails</li>
+                  <li><strong>Trip Created:</strong> Full trip details emailed to <strong>admin@ridemitra.live</strong> &amp; the Driver</li>
+                  <li><strong>Trip Updated / Started / Completed / Cancelled / Onboarded / Dropped Off:</strong> Updated respective trip emails sent to <strong>Driver</strong>, <strong>Passenger(s)</strong> &amp; <strong>Admin</strong></li>
+                  <li><strong>Support Tickets &amp; Contact Form:</strong> Alerts sent to <strong>info@</strong> &amp; <strong>admin@ridemitra.live</strong> + user receipt</li>
+                  <li><strong>Ticket Resolutions:</strong> Resolution notes emailed to user from <strong>info@ridemitra.live</strong></li>
                 </ul>
               </div>
 
-              {!emailStatus?.configured && (
-                <div className="rounded-xl bg-amber-50 border border-amber-200 p-3 text-xs text-amber-900">
-                  Add <code className="font-mono">SMTP_HOST</code>, <code className="font-mono">SMTP_PORT</code>,{' '}
-                  <code className="font-mono">SMTP_USER</code>, <code className="font-mono">SMTP_PASS</code>, and{' '}
-                  <code className="font-mono">SMTP_FROM="RideMitra &lt;admin@ridemitra.live&gt;"</code> (or{' '}
-                  <code className="font-mono">RESEND_API_KEY</code>) in AI Studio Secrets to send live emails.
-                </div>
-              )}
-
-              <div className="space-y-2 pt-1">
-                <label className="block text-xs font-semibold text-slate-600">Send Test Email</label>
+              <div className="space-y-2.5 pt-1 border-t border-slate-100">
+                <label className="block text-xs font-semibold text-slate-600">Send Verification Test Email</label>
                 <div className="flex gap-2">
+                  <select
+                    value={testMailbox}
+                    onChange={(e) => {
+                      const next = e.target.value === 'admin' ? 'admin' : 'info';
+                      setTestMailbox(next);
+                      if (testEmailTo === 'admin@ridemitra.live' || testEmailTo === 'info@ridemitra.live') {
+                        setTestEmailTo(next === 'info' ? 'info@ridemitra.live' : 'admin@ridemitra.live');
+                      }
+                    }}
+                    className="h-10 px-2.5 rounded-xl border border-slate-200 bg-white text-xs font-mono font-semibold"
+                  >
+                    <option value="info">From info@</option>
+                    <option value="admin">From admin@</option>
+                  </select>
                   <input
                     type="email"
                     value={testEmailTo}
@@ -4987,9 +5474,9 @@ export function AdminDashboard({
                 <span className="font-semibold text-[#14213D]">Pan-India · All States &amp; Union Territories</span>
               </div>
               <div className="py-3 flex justify-between">
-                <span className="text-slate-600">Official Domain &amp; Admin Mail ID</span>
+                <span className="text-slate-600">Official Domain &amp; Support Mailboxes</span>
                 <span className="font-mono font-semibold text-[#14213D]">
-                  {emailStatus?.domain || 'ridemitra.live'} · {emailStatus?.adminEmail || 'admin@ridemitra.live'}
+                  {emailStatus?.domain || 'ridemitra.live'} · {emailStatus?.infoEmail || 'info@ridemitra.live'} · {emailStatus?.adminEmail || 'admin@ridemitra.live'}
                 </span>
               </div>
               <div className="py-3 flex justify-between">
@@ -6356,7 +6843,15 @@ export function AdminDashboard({
       {editTicketModal && (
         <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
           <form onSubmit={handleSaveTicketEdit} className="bg-white rounded-2xl border border-slate-200 w-full max-w-md p-6 space-y-4 text-xs">
-            <h3 className="text-base font-bold text-[#14213D]">Edit Support Ticket: {editTicketModal.subject}</h3>
+            <div>
+              <h3 className="text-base font-bold text-[#14213D]">Resolve / Update Support Ticket</h3>
+              <p className="text-xs text-slate-500 mt-0.5">{editTicketModal.subject}</p>
+              {editTicketModal.userEmail && (
+                <p className="text-[11px] font-mono text-slate-500 mt-0.5">
+                  User: {editTicketModal.userName || 'Member'} ({editTicketModal.userEmail})
+                </p>
+              )}
+            </div>
             <div className="grid grid-cols-2 gap-3">
               <div>
                 <label className="block font-semibold text-slate-600 mb-1">Status</label>
@@ -6391,15 +6886,27 @@ export function AdminDashboard({
                 rows={3}
                 value={editTicketModal.adminNotes}
                 onChange={(e) => setEditTicketModal({ ...editTicketModal, adminNotes: e.target.value })}
+                placeholder="Write the solution or steps taken to resolve this issue..."
                 className="w-full p-2.5 rounded-xl border border-slate-200 text-sm"
               />
             </div>
+            <label className="flex items-center gap-2 text-xs font-medium text-[#14213D] cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={editTicketModal.sendEmail !== false}
+                onChange={(e) => setEditTicketModal({ ...editTicketModal, sendEmail: e.target.checked })}
+                className="w-4 h-4 rounded border-slate-300 text-[#20A66A]"
+              />
+              <span>
+                Send resolution email to user from <strong className="font-mono">info@ridemitra.live</strong>
+              </span>
+            </label>
             <div className="flex justify-end gap-2">
               <button type="button" onClick={() => setEditTicketModal(null)} className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-semibold cursor-pointer">
                 Cancel
               </button>
               <button type="submit" className="px-4 py-2 rounded-xl bg-[#20A66A] text-white text-xs font-semibold cursor-pointer">
-                Save Ticket
+                Save &amp; Notify User
               </button>
             </div>
           </form>

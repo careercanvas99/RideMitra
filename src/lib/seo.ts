@@ -46,7 +46,7 @@ const PUBLIC_PAGE_META: Record<string, SeoMetaEntry> = {
   contact: {
     title: 'Contact RideMitra – Pan-India Carpool Support Desk',
     description:
-      'Reach the RideMitra support desk at admin@ridemitra.live for ride assistance, safety reporting, and pan-India carpooling inquiries.',
+      'Reach RideMitra Technical Support at info@ridemitra.live and Operations at admin@ridemitra.live for ride assistance, ticket resolution, and safety reporting.',
     indexable: true,
   },
   terms: {

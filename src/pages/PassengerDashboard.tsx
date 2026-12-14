@@ -162,7 +162,7 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
   const [ticketSubject, setTicketSubject] = useState('');
   const [ticketDesc, setTicketDesc] = useState('');
   const [tickets, setTickets] = useState<
-    Array<{ id: string; subject: string; status: string; category: string; createdAt: string }>
+    Array<{ id: string; subject: string; status: string; category: string; adminNotes?: string | null; createdAt: string }>
   >([]);
 
   // Live GPS Tracking, Share Trip, SOS & Report Suspicious User states
@@ -573,7 +573,7 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
       }
       setTicketSubject('');
       setTicketDesc('');
-      showToast('Support ticket submitted to Trust & Safety team.', 'success');
+      showToast('Ticket submitted & routed to info@ridemitra.live / admin@ridemitra.live.', 'success');
       loadData();
     } catch {
       showToast('Error submitting ticket.', 'error');
@@ -1472,8 +1472,11 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                 >
                   <h2 className="text-lg font-bold text-[#14213D] flex items-center gap-2">
                     <ShieldAlert className="w-5 h-5 text-[#20A66A]" />
-                    <span>Report Safety Issue or Raise Support Ticket</span>
+                    <span>Report Technical / Safety Issue or Raise Support Ticket</span>
                   </h2>
+                  <p className="text-xs text-slate-500">
+                    All tickets are routed directly to <strong>info@ridemitra.live</strong> &amp; <strong>admin@ridemitra.live</strong>. Updates and resolutions are emailed to your registered address.
+                  </p>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div>
                       <label className="block text-xs font-semibold text-slate-600 mb-1">Category</label>
@@ -1482,6 +1485,7 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                         onChange={(e) => setTicketCategory(e.target.value)}
                         className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-white text-sm"
                       >
+                        <option value="technical">Technical / App Issue</option>
                         <option value="safety">Safety / Report User</option>
                         <option value="payment">Online Payment Issue</option>
                         <option value="refund">Refund Request</option>
@@ -1508,7 +1512,7 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                       required
                       value={ticketDesc}
                       onChange={(e) => setTicketDesc(e.target.value)}
-                      placeholder="Provide trip details, booking ID, Order Reference ID, or user concern..."
+                      placeholder="Provide trip details, booking ID, Order Reference ID, or technical issue..."
                       className="w-full p-3 rounded-xl border border-slate-200 text-sm"
                     />
                   </div>
@@ -1525,14 +1529,23 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                     <h3 className="text-sm font-bold text-[#14213D]">Your Tickets</h3>
                     <div className="divide-y divide-slate-100">
                       {tickets.map((t) => (
-                        <div key={t.id} className="py-2.5 flex items-center justify-between text-xs">
-                          <div>
-                            <div className="font-semibold text-[#172033]">{t.subject}</div>
-                            <div className="text-slate-500 capitalize">
-                              {t.category} · {new Date(t.createdAt).toLocaleDateString('en-IN')}
+                        <div key={t.id} className="py-3 space-y-1.5 text-xs">
+                          <div className="flex items-center justify-between gap-2">
+                            <div>
+                              <div className="font-semibold text-[#172033]">{t.subject}</div>
+                              <div className="text-slate-500 capitalize">
+                                {t.category} · {new Date(t.createdAt).toLocaleDateString('en-IN')}
+                              </div>
                             </div>
+                            <span className="font-semibold capitalize text-[#20A66A]">
+                              {String(t.status || '').replace(/_/g, ' ')}
+                            </span>
                           </div>
-                          <span className="font-semibold capitalize text-[#20A66A]">{t.status}</span>
+                          {t.adminNotes && (
+                            <div className="rounded-lg bg-emerald-50 border border-emerald-200 px-3 py-2 text-[11px] text-emerald-900">
+                              <strong>Resolution from Support (info@ridemitra.live):</strong> {t.adminNotes}
+                            </div>
+                          )}
                         </div>
                       ))}
                     </div>

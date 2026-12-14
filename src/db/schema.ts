@@ -483,6 +483,29 @@ export const paymentGatewayConfigs = pgTable('payment_gateway_configs', {
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
 
+export const emailGatewayConfigs = pgTable('email_gateway_configs', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  provider: text('provider').default('smtp').notNull().unique(), // 'smtp' | 'resend'
+  smtpHost: text('smtp_host').default('smtpout.secureserver.net').notNull(), // admin@ridemitra.live (GoDaddy Email & Office)
+  smtpPort: integer('smtp_port').default(465).notNull(),
+  smtpSecure: boolean('smtp_secure').default(true).notNull(),
+  smtpUser: text('smtp_user').default('admin@ridemitra.live').notNull(),
+  smtpPass: text('smtp_pass').default('').notNull(),
+  fromAddress: text('from_address').default('RideMitra <admin@ridemitra.live>').notNull(),
+  supportSmtpHost: text('support_smtp_host').default('smtp.gmail.com').notNull(), // info@ridemitra.live (Google Workspace)
+  supportSmtpPort: integer('support_smtp_port').default(465).notNull(),
+  supportSmtpSecure: boolean('support_smtp_secure').default(true).notNull(),
+  supportSmtpUser: text('support_smtp_user').default('info@ridemitra.live').notNull(),
+  supportSmtpPass: text('support_smtp_pass').default('').notNull(),
+  supportFromAddress: text('support_from_address').default('RideMitra Support <info@ridemitra.live>').notNull(),
+  replyTo: text('reply_to').default('info@ridemitra.live').notNull(),
+  resendApiKey: text('resend_api_key').default('').notNull(),
+  isActive: boolean('is_active').default(true).notNull(),
+  updatedBy: uuid('updated_by'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
 export const reviews = pgTable('reviews', {
   id: uuid('id').defaultRandom().primaryKey(),
   bookingId: uuid('booking_id')
