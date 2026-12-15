@@ -1,5 +1,11 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Car, Clock, Filter, Map as MapIcon, Repeat, ShieldCheck, Star, Zap } from 'lucide-react';
+import { Car, Clock, ExternalLink, Filter, Map as MapIcon, Navigation, Repeat, ShieldCheck, Star, Zap } from 'lucide-react';
+import {
+  BackgroundRouteDistance,
+  buildGoogleMapsDirectionsUrl,
+  formatDurationCompact,
+  RouteMetrics,
+} from '../components/BackgroundRouteDistance';
 import { LocationInput } from '../components/LocationInput';
 import { MapsView } from '../components/MapsView';
 import { BookingModal } from '../components/BookingModal';
@@ -42,6 +48,7 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
   const [detailRide, setDetailRide] = useState<RideListing | null>(null);
   const [bookingRide, setBookingRide] = useState<RideListing | null>(null);
   const [showMapOnMobile, setShowMapOnMobile] = useState(false);
+  const [searchRouteMetrics, setSearchRouteMetrics] = useState<RouteMetrics | null>(null);
 
   const handleFromInput = (val: string) => {
     setFrom(val);
@@ -82,7 +89,9 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
       const res = await fetch(`/api/rides?${qs.toString()}`);
       if (res.ok) {
         const data = await res.json();
-        const list: RideListing[] = data.rides || [];
+        const list: RideListing[] = (data.rides || []).filter(
+          (r: RideListing) => !r.isDemo && !r.driver?.isDemo
+        );
         setRides(list);
         if (list.length > 0) setSelectedRide(list[0]);
         else setSelectedRide(null);
@@ -103,8 +112,22 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
     fetchRides();
   };
 
+  const searchDirectionsUrl = buildGoogleMapsDirectionsUrl({
+    origin: fromLoc,
+    destination: toLoc,
+    originText: from,
+    destinationText: to,
+  });
+
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6 pb-20">
+      <BackgroundRouteDistance
+        origin={fromLoc}
+        destination={toLoc}
+        mapsEnabled={mapsEnabled}
+        onMetricsChange={setSearchRouteMetrics}
+      />
+
       {/* Search Bar */}
       <form
         onSubmit={handleSearchForm}
@@ -188,6 +211,27 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
             Reset
           </button>
         </div>
+        {(searchRouteMetrics || searchDirectionsUrl) && (
+          <div className="sm:col-span-2 lg:col-span-12 pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="text-slate-600 font-medium tabular-nums">
+              {searchRouteMetrics
+                ? `Route distance: ${searchRouteMetrics.distanceKm} km · Est. ${formatDurationCompact(searchRouteMetrics.durationMinutes)}${searchRouteMetrics.source === 'google_maps' ? ' (Google Maps)' : ''}`
+                : `${from || 'Origin'} → ${to || 'Destination'}`}
+            </span>
+            {searchDirectionsUrl && (
+              <a
+                href={searchDirectionsUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 font-semibold text-[#20A66A] hover:text-[#14213D]"
+              >
+                <Navigation className="w-3.5 h-3.5" />
+                <span>Navigate in Google Maps</span>
+                <ExternalLink className="w-3 h-3" />
+              </a>
+            )}
+          </div>
+        )}
       </form>
 
       {/* Main Content Split: Filters + Results + Map */}
@@ -453,6 +497,25 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
                       </div>
 
                       <div className="flex items-center gap-2 shrink-0">
+                        {(() => {
+                          const rideMapsUrl = buildGoogleMapsDirectionsUrl({
+                            origin: { lat: ride.originLat, lng: ride.originLng },
+                            destination: { lat: ride.destinationLat, lng: ride.destinationLng },
+                            stops: ride.stops.map((s) => ({ lat: s.lat, lng: s.lng })),
+                          });
+                          return rideMapsUrl ? (
+                            <a
+                              href={rideMapsUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              onClick={(e) => e.stopPropagation()}
+                              className="px-3 py-2 rounded-xl border border-slate-200 hover:border-[#20A66A] text-[#14213D] text-xs font-semibold inline-flex items-center gap-1 transition-colors"
+                            >
+                              <Navigation className="w-3.5 h-3.5 text-[#20A66A]" />
+                              <span>Maps</span>
+                            </a>
+                          ) : null;
+                        })()}
                         <button
                           type="button"
                           onClick={(e) => {
@@ -495,7 +558,7 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
                 lng: selectedRide.originLng,
                 label: selectedRide.originCity,
               }
-            : { lat: 21.1458, lng: 79.0882, label: 'All India' };
+            : { lat: 17.385, lng: 78.4867, label: 'Hyderabad' };
           const activeDestination = showSearchRoute
             ? fromLoc && toLoc
               ? toLoc
@@ -582,6 +645,28 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
                   quotaExceeded={quotaExceeded}
                 />
 
+                {(() => {
+                  const mapDirectionsUrl = buildGoogleMapsDirectionsUrl({
+                    origin: activeOrigin,
+                    destination: activeDestination,
+                    stops: activeStops,
+                  });
+                  return mapDirectionsUrl ? (
+                    <div className="flex justify-end">
+                      <a
+                        href={mapDirectionsUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 text-xs font-semibold text-[#20A66A] hover:underline"
+                      >
+                        <Navigation className="w-3.5 h-3.5" />
+                        <span>Open Directions in Google Maps</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    </div>
+                  ) : null;
+                })()}
+
                 {!showSearchRoute && selectedRide && (
                   <div className="text-xs text-slate-600 space-y-1.5 pt-1">
                     <div>
@@ -589,6 +674,9 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
                     </div>
                     <div>
                       <span className="font-semibold text-[#14213D]">Drop-off:</span> {selectedRide.destinationAddress}
+                    </div>
+                    <div>
+                      <span className="font-semibold text-[#14213D]">Distance:</span> {selectedRide.distanceKm} km
                     </div>
                     <div>
                       <span className="font-semibold text-[#14213D]">Luggage:</span> {selectedRide.luggageAllowance}

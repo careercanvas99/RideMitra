@@ -1,5 +1,9 @@
 import React, { useState } from 'react';
-import { Car, Clock, Plus, Repeat, ShieldCheck, Trash2 } from 'lucide-react';
+import { Car, Clock, ExternalLink, Navigation, Plus, Repeat, ShieldCheck, Trash2 } from 'lucide-react';
+import {
+  BackgroundRouteDistance,
+  buildGoogleMapsDirectionsUrl,
+} from '../components/BackgroundRouteDistance';
 import { LocationInput, SelectedLocation } from '../components/LocationInput';
 import { MapsView } from '../components/MapsView';
 import { useAuth } from '../context/AuthContext';
@@ -326,8 +330,26 @@ export function OfferRidePage({ mapsEnabled, quotaExceeded, onNavigate }: OfferR
     driverProfile.accountStatus === 'payment_verification' ||
     (driverProfile.unpaidCompletedRidesCount || 0) >= 2;
 
+  const offerDirectionsUrl = buildGoogleMapsDirectionsUrl({
+    origin: { lat: originLoc.lat, lng: originLoc.lng, label: originCity },
+    destination: { lat: destLoc.lat, lng: destLoc.lng, label: destCity },
+    stops: stopPoints,
+  });
+
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 py-8 pb-20 space-y-6">
+      <BackgroundRouteDistance
+        origin={{ lat: originLoc.lat, lng: originLoc.lng, label: originCity }}
+        destination={{ lat: destLoc.lat, lng: destLoc.lng, label: destCity }}
+        stops={stopPoints}
+        mapsEnabled={mapsEnabled}
+        onMetricsChange={(metrics) => {
+          if (metrics) {
+            setDistanceKm(metrics.distanceKm);
+            setDurationMinutes(metrics.durationMinutes);
+          }
+        }}
+      />
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold text-[#14213D]">Offer a Shared Ride</h1>
@@ -519,8 +541,22 @@ export function OfferRidePage({ mapsEnabled, quotaExceeded, onNavigate }: OfferR
                 ₹{(pricePerSeatInr * availableSeats).toLocaleString('en-IN')}
               </span>
             </div>
-            <div className="font-mono tabular-nums text-slate-600">
-              Est. {distanceKm} km · {Math.floor(durationMinutes / 60)}h {durationMinutes % 60}m
+            <div className="flex flex-wrap items-center gap-3 font-mono tabular-nums text-slate-600">
+              <span>
+                Est. {distanceKm} km · {Math.floor(durationMinutes / 60)}h {durationMinutes % 60}m
+              </span>
+              {offerDirectionsUrl && (
+                <a
+                  href={offerDirectionsUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="font-sans inline-flex items-center gap-1 font-semibold text-[#20A66A] hover:underline"
+                >
+                  <Navigation className="w-3.5 h-3.5" />
+                  <span>Google Maps</span>
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+              )}
             </div>
           </div>
 

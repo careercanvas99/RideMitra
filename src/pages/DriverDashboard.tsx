@@ -8,6 +8,7 @@ import {
   Clock,
   CreditCard,
   Download,
+  ExternalLink,
   Eye,
   FileCheck2,
   IndianRupee,
@@ -26,12 +27,14 @@ import {
   X,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { buildGoogleMapsDirectionsUrl } from '../components/BackgroundRouteDistance';
 import {
   DRIVER_RESTRICTION_MESSAGE,
   DRIVER_VERIFICATION_MESSAGE,
   DRIVER_WARNING_MESSAGE,
   formatINR,
 } from '../lib/commission';
+import { findCityCoordinates, haversineDistanceKm } from '../lib/indianCities';
 import { supabase } from '../lib/supabaseClient';
 import {
   AppPage,
@@ -84,6 +87,11 @@ interface DriverDashboardData {
     id: string;
     originCity: string;
     destinationCity: string;
+    originLat?: number;
+    originLng?: number;
+    destinationLat?: number;
+    destinationLng?: number;
+    distanceKm?: number;
     departureTime: string;
     startedAt?: string | null;
     completedAt?: string | null;
@@ -247,7 +255,17 @@ function getTripStartWindowInfo(departureTimeIso: string, nowMs: number = Date.n
   };
 }
 
-export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) => void }) {
+export type DriverTab = 'earnings' | 'wallet' | 'tripwise' | 'rides' | 'documents';
+
+export function DriverDashboard({
+  onNavigate,
+  requestedTab,
+  onTabChange,
+}: {
+  onNavigate: (page: AppPage) => void;
+  requestedTab?: DriverTab;
+  onTabChange?: (tab: DriverTab) => void;
+}) {
   const { authUser, profile, authFetch, refreshProfile, showToast, systemStatus } = useAuth();
   const gwName = systemStatus.paymentGatewayName || 'Online Payment';
   const [data, setData] = useState<DriverDashboardData | null>(null);
@@ -269,9 +287,18 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
   const [tripwiseSearch, setTripwiseSearch] = useState('');
   const [tripwiseStatusFilter, setTripwiseStatusFilter] = useState('all');
   const [loading, setLoading] = useState(true);
-  const [activeTab, setActiveTab] = useState<
-    'earnings' | 'wallet' | 'tripwise' | 'rides' | 'documents'
-  >('earnings');
+  const [activeTab, setActiveTab] = useState<DriverTab>(requestedTab || 'earnings');
+
+  useEffect(() => {
+    if (requestedTab) {
+      setActiveTab(requestedTab);
+    }
+  }, [requestedTab]);
+
+  const selectTab = (nextTab: DriverTab) => {
+    setActiveTab(nextTab);
+    onTabChange?.(nextTab);
+  };
   const [walletStatusFilter, setWalletStatusFilter] = useState<
     'all' | 'pending' | 'payment_verification' | 'paid' | 'reversed'
   >('all');
@@ -1115,7 +1142,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
           type="button"
           role="tab"
           aria-selected={activeTab === 'earnings'}
-          onClick={() => setActiveTab('earnings')}
+          onClick={() => selectTab('earnings')}
           className={`px-4 py-2 rounded-lg text-xs font-semibold whitespace-nowrap inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
             activeTab === 'earnings'
               ? 'bg-white text-[#14213D] shadow-sm'
@@ -1134,7 +1161,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
           type="button"
           role="tab"
           aria-selected={activeTab === 'wallet'}
-          onClick={() => setActiveTab('wallet')}
+          onClick={() => selectTab('wallet')}
           className={`px-4 py-2 rounded-lg text-xs font-semibold whitespace-nowrap inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
             activeTab === 'wallet'
               ? 'bg-white text-[#14213D] shadow-sm'
@@ -1153,7 +1180,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
           type="button"
           role="tab"
           aria-selected={activeTab === 'tripwise'}
-          onClick={() => setActiveTab('tripwise')}
+          onClick={() => selectTab('tripwise')}
           className={`px-4 py-2 rounded-lg text-xs font-semibold whitespace-nowrap inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
             activeTab === 'tripwise'
               ? 'bg-white text-[#14213D] shadow-sm'
@@ -1167,7 +1194,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
           type="button"
           role="tab"
           aria-selected={activeTab === 'rides'}
-          onClick={() => setActiveTab('rides')}
+          onClick={() => selectTab('rides')}
           className={`px-4 py-2 rounded-lg text-xs font-semibold whitespace-nowrap inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
             activeTab === 'rides'
               ? 'bg-white text-[#14213D] shadow-sm'
@@ -1180,7 +1207,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
           type="button"
           role="tab"
           aria-selected={activeTab === 'documents'}
-          onClick={() => setActiveTab('documents')}
+          onClick={() => selectTab('documents')}
           className={`px-4 py-2 rounded-lg text-xs font-semibold whitespace-nowrap inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
             activeTab === 'documents'
               ? 'bg-white text-[#14213D] shadow-sm'
@@ -2156,6 +2183,21 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
                   const onboardedCount = paxList.filter((p) => p.onboardingStatus === 'onboarded').length;
                   const droppedCount = paxList.filter((p) => p.onboardingStatus === 'dropped_off').length;
 
+                  const oCoords = findCityCoordinates(r.originCity);
+                  const dCoords = findCityCoordinates(r.destinationCity);
+                  const oLat = r.originLat ?? oCoords.lat;
+                  const oLng = r.originLng ?? oCoords.lng;
+                  const dLat = r.destinationLat ?? dCoords.lat;
+                  const dLng = r.destinationLng ?? dCoords.lng;
+                  const rideDistanceKm =
+                    Number(r.distanceKm) > 0
+                      ? Number(r.distanceKm)
+                      : haversineDistanceKm(oLat, oLng, dLat, dLng);
+                  const rideGmapsUrl = buildGoogleMapsDirectionsUrl({
+                    origin: { lat: oLat, lng: oLng },
+                    destination: { lat: dLat, lng: dLng },
+                  });
+
                   return (
                     <div key={r.id} className="py-4 space-y-3">
                       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -2168,7 +2210,7 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
                               dateStyle: 'medium',
                               timeStyle: 'short',
                             })}{' '}
-                            · {r.availableSeats}/{r.totalSeats} seats open ·{' '}
+                            · {rideDistanceKm} km · {r.availableSeats}/{r.totalSeats} seats open ·{' '}
                             <span className="font-mono font-semibold text-[#14213D]">
                               {formatINR(r.pricePerSeatPaise)}
                             </span>{' '}
@@ -2190,6 +2232,17 @@ export function DriverDashboard({ onNavigate }: { onNavigate: (page: AppPage) =>
                           )}
                         </div>
                         <div className="flex flex-wrap gap-2">
+                          {rideGmapsUrl && (
+                            <a
+                              href={rideGmapsUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="px-3 py-1.5 rounded-lg border border-slate-200 text-[#14213D] hover:border-[#20A66A] text-xs font-semibold inline-flex items-center gap-1"
+                            >
+                              <Navigation className="w-3 h-3 text-[#20A66A]" /> Google Maps
+                              <ExternalLink className="w-3 h-3" />
+                            </a>
+                          )}
                           {r.status === 'scheduled' && (
                             <>
                               <button

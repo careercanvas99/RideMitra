@@ -80,32 +80,79 @@ function GoogleRouteLayer({ origin, destination, stops = [], onRouteCalculated }
   const map = useMap();
   const routesLib = useMapsLibrary('routes');
   const polylinesRef = useRef<MapsPolylineLike[]>([]);
+  const lastFetchedKeyRef = useRef<string | null>(null);
+  const inFlightRef = useRef<{
+    key: string;
+    promise: Promise<{ routes?: ComputedRouteLike[] }>;
+  } | null>(null);
+  const stopsRef = useRef(stops);
+  const onRouteCalculatedRef = useRef(onRouteCalculated);
   const [routeSummary, setRouteSummary] = useState<{ km: number; mins: number; alts: number } | null>(null);
 
   useEffect(() => {
-    if (!routesLib || !map || !origin || !destination) return;
+    stopsRef.current = stops;
+    onRouteCalculatedRef.current = onRouteCalculated;
+  });
 
-    polylinesRef.current.forEach((p) => p.setMap(null));
-    polylinesRef.current = [];
+  const originLat = origin.lat;
+  const originLng = origin.lng;
+  const destLat = destination.lat;
+  const destLng = destination.lng;
+  const stopsKey = stops.map((s) => `${s.lat.toFixed(4)},${s.lng.toFixed(4)}`).join('|');
 
-    const intermediates = stops.map((s) => ({
-      location: { lat: s.lat, lng: s.lng },
-    }));
+  useEffect(() => {
+    if (!routesLib || !map) {
+      polylinesRef.current.forEach((p) => p.setMap(null));
+      return;
+    }
 
-    const request: Record<string, unknown> = {
-      origin: { lat: origin.lat, lng: origin.lng },
-      destination: { lat: destination.lat, lng: destination.lng },
-      intermediates: intermediates.length > 0 ? intermediates : undefined,
-      travelMode: 'DRIVING',
-      provideRouteAlternatives: intermediates.length === 0,
-      fields: ['path', 'distanceMeters', 'durationMillis', 'viewport'],
-    };
+    const requestKey = `${originLat.toFixed(5)},${originLng.toFixed(5)}->${stopsKey}->${destLat.toFixed(5)},${destLng.toFixed(5)}`;
+    if (lastFetchedKeyRef.current === requestKey) {
+      polylinesRef.current.forEach((p) => p.setMap(map));
+      return;
+    }
 
     let cancelled = false;
-    (routesLib as unknown as { Route: { computeRoutes: (req: Record<string, unknown>) => Promise<{ routes?: ComputedRouteLike[] }> } }).Route
-      .computeRoutes(request)
+    let activePromise: Promise<{ routes?: ComputedRouteLike[] }>;
+
+    if (inFlightRef.current?.key === requestKey) {
+      activePromise = inFlightRef.current.promise;
+    } else {
+      polylinesRef.current.forEach((p) => p.setMap(null));
+      polylinesRef.current = [];
+      lastFetchedKeyRef.current = null;
+
+      const intermediates = stopsRef.current.map((s) => ({
+        location: { lat: s.lat, lng: s.lng },
+      }));
+
+      const request: Record<string, unknown> = {
+        origin: { lat: originLat, lng: originLng },
+        destination: { lat: destLat, lng: destLng },
+        intermediates: intermediates.length > 0 ? intermediates : undefined,
+        travelMode: 'DRIVING',
+        provideRouteAlternatives: intermediates.length === 0,
+        fields: ['path', 'distanceMeters', 'durationMillis', 'viewport'],
+      };
+
+      activePromise = (
+        routesLib as unknown as {
+          Route: {
+            computeRoutes: (req: Record<string, unknown>) => Promise<{ routes?: ComputedRouteLike[] }>;
+          };
+        }
+      ).Route.computeRoutes(request);
+      inFlightRef.current = { key: requestKey, promise: activePromise };
+    }
+
+    activePromise
       .then((res) => {
-        if (cancelled || !res?.routes?.length) return;
+        if (cancelled) return;
+        if (inFlightRef.current?.key === requestKey) {
+          inFlightRef.current = null;
+        }
+        lastFetchedKeyRef.current = requestKey;
+        if (!res?.routes?.length) return;
         const routes = res.routes;
         const created: MapsPolylineLike[] = [];
 
@@ -135,13 +182,18 @@ function GoogleRouteLayer({ origin, destination, stops = [], onRouteCalculated }
         const km = Math.max(1, Math.round((primary.distanceMeters || 0) / 1000));
         const mins = Math.max(10, Math.round((primary.durationMillis || 0) / 60000));
         setRouteSummary({ km, mins, alts: Math.max(0, routes.length - 1) });
-        onRouteCalculated?.({
+        onRouteCalculatedRef.current?.({
           distanceKm: km,
           durationMinutes: mins,
           alternativeCount: Math.max(0, routes.length - 1),
         });
       })
       .catch((err: unknown) => {
+        if (cancelled) return;
+        if (inFlightRef.current?.key === requestKey) {
+          inFlightRef.current = null;
+        }
+        lastFetchedKeyRef.current = requestKey;
         const msg = err instanceof Error ? err.message : String(err);
         if (msg.includes('RESOURCE_EXHAUSTED') || msg.includes('OVER_QUERY_LIMIT') || msg.includes('429')) {
           window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
@@ -150,10 +202,15 @@ function GoogleRouteLayer({ origin, destination, stops = [], onRouteCalculated }
 
     return () => {
       cancelled = true;
+    };
+  }, [routesLib, map, originLat, originLng, destLat, destLng, stopsKey]);
+
+  useEffect(() => {
+    return () => {
       polylinesRef.current.forEach((p) => p.setMap(null));
       polylinesRef.current = [];
     };
-  }, [routesLib, map, origin.lat, origin.lng, destination.lat, destination.lng, stops.length]);
+  }, []);
 
   const fallbackKm = haversineDistanceKm(origin.lat, origin.lng, destination.lat, destination.lng);
   const fallbackMins = Math.max(20, Math.round((fallbackKm / 62) * 60));
@@ -243,8 +300,8 @@ function FallbackCorridorMap({
     };
   };
 
-  const pOrig = origin ? project(origin.lat, origin.lng) : project(28.6139, 77.209);
-  const pDest = destination ? project(destination.lat, destination.lng) : project(19.076, 72.8777);
+  const pOrig = origin ? project(origin.lat, origin.lng) : project(17.385, 78.4867);
+  const pDest = destination ? project(destination.lat, destination.lng) : project(12.9716, 77.5946);
   const hrs = Math.floor(fallbackMins / 60);
   const mins = fallbackMins % 60;
   const googleNavUrl = origin && destination ? buildGoogleMapsNavUrl(origin, destination, stops) : null;
@@ -406,7 +463,7 @@ function LiveGoogleMapView(props: MapsViewProps) {
 
   const defaultCenter = origin
     ? { lat: origin.lat, lng: origin.lng }
-    : { lat: 21.1458, lng: 79.0882 };
+    : { lat: 17.385, lng: 78.4867 };
 
   return (
     <div className={`relative w-full ${heightClass} rounded-2xl overflow-hidden border border-slate-200 bg-slate-100`}>

@@ -6,22 +6,117 @@ import { Navbar } from './components/Navbar';
 import { HomePage } from './pages/HomePage';
 import { FindRidePage } from './pages/FindRidePage';
 import { OfferRidePage } from './pages/OfferRidePage';
-import { PassengerDashboard } from './pages/PassengerDashboard';
-import { DriverDashboard } from './pages/DriverDashboard';
-import { AdminDashboard, AdminTab } from './pages/AdminDashboard';
-import { InfoPage } from './pages/InfoPages';
+import { PassengerDashboard, PassengerTab } from './pages/PassengerDashboard';
 import {
-  ForgotPasswordPage,
-  LoginPage,
-  RegisterPage,
-  ResetPasswordPage,
-} from './pages/AuthFlowPages';
+  PassengerHistoryPage,
+  PassengerPaymentsPage,
+  PassengerProfilePage,
+  PassengerSupportPage,
+  PassengerUpcomingPage,
+} from './pages/PassengerSectionPages';
+import { DriverDashboard, DriverTab } from './pages/DriverDashboard';
+import {
+  DriverDocumentsPage,
+  DriverEarningsPage,
+  DriverRidesPage,
+  DriverTripwisePage,
+  DriverWalletPage,
+} from './pages/DriverSectionPages';
+import { AdminDashboard, AdminTab } from './pages/AdminDashboard';
+import {
+  AdminAuditPage,
+  AdminBookingsPage,
+  AdminCommissionsPage,
+  AdminDriversPage,
+  AdminNotificationsPage,
+  AdminOverviewPage,
+  AdminPassengersPage,
+  AdminRefundsPage,
+  AdminReportsPage,
+  AdminReviewsPage,
+  AdminRidesPage,
+  AdminSettingsPage,
+  AdminSosSafetyPage,
+  AdminTeamRolesPage,
+  AdminTicketsPage,
+  AdminTripwisePaymentsPage,
+  AdminUpiSettingsPage,
+  AdminUsersPage,
+  AdminVerificationsPage,
+} from './pages/AdminSectionPages';
+import { HowItWorksPage } from './pages/HowItWorksPage';
+import { SafetyPage } from './pages/SafetyPage';
+import { AboutPage } from './pages/AboutPage';
+import { ContactPage } from './pages/ContactPage';
+import { TermsPage } from './pages/TermsPage';
+import { PrivacyPage } from './pages/PrivacyPage';
+import { RefundPolicyPage } from './pages/RefundPolicyPage';
+import { LoginPage } from './pages/LoginPage';
+import { RegisterPage } from './pages/RegisterPage';
+import { ForgotPasswordPage } from './pages/ForgotPasswordPage';
+import { ResetPasswordPage } from './pages/ResetPasswordPage';
 import { UserDashboardPage } from './pages/UserDashboardPage';
 import { LiveTripSharePage } from './pages/LiveTripSharePage';
 import { applyPageSeo } from './lib/seo';
 import { AppPage } from './types/ridemitra';
 
-const PROTECTED_PAGES: AppPage[] = ['dashboard', 'passenger', 'driver', 'offer', 'admin'];
+const PASSENGER_SECTION_PAGES: Record<string, PassengerTab> = {
+  'passenger-upcoming': 'upcoming',
+  'passenger-payments': 'payments',
+  'passenger-history': 'history',
+  'passenger-profile': 'profile',
+  'passenger-support': 'support',
+};
+
+const DRIVER_SECTION_PAGES: Record<string, DriverTab> = {
+  'driver-earnings': 'earnings',
+  'driver-wallet': 'wallet',
+  'driver-tripwise': 'tripwise',
+  'driver-rides': 'rides',
+  'driver-documents': 'documents',
+};
+
+const ADMIN_SECTION_PAGES: Record<string, AdminTab> = {
+  'admin-dashboard': 'dashboard',
+  'admin-team-roles': 'team-roles',
+  'admin-tripwise-payments': 'tripwise-payments',
+  'admin-verifications': 'verifications',
+  'admin-refunds': 'refunds',
+  'admin-commissions': 'commissions',
+  'admin-upi-settings': 'upi-settings',
+  'admin-drivers': 'drivers',
+  'admin-rides': 'rides',
+  'admin-bookings': 'bookings',
+  'admin-reports': 'reports',
+  'admin-users': 'users',
+  'admin-passengers': 'passengers',
+  'admin-reviews': 'reviews',
+  'admin-sos-safety': 'sos-safety',
+  'admin-tickets': 'tickets',
+  'admin-notifications': 'notifications',
+  'admin-settings': 'settings',
+  'admin-audit': 'audit',
+};
+
+const PROTECTED_PAGES: AppPage[] = [
+  'dashboard',
+  'passenger',
+  'passenger-upcoming',
+  'passenger-payments',
+  'passenger-history',
+  'passenger-profile',
+  'passenger-support',
+  'driver',
+  'driver-earnings',
+  'driver-wallet',
+  'driver-tripwise',
+  'driver-rides',
+  'driver-documents',
+  'offer',
+  'admin',
+  ...(Object.keys(ADMIN_SECTION_PAGES) as AppPage[]),
+];
+
 const PUBLIC_URL_PAGES: AppPage[] = [
   'home',
   'find',
@@ -33,7 +128,72 @@ const PUBLIC_URL_PAGES: AppPage[] = [
   'terms',
   'privacy',
   'refund-policy',
+  'login',
+  'register',
+  'forgot-password',
+  'reset-password',
 ];
+
+const ALL_VALID_PAGES: Set<string> = new Set([
+  ...PUBLIC_URL_PAGES,
+  ...PROTECTED_PAGES,
+  'live-trip',
+]);
+
+function isAdminPage(page: AppPage): boolean {
+  return page === 'admin' || page in ADMIN_SECTION_PAGES;
+}
+
+function resolvePageFromUrl(params: URLSearchParams, hashParams?: URLSearchParams): {
+  page: AppPage;
+  adminTab: AdminTab;
+  passengerTab: PassengerTab;
+  driverTab: DriverTab;
+  trackToken: string;
+  cfOrderId: string;
+} {
+  const pageParam = params.get('page') || '';
+  const tabParam = params.get('tab') || '';
+  const trackToken = params.get('track') || '';
+  const cfOrderId = params.get('cf_order_id') || '';
+  const isRecovery =
+    params.get('type') === 'recovery' || hashParams?.get('type') === 'recovery';
+
+  let page: AppPage = 'home';
+  let adminTab: AdminTab = 'dashboard';
+  let passengerTab: PassengerTab = 'upcoming';
+  let driverTab: DriverTab = 'earnings';
+
+  if (trackToken) {
+    page = 'live-trip';
+  } else if (cfOrderId) {
+    page = cfOrderId.startsWith('RM_CF_COMM_') ? 'driver' : 'passenger';
+  } else if (isRecovery || pageParam === 'reset-password') {
+    page = 'reset-password';
+  } else if (pageParam && ALL_VALID_PAGES.has(pageParam)) {
+    page = pageParam as AppPage;
+  }
+
+  if (page in PASSENGER_SECTION_PAGES) {
+    passengerTab = PASSENGER_SECTION_PAGES[page];
+  } else if (page === 'passenger' && tabParam && Object.values(PASSENGER_SECTION_PAGES).includes(tabParam as PassengerTab)) {
+    passengerTab = tabParam as PassengerTab;
+  }
+
+  if (page in DRIVER_SECTION_PAGES) {
+    driverTab = DRIVER_SECTION_PAGES[page];
+  } else if (page === 'driver' && tabParam && Object.values(DRIVER_SECTION_PAGES).includes(tabParam as DriverTab)) {
+    driverTab = tabParam as DriverTab;
+  }
+
+  if (page in ADMIN_SECTION_PAGES) {
+    adminTab = ADMIN_SECTION_PAGES[page];
+  } else if (page === 'admin' && tabParam && Object.values(ADMIN_SECTION_PAGES).includes(tabParam as AdminTab)) {
+    adminTab = tabParam as AdminTab;
+  }
+
+  return { page, adminTab, passengerTab, driverTab, trackToken, cfOrderId };
+}
 
 function AppShell({
   mapsEnabled,
@@ -59,39 +219,10 @@ function AppShell({
   const [initialUrlState] = useState(() => {
     const params = new URLSearchParams(window.location.search);
     const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
-    const pageParam = params.get('page') || '';
-    const trackToken = params.get('track') || '';
-    const cfOrderId = params.get('cf_order_id') || '';
-    const isRecovery =
-      params.get('type') === 'recovery' || hashParams.get('type') === 'recovery';
-
-    let startPage: AppPage = 'home';
-    if (trackToken) startPage = 'live-trip';
-    else if (cfOrderId) {
-      startPage = cfOrderId.startsWith('RM_CF_COMM_') ? 'driver' : 'passenger';
-    }
-    else if (isRecovery || pageParam === 'reset-password') startPage = 'reset-password';
-    else if (pageParam === 'forgot-password') startPage = 'forgot-password';
-    else if (pageParam === 'register') startPage = 'register';
-    else if (pageParam === 'login') startPage = 'login';
-    else if (pageParam === 'find') startPage = 'find';
-    else if (pageParam === 'how-it-works') startPage = 'how-it-works';
-    else if (pageParam === 'safety') startPage = 'safety';
-    else if (pageParam === 'about') startPage = 'about';
-    else if (pageParam === 'contact') startPage = 'contact';
-    else if (pageParam === 'terms') startPage = 'terms';
-    else if (pageParam === 'privacy') startPage = 'privacy';
-    else if (pageParam === 'refund-policy') startPage = 'refund-policy';
-    else if (pageParam === 'dashboard') startPage = 'dashboard';
-    else if (pageParam === 'passenger') startPage = 'passenger';
-    else if (pageParam === 'driver') startPage = 'driver';
-    else if (pageParam === 'offer') startPage = 'offer';
-    else if (pageParam === 'admin') startPage = 'admin';
+    const resolved = resolvePageFromUrl(params, hashParams);
 
     return {
-      startPage,
-      trackToken,
-      cfOrderId,
+      ...resolved,
       initialSearch: {
         from: params.get('from') || '',
         to: params.get('to') || '',
@@ -101,9 +232,11 @@ function AppShell({
     };
   });
 
-  const [currentPage, setCurrentPage] = useState<AppPage>(initialUrlState.startPage);
+  const [currentPage, setCurrentPage] = useState<AppPage>(initialUrlState.page);
   const [activeTrackToken, setActiveTrackToken] = useState<string>(initialUrlState.trackToken);
-  const [adminRequestedTab, setAdminRequestedTab] = useState<AdminTab>('dashboard');
+  const [adminRequestedTab, setAdminRequestedTab] = useState<AdminTab>(initialUrlState.adminTab);
+  const [passengerRequestedTab, setPassengerRequestedTab] = useState<PassengerTab>(initialUrlState.passengerTab);
+  const [driverRequestedTab, setDriverRequestedTab] = useState<DriverTab>(initialUrlState.driverTab);
   const [searchParams, setSearchParams] = useState(initialUrlState.initialSearch);
 
   const isSuperAdmin = Array.isArray(roles) && roles.includes('super_admin');
@@ -117,25 +250,23 @@ function AppShell({
   useEffect(() => {
     const onPopState = () => {
       const p = new URLSearchParams(window.location.search);
-      const nextPage = (p.get('page') || 'home') as AppPage;
-      const track = p.get('track') || '';
-      if (track) {
-        setActiveTrackToken(track);
+      const resolved = resolvePageFromUrl(p);
+      if (resolved.trackToken) {
+        setActiveTrackToken(resolved.trackToken);
         setCurrentPage('live-trip');
         return;
       }
-      if (PUBLIC_URL_PAGES.includes(nextPage)) {
-        setCurrentPage(nextPage);
-        if (nextPage === 'find') {
-          setSearchParams({
-            from: p.get('from') || '',
-            to: p.get('to') || '',
-            date: p.get('date') || '',
-            seats: Math.max(1, Math.min(4, Number(p.get('seats') || 1) || 1)),
-          });
-        }
-      } else {
-        setCurrentPage('home');
+      setAdminRequestedTab(resolved.adminTab);
+      setPassengerRequestedTab(resolved.passengerTab);
+      setDriverRequestedTab(resolved.driverTab);
+      setCurrentPage(resolved.page);
+      if (resolved.page === 'find') {
+        setSearchParams({
+          from: p.get('from') || '',
+          to: p.get('to') || '',
+          date: p.get('date') || '',
+          seats: Math.max(1, Math.min(4, Number(p.get('seats') || 1) || 1)),
+        });
       }
     };
     window.addEventListener('popstate', onPopState);
@@ -191,7 +322,7 @@ function AppShell({
       setCurrentPage('login');
       return;
     }
-    if (authUser && profile && currentPage === 'admin' && !hasAdminAccess) {
+    if (authUser && profile && isAdminPage(currentPage) && !hasAdminAccess) {
       showToast('Administrator permissions are required to access the Admin Console.', 'error');
       setCurrentPage('dashboard');
     }
@@ -210,33 +341,70 @@ function AppShell({
     return () => window.removeEventListener('ridemitra:open-live-track', onOpenLiveTrack);
   }, []);
 
-  const navigate = (page: AppPage, adminTab?: AdminTab) => {
-    if (adminTab) {
-      setAdminRequestedTab(adminTab);
+  const pushPageUrl = (page: AppPage) => {
+    const nextUrl = page === 'home' ? '/' : `/?page=${encodeURIComponent(page)}`;
+    if (`${window.location.pathname}${window.location.search}` !== nextUrl) {
+      window.history.pushState({}, '', nextUrl);
     }
-    if (!loading && !authUser && PROTECTED_PAGES.includes(page)) {
+  };
+
+  const navigate = (page: AppPage, adminTab?: AdminTab) => {
+    let targetPage = page;
+    if (page === 'admin' && adminTab) {
+      setAdminRequestedTab(adminTab);
+      targetPage = (`admin-${adminTab}` as AppPage);
+    } else if (page in ADMIN_SECTION_PAGES) {
+      setAdminRequestedTab(ADMIN_SECTION_PAGES[page]);
+    } else if (page in PASSENGER_SECTION_PAGES) {
+      setPassengerRequestedTab(PASSENGER_SECTION_PAGES[page]);
+    } else if (page in DRIVER_SECTION_PAGES) {
+      setDriverRequestedTab(DRIVER_SECTION_PAGES[page]);
+    }
+
+    if (!loading && !authUser && PROTECTED_PAGES.includes(targetPage)) {
       showToast('Please sign in to continue.', 'info');
       setCurrentPage('login');
+      pushPageUrl('login');
       window.scrollTo({ top: 0, behavior: 'smooth' });
       return;
     }
-    if (!loading && page === 'admin' && !hasAdminAccess) {
+    if (!loading && isAdminPage(targetPage) && !hasAdminAccess) {
       showToast('Administrator permissions are required to access the Admin Console.', 'error');
-      setCurrentPage(authUser ? 'dashboard' : 'login');
+      const fallback = authUser ? 'dashboard' : 'login';
+      setCurrentPage(fallback);
+      pushPageUrl(fallback);
       window.scrollTo({ top: 0, behavior: 'smooth' });
       return;
     }
-    if (page !== 'live-trip' && window.location.search.includes('track=')) {
+    if (targetPage !== 'live-trip' && window.location.search.includes('track=')) {
       window.history.replaceState({}, '', window.location.pathname);
     }
-    if (PUBLIC_URL_PAGES.includes(page)) {
-      const nextUrl = page === 'home' ? '/' : `/?page=${encodeURIComponent(page)}`;
-      if (`${window.location.pathname}${window.location.search}` !== nextUrl) {
-        window.history.pushState({}, '', nextUrl);
-      }
+    if (targetPage !== 'live-trip') {
+      pushPageUrl(targetPage);
     }
-    setCurrentPage(page);
+    setCurrentPage(targetPage);
     window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handlePassengerTabChange = (tab: PassengerTab) => {
+    setPassengerRequestedTab(tab);
+    const nextPage = (`passenger-${tab}` as AppPage);
+    setCurrentPage(nextPage);
+    pushPageUrl(nextPage);
+  };
+
+  const handleDriverTabChange = (tab: DriverTab) => {
+    setDriverRequestedTab(tab);
+    const nextPage = (`driver-${tab}` as AppPage);
+    setCurrentPage(nextPage);
+    pushPageUrl(nextPage);
+  };
+
+  const handleAdminTabChange = (tab: AdminTab) => {
+    setAdminRequestedTab(tab);
+    const nextPage = (`admin-${tab}` as AppPage);
+    setCurrentPage(nextPage);
+    pushPageUrl(nextPage);
   };
 
   const handleHeroSearch = (params: { from: string; to: string; date: string; seats: number }) => {
@@ -249,6 +417,57 @@ function AppShell({
     window.history.pushState({}, '', `/?${qs.toString()}`);
     setCurrentPage('find');
     window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const renderAdminSectionPage = () => {
+    switch (currentPage) {
+      case 'admin-dashboard':
+        return <AdminOverviewPage onNavigate={navigate} onTabChange={handleAdminTabChange} />;
+      case 'admin-team-roles':
+        return <AdminTeamRolesPage onNavigate={navigate} onTabChange={handleAdminTabChange} />;
+      case 'admin-tripwise-payments':
+        return <AdminTripwisePaymentsPage onNavigate={navigate} onTabChange={handleAdminTabChange} />;
+      case 'admin-verifications':
+        return <AdminVerificationsPage onNavigate={navigate} onTabChange={handleAdminTabChange} />;
+      case 'admin-refunds':
+        return <AdminRefundsPage onNavigate={navigate} onTabChange={handleAdminTabChange} />;
+      case 'admin-commissions':
+        return <AdminCommissionsPage onNavigate={navigate} onTabChange={handleAdminTabChange} />;
+      case 'admin-upi-settings':
+        return <AdminUpiSettingsPage onNavigate={navigate} onTabChange={handleAdminTabChange} />;
+      case 'admin-drivers':
+        return <AdminDriversPage onNavigate={navigate} onTabChange={handleAdminTabChange} />;
+      case 'admin-rides':
+        return <AdminRidesPage onNavigate={navigate} onTabChange={handleAdminTabChange} />;
+      case 'admin-bookings':
+        return <AdminBookingsPage onNavigate={navigate} onTabChange={handleAdminTabChange} />;
+      case 'admin-reports':
+        return <AdminReportsPage onNavigate={navigate} onTabChange={handleAdminTabChange} />;
+      case 'admin-users':
+        return <AdminUsersPage onNavigate={navigate} onTabChange={handleAdminTabChange} />;
+      case 'admin-passengers':
+        return <AdminPassengersPage onNavigate={navigate} onTabChange={handleAdminTabChange} />;
+      case 'admin-reviews':
+        return <AdminReviewsPage onNavigate={navigate} onTabChange={handleAdminTabChange} />;
+      case 'admin-sos-safety':
+        return <AdminSosSafetyPage onNavigate={navigate} onTabChange={handleAdminTabChange} />;
+      case 'admin-tickets':
+        return <AdminTicketsPage onNavigate={navigate} onTabChange={handleAdminTabChange} />;
+      case 'admin-notifications':
+        return <AdminNotificationsPage onNavigate={navigate} onTabChange={handleAdminTabChange} />;
+      case 'admin-settings':
+        return <AdminSettingsPage onNavigate={navigate} onTabChange={handleAdminTabChange} />;
+      case 'admin-audit':
+        return <AdminAuditPage onNavigate={navigate} onTabChange={handleAdminTabChange} />;
+      default:
+        return (
+          <AdminDashboard
+            onNavigate={navigate}
+            requestedTab={adminRequestedTab}
+            onTabChange={handleAdminTabChange}
+          />
+        );
+    }
   };
 
   return (
@@ -300,16 +519,68 @@ function AppShell({
             <LoginPage onNavigate={navigate} />
           )
         )}
+
+        {/* Dedicated Passenger Dashboard & Separate Respective Section Pages */}
         {currentPage === 'passenger' && (
-          authUser ? <PassengerDashboard onNavigate={navigate} /> : <LoginPage onNavigate={navigate} />
+          authUser ? (
+            <PassengerDashboard
+              onNavigate={navigate}
+              requestedTab={passengerRequestedTab}
+              onTabChange={handlePassengerTabChange}
+            />
+          ) : (
+            <LoginPage onNavigate={navigate} />
+          )
         )}
+        {currentPage === 'passenger-upcoming' && (
+          authUser ? <PassengerUpcomingPage onNavigate={navigate} onTabChange={handlePassengerTabChange} /> : <LoginPage onNavigate={navigate} />
+        )}
+        {currentPage === 'passenger-payments' && (
+          authUser ? <PassengerPaymentsPage onNavigate={navigate} onTabChange={handlePassengerTabChange} /> : <LoginPage onNavigate={navigate} />
+        )}
+        {currentPage === 'passenger-history' && (
+          authUser ? <PassengerHistoryPage onNavigate={navigate} onTabChange={handlePassengerTabChange} /> : <LoginPage onNavigate={navigate} />
+        )}
+        {currentPage === 'passenger-profile' && (
+          authUser ? <PassengerProfilePage onNavigate={navigate} onTabChange={handlePassengerTabChange} /> : <LoginPage onNavigate={navigate} />
+        )}
+        {currentPage === 'passenger-support' && (
+          authUser ? <PassengerSupportPage onNavigate={navigate} onTabChange={handlePassengerTabChange} /> : <LoginPage onNavigate={navigate} />
+        )}
+
+        {/* Dedicated Driver Dashboard & Separate Respective Section Pages */}
         {currentPage === 'driver' && (
-          authUser ? <DriverDashboard onNavigate={navigate} /> : <LoginPage onNavigate={navigate} />
+          authUser ? (
+            <DriverDashboard
+              onNavigate={navigate}
+              requestedTab={driverRequestedTab}
+              onTabChange={handleDriverTabChange}
+            />
+          ) : (
+            <LoginPage onNavigate={navigate} />
+          )
         )}
-        {currentPage === 'admin' && (
+        {currentPage === 'driver-earnings' && (
+          authUser ? <DriverEarningsPage onNavigate={navigate} onTabChange={handleDriverTabChange} /> : <LoginPage onNavigate={navigate} />
+        )}
+        {currentPage === 'driver-wallet' && (
+          authUser ? <DriverWalletPage onNavigate={navigate} onTabChange={handleDriverTabChange} /> : <LoginPage onNavigate={navigate} />
+        )}
+        {currentPage === 'driver-tripwise' && (
+          authUser ? <DriverTripwisePage onNavigate={navigate} onTabChange={handleDriverTabChange} /> : <LoginPage onNavigate={navigate} />
+        )}
+        {currentPage === 'driver-rides' && (
+          authUser ? <DriverRidesPage onNavigate={navigate} onTabChange={handleDriverTabChange} /> : <LoginPage onNavigate={navigate} />
+        )}
+        {currentPage === 'driver-documents' && (
+          authUser ? <DriverDocumentsPage onNavigate={navigate} onTabChange={handleDriverTabChange} /> : <LoginPage onNavigate={navigate} />
+        )}
+
+        {/* Dedicated Admin Console & Separate Respective Section Pages */}
+        {isAdminPage(currentPage) && (
           authUser ? (
             hasAdminAccess ? (
-              <AdminDashboard onNavigate={navigate} requestedTab={adminRequestedTab} />
+              renderAdminSectionPage()
             ) : (
               <UserDashboardPage onNavigate={navigate} />
             )
@@ -317,10 +588,14 @@ function AppShell({
             <LoginPage onNavigate={navigate} />
           )
         )}
+
+        {/* Separate Auth Pages */}
         {currentPage === 'login' && <LoginPage onNavigate={navigate} />}
         {currentPage === 'register' && <RegisterPage onNavigate={navigate} />}
         {currentPage === 'forgot-password' && <ForgotPasswordPage onNavigate={navigate} />}
         {currentPage === 'reset-password' && <ResetPasswordPage onNavigate={navigate} />}
+
+        {/* Separate Account & Live Share Pages */}
         {currentPage === 'dashboard' && (
           authUser ? <UserDashboardPage onNavigate={navigate} /> : <LoginPage onNavigate={navigate} />
         )}
@@ -332,9 +607,15 @@ function AppShell({
             onNavigate={navigate}
           />
         )}
-        {['how-it-works', 'safety', 'about', 'contact', 'terms', 'privacy', 'refund-policy'].includes(
-          currentPage
-        ) && <InfoPage page={currentPage} onNavigate={navigate} />}
+
+        {/* Separate Information & Legal Pages */}
+        {currentPage === 'how-it-works' && <HowItWorksPage onNavigate={navigate} />}
+        {currentPage === 'safety' && <SafetyPage onNavigate={navigate} />}
+        {currentPage === 'about' && <AboutPage onNavigate={navigate} />}
+        {currentPage === 'contact' && <ContactPage onNavigate={navigate} />}
+        {currentPage === 'terms' && <TermsPage onNavigate={navigate} />}
+        {currentPage === 'privacy' && <PrivacyPage onNavigate={navigate} />}
+        {currentPage === 'refund-policy' && <RefundPolicyPage onNavigate={navigate} />}
       </main>
 
       <footer className="bg-[#14213D] text-slate-300 border-t border-slate-800 pb-20 md:pb-10">

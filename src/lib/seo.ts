@@ -103,9 +103,59 @@ const PUBLIC_PAGE_META: Record<string, SeoMetaEntry> = {
     description: 'Manage upcoming carpool bookings, live GPS tracking, and trip payments.',
     indexable: false,
   },
+  'passenger-upcoming': {
+    title: 'Upcoming & Active Bookings | RideMitra',
+    description: 'Track upcoming and active carpool bookings, OTPs, and Google Maps navigation.',
+    indexable: false,
+  },
+  'passenger-payments': {
+    title: 'Passenger Payments & Receipts | RideMitra',
+    description: 'Review trip fares, online payments, and downloadable payment receipts.',
+    indexable: false,
+  },
+  'passenger-history': {
+    title: 'Passenger Trip History | RideMitra',
+    description: 'View completed and cancelled carpooling journeys and ratings.',
+    indexable: false,
+  },
+  'passenger-profile': {
+    title: 'Passenger Profile & Emergency Contacts | RideMitra',
+    description: 'Update passenger profile, emergency contact details, and verification status.',
+    indexable: false,
+  },
+  'passenger-support': {
+    title: 'Passenger Support Tickets | RideMitra',
+    description: 'Submit and track technical support tickets with info@ridemitra.live.',
+    indexable: false,
+  },
   driver: {
     title: 'Driver Hub & Payouts | RideMitra',
     description: 'Manage published carpool rides, seat requests, and direct bank or UPI payouts.',
+    indexable: false,
+  },
+  'driver-earnings': {
+    title: 'Driver Earnings & Requests | RideMitra',
+    description: 'Review driver earnings, incoming seat requests, and passenger onboarding.',
+    indexable: false,
+  },
+  'driver-wallet': {
+    title: 'Driver Bank Payouts & Commission Wallet | RideMitra',
+    description: 'Track driver net bank payouts, settlements, and platform commission wallet.',
+    indexable: false,
+  },
+  'driver-tripwise': {
+    title: 'Driver Tripwise Payment Ledger | RideMitra',
+    description: 'Inspect trip-by-trip passenger payments, net earnings, and commission reconciliation.',
+    indexable: false,
+  },
+  'driver-rides': {
+    title: 'Driver Published Rides | RideMitra',
+    description: 'Start, navigate via Google Maps, and complete your published carpool rides.',
+    indexable: false,
+  },
+  'driver-documents': {
+    title: 'Driver Licence, Vehicle RC & Bank Details | RideMitra',
+    description: 'Manage driver licence, vehicle RC verification, and bank/UPI payout details.',
     indexable: false,
   },
   admin: {
@@ -113,6 +163,25 @@ const PUBLIC_PAGE_META: Record<string, SeoMetaEntry> = {
     description: 'RideMitra platform administration.',
     indexable: false,
   },
+  'admin-dashboard': { title: 'Admin Overview | RideMitra', description: 'RideMitra platform overview.', indexable: false },
+  'admin-team-roles': { title: 'Admin Team Roles | RideMitra', description: 'Manage staff roles and access control.', indexable: false },
+  'admin-tripwise-payments': { title: 'Admin Tripwise Payments | RideMitra', description: 'Trip-by-trip payment ledger.', indexable: false },
+  'admin-verifications': { title: 'Admin Verifications | RideMitra', description: 'Driver licence and vehicle verification queue.', indexable: false },
+  'admin-refunds': { title: 'Admin Refunds | RideMitra', description: 'Manage passenger refunds and reversals.', indexable: false },
+  'admin-commissions': { title: 'Admin Commissions & Settlements | RideMitra', description: 'Commission settlements and live bank payouts.', indexable: false },
+  'admin-upi-settings': { title: 'Admin Platform UPI & Gateway Settings | RideMitra', description: 'Configure UPI, QR, and payout gateway settings.', indexable: false },
+  'admin-drivers': { title: 'Admin Drivers Directory | RideMitra', description: 'Manage registered drivers and status.', indexable: false },
+  'admin-rides': { title: 'Admin Rides Directory | RideMitra', description: 'Manage active and scheduled rides.', indexable: false },
+  'admin-bookings': { title: 'Admin Bookings Ledger | RideMitra', description: 'Manage passenger bookings.', indexable: false },
+  'admin-reports': { title: 'Admin Reports & Exports | RideMitra', description: 'Platform reports and financial summaries.', indexable: false },
+  'admin-users': { title: 'Admin Users Directory | RideMitra', description: 'Manage platform user accounts.', indexable: false },
+  'admin-passengers': { title: 'Admin Passengers Directory | RideMitra', description: 'Manage passenger profiles.', indexable: false },
+  'admin-reviews': { title: 'Admin Reviews Moderation | RideMitra', description: 'Moderate trip reviews.', indexable: false },
+  'admin-sos-safety': { title: 'Admin SOS & Safety Escalations | RideMitra', description: 'Monitor SOS alerts and safety incidents.', indexable: false },
+  'admin-tickets': { title: 'Admin Support Tickets | RideMitra', description: 'Resolve support tickets routed to info@ridemitra.live.', indexable: false },
+  'admin-notifications': { title: 'Admin Broadcast Notifications | RideMitra', description: 'Send platform notifications.', indexable: false },
+  'admin-settings': { title: 'Admin Platform Settings | RideMitra', description: 'Manage global commission and platform settings.', indexable: false },
+  'admin-audit': { title: 'Admin Audit Logs | RideMitra', description: 'Review security and admin audit trail.', indexable: false },
 };
 
 function upsertMetaTag(attr: 'name' | 'property', key: string, content: string): void {

@@ -2377,15 +2377,15 @@ export async function createExpressApp(options?: {
       const departureWindow = String(req.query.departureWindow || '').trim().toLowerCase();
       const includeAllStatuses = req.query.allStatuses === 'true';
 
-      const conditions = [];
+      const conditions = [eq(rides.isDemo, false), eq(profiles.isDemo, false)];
       if (!includeAllStatuses) {
-        conditions.push(or(eq(rides.status, 'scheduled'), eq(rides.status, 'active')));
+        conditions.push(or(eq(rides.status, 'scheduled'), eq(rides.status, 'active'))!);
         // Hide rides from temporarily restricted or payment-verification-held drivers
         conditions.push(
           or(
             eq(driverProfiles.accountStatus, 'active'),
             eq(driverProfiles.accountStatus, 'payment_pending')
-          )
+          )!
         );
       }
       if (from) conditions.push(ilike(rides.originCity, `%${from}%`));
@@ -2954,7 +2954,7 @@ export async function createExpressApp(options?: {
       const myRides = await db
         .select()
         .from(rides)
-        .where(eq(rides.driverProfileId, ctx.driverProfileId))
+        .where(and(eq(rides.driverProfileId, ctx.driverProfileId), eq(rides.isDemo, false)))
         .orderBy(desc(rides.departureTime));
 
       const myRideIds = myRides.map((r) => r.id);
@@ -6439,7 +6439,7 @@ export async function createExpressApp(options?: {
         .innerJoin(driverProfiles, eq(rides.driverProfileId, driverProfiles.id))
         .innerJoin(profiles, eq(driverProfiles.profileId, profiles.id))
         .innerJoin(vehicles, eq(rides.vehicleId, vehicles.id))
-        .where(eq(bookings.passengerProfileId, ctx.passengerProfileId!))
+        .where(and(eq(bookings.passengerProfileId, ctx.passengerProfileId!), eq(rides.isDemo, false)))
         .orderBy(desc(bookings.createdAt));
 
       const bookingIds = rows.map((r) => r.booking.id);

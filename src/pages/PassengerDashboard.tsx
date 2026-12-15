@@ -23,8 +23,9 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { buildGoogleMapsDirectionsUrl } from '../components/BackgroundRouteDistance';
 import { formatINR } from '../lib/commission';
-import { matchCityCoordinates } from '../lib/indianCities';
+import { haversineDistanceKm, matchCityCoordinates } from '../lib/indianCities';
 import { downloadRidePaymentReceipt } from '../lib/receipt';
 import { supabase } from '../lib/supabaseClient';
 import {
@@ -80,6 +81,8 @@ interface PassengerBookingItem {
     originLng?: number;
     destinationLat?: number;
     destinationLng?: number;
+    distanceKm?: number;
+    isDemo?: boolean;
     departureTime: string;
     updatedAt?: string;
     status: string;
@@ -113,7 +116,17 @@ interface PassengerBookingItem {
   } | null;
 }
 
-export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage) => void }) {
+export type PassengerTab = 'upcoming' | 'payments' | 'history' | 'profile' | 'support';
+
+export function PassengerDashboard({
+  onNavigate,
+  requestedTab,
+  onTabChange,
+}: {
+  onNavigate: (page: AppPage) => void;
+  requestedTab?: PassengerTab;
+  onTabChange?: (tab: PassengerTab) => void;
+}) {
   const { authUser, profile, roles, notifications, systemStatus, authFetch, refreshProfile, updateUserProfile, showToast } =
     useAuth();
   const gwName = systemStatus?.paymentGatewayName || 'Online Payment';
@@ -125,9 +138,18 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
   const [paySearch, setPaySearch] = useState('');
   const [payStatusFilter, setPayStatusFilter] = useState('all');
   const [loading, setLoading] = useState(true);
-  const [tab, setTab] = useState<'upcoming' | 'payments' | 'history' | 'profile' | 'support'>(
-    'upcoming'
-  );
+  const [tab, setTab] = useState<PassengerTab>(requestedTab || 'upcoming');
+
+  useEffect(() => {
+    if (requestedTab) {
+      setTab(requestedTab);
+    }
+  }, [requestedTab]);
+
+  const selectTab = (nextTab: PassengerTab) => {
+    setTab(nextTab);
+    onTabChange?.(nextTab);
+  };
 
   // Cashfree checkout & receipt inspection state
   const [cashfreeInit, setCashfreeInit] = useState<CashfreeInitPayload | null>(null);
@@ -196,7 +218,7 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
       ]);
       if (bRes.ok) {
         const d = await bRes.json();
-        setBookings(d.bookings || []);
+        setBookings((d.bookings || []).filter((b: PassengerBookingItem) => !b.ride?.isDemo));
       }
       if (tRes.ok) {
         const d = await tRes.json();
@@ -639,7 +661,7 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
           <button
             key={t.id}
             type="button"
-            onClick={() => setTab(t.id as typeof tab)}
+            onClick={() => selectTab(t.id as PassengerTab)}
             className={`px-4 py-2 rounded-lg text-xs font-semibold whitespace-nowrap cursor-pointer transition-colors ${
               tab === t.id ? 'bg-white text-[#14213D] shadow-sm' : 'text-slate-600 hover:text-[#14213D]'
             }`}
@@ -674,7 +696,7 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
             </div>
             <button
               type="button"
-              onClick={() => setTab('payments')}
+              onClick={() => selectTab('payments')}
               className="px-4 py-2 rounded-xl bg-[#20A66A] hover:bg-[#198e59] text-white text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer"
             >
               View &amp; Pay Now
@@ -984,7 +1006,24 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                                     timeStyle: 'short',
                                   })
                                 : 'Scheduled'}{' '}
-                              · {b.seatsBooked} seat(s) · {b.pickupStop} → {b.dropoffStop} · Trip:{' '}
+                              · {b.seatsBooked} seat(s) · {b.pickupStop} → {b.dropoffStop} ·{' '}
+                              {(() => {
+                                const oCoords = matchCityCoordinates(b.ride?.originCity || '');
+                                const dCoords = matchCityCoordinates(b.ride?.destinationCity || '');
+                                const km =
+                                  Number(b.ride?.distanceKm) > 0
+                                    ? Number(b.ride?.distanceKm)
+                                    : oCoords && dCoords
+                                    ? haversineDistanceKm(
+                                        b.ride?.originLat ?? oCoords.lat,
+                                        b.ride?.originLng ?? oCoords.lng,
+                                        b.ride?.destinationLat ?? dCoords.lat,
+                                        b.ride?.destinationLng ?? dCoords.lng
+                                      )
+                                    : null;
+                                return km ? `${km} km · ` : '';
+                              })()}
+                              Trip:{' '}
                               <span className="capitalize font-semibold text-[#14213D]">
                                 {b.ride?.status || 'scheduled'}
                               </span>
@@ -1274,6 +1313,40 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                                     : `${gwName} payment opens after trip completion`}
                                 </span>
                               )}
+                            {(() => {
+                              const oCoords = matchCityCoordinates(b.ride?.originCity || '');
+                              const dCoords = matchCityCoordinates(b.ride?.destinationCity || '');
+                              const originPt =
+                                typeof b.ride?.originLat === 'number' && typeof b.ride?.originLng === 'number'
+                                  ? { lat: b.ride.originLat, lng: b.ride.originLng }
+                                  : oCoords
+                                  ? { lat: oCoords.lat, lng: oCoords.lng }
+                                  : null;
+                              const destPt =
+                                typeof b.ride?.destinationLat === 'number' &&
+                                typeof b.ride?.destinationLng === 'number'
+                                  ? { lat: b.ride.destinationLat, lng: b.ride.destinationLng }
+                                  : dCoords
+                                  ? { lat: dCoords.lat, lng: dCoords.lng }
+                                  : null;
+                              const gmapsUrl = buildGoogleMapsDirectionsUrl({
+                                origin: originPt,
+                                destination: destPt,
+                                originText: b.pickupStop || b.ride?.originCity,
+                                destinationText: b.dropoffStop || b.ride?.destinationCity,
+                              });
+                              return gmapsUrl ? (
+                                <a
+                                  href={gmapsUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="px-3 py-1.5 rounded-lg border border-slate-200 text-[#14213D] hover:border-[#20A66A] text-xs font-semibold inline-flex items-center gap-1"
+                                >
+                                  <Navigation className="w-3.5 h-3.5 text-[#20A66A]" /> Google Maps
+                                  <ExternalLink className="w-3 h-3" />
+                                </a>
+                              ) : null;
+                            })()}
                             {isAccepted && b.bookingStatus !== 'cancelled' && (
                               <>
                                 <button
@@ -1932,13 +2005,32 @@ export function PassengerDashboard({ onNavigate }: { onNavigate: (page: AppPage)
                 ) : (
                   <span>Awaiting live GPS broadcast from driver once trip is active.</span>
                 )}
-                <button
-                  type="button"
-                  onClick={() => setSosBooking(trackingBooking)}
-                  className="px-3 py-1.5 rounded-lg bg-rose-600 text-white text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
-                >
-                  <AlertTriangle className="w-3.5 h-3.5" /> Emergency SOS
-                </button>
+                <div className="flex items-center gap-2">
+                  {(() => {
+                    const liveGmapsUrl = buildGoogleMapsDirectionsUrl({
+                      origin: liveLocation ? { lat: liveLocation.lat, lng: liveLocation.lng } : originPt,
+                      destination: destPt,
+                    });
+                    return liveGmapsUrl ? (
+                      <a
+                        href={liveGmapsUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="px-3 py-1.5 rounded-lg border border-slate-200 text-[#14213D] hover:border-[#20A66A] text-xs font-semibold inline-flex items-center gap-1"
+                      >
+                        <Navigation className="w-3.5 h-3.5 text-[#20A66A]" /> Navigate in Google Maps
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    ) : null;
+                  })()}
+                  <button
+                    type="button"
+                    onClick={() => setSosBooking(trackingBooking)}
+                    className="px-3 py-1.5 rounded-lg bg-rose-600 text-white text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <AlertTriangle className="w-3.5 h-3.5" /> Emergency SOS
+                  </button>
+                </div>
               </div>
             </div>
           </div>

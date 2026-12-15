@@ -122,7 +122,10 @@ export function Navbar({ currentPage, currentAdminTab, onNavigate }: NavbarProps
                 type="button"
                 onClick={() => onNavigate(isDriver ? 'driver' : 'passenger')}
                 className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors cursor-pointer ${
-                  ['passenger', 'driver'].includes(currentPage)
+                  currentPage === 'passenger' ||
+                  currentPage === 'driver' ||
+                  currentPage.startsWith('passenger-') ||
+                  currentPage.startsWith('driver-')
                     ? 'border-blue-600 text-[#14213D] font-semibold'
                     : 'border-transparent text-slate-600 hover:text-[#14213D]'
                 }`}
@@ -135,7 +138,7 @@ export function Navbar({ currentPage, currentAdminTab, onNavigate }: NavbarProps
                 type="button"
                 onClick={() => onNavigate('admin', currentAdminTab || 'dashboard')}
                 className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors cursor-pointer inline-flex items-center gap-1.5 ${
-                  currentPage === 'admin'
+                  currentPage === 'admin' || currentPage.startsWith('admin-')
                     ? 'border-blue-600 text-blue-700 font-semibold'
                     : 'border-transparent text-slate-600 hover:text-[#14213D]'
                 }`}
@@ -248,7 +251,10 @@ export function Navbar({ currentPage, currentAdminTab, onNavigate }: NavbarProps
           type="button"
           onClick={() => onNavigate(isAdmin ? 'admin' : isSignedIn ? accountTarget : 'login')}
           className={`flex flex-col items-center justify-center min-h-[44px] text-[11px] font-medium ${
-            ['dashboard', 'passenger', 'driver', 'admin', 'login', 'register'].includes(currentPage)
+            ['dashboard', 'passenger', 'driver', 'admin', 'login', 'register'].includes(currentPage) ||
+            currentPage.startsWith('passenger-') ||
+            currentPage.startsWith('driver-') ||
+            currentPage.startsWith('admin-')
               ? 'text-blue-600'
               : 'text-slate-600'
           }`}

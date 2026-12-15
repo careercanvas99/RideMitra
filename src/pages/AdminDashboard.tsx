@@ -181,12 +181,18 @@ interface CommissionManagementData {
 export function AdminDashboard({
   onNavigate,
   requestedTab,
+  onTabChange,
 }: {
   onNavigate: (page: AppPage) => void;
   requestedTab?: AdminTab;
+  onTabChange?: (tab: AdminTab) => void;
 }) {
   const { profile, roles, adminUser, authFetch, showToast, systemStatus, refreshSystemStatus } = useAuth();
   const [activeTab, setActiveTab] = useState<AdminTab>(requestedTab || 'dashboard');
+  const selectTab = (nextTab: AdminTab) => {
+    setActiveTab(nextTab);
+    onTabChange?.(nextTab);
+  };
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const scope = 'live' as const;
   const [chartPeriod, setChartPeriod] = useState<'daily' | 'weekly' | 'monthly'>('daily');
@@ -2062,7 +2068,7 @@ export function AdminDashboard({
                     <button
                       key={item.id}
                       type="button"
-                      onClick={() => setActiveTab(item.id)}
+                      onClick={() => selectTab(item.id)}
                       className={`w-full flex items-center gap-3 px-3 py-2 rounded-xl text-xs font-semibold transition-colors cursor-pointer text-left ${
                         active
                           ? 'bg-[#20A66A] text-white'
@@ -2106,7 +2112,7 @@ export function AdminDashboard({
                         key={item.id}
                         type="button"
                         onClick={() => {
-                          setActiveTab(item.id);
+                          selectTab(item.id);
                           setMobileMenuOpen(false);
                         }}
                         className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-xs font-semibold text-left ${
@@ -2208,7 +2214,7 @@ export function AdminDashboard({
                 </div>
                 <button
                   type="button"
-                  onClick={() => setActiveTab('verifications')}
+                  onClick={() => selectTab('verifications')}
                   className="px-4 py-2 rounded-xl bg-[#14213D] text-white text-xs font-semibold cursor-pointer"
                 >
                   Open Verification Queue
@@ -2712,7 +2718,7 @@ export function AdminDashboard({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setActiveTab('upi-settings')}
+                  onClick={() => selectTab('upi-settings')}
                   className="px-3.5 py-2 rounded-xl bg-white border border-emerald-300 text-[#0B7A53] hover:bg-emerald-100 text-xs font-bold cursor-pointer"
                 >
                   Cashfree Keys Settings

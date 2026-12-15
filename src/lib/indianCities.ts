@@ -8,20 +8,21 @@ export interface IndianCity {
 }
 
 export const INDIAN_CITIES: IndianCity[] = [
+  // 1st Priority Hub: Hyderabad & Metro Corridors
+  { name: 'Hyderabad', state: 'Telangana', lat: 17.385, lng: 78.4867, popularHub: 'HITEC City / Gachibowli ORR', aliases: ['Hyd', 'Cyberabad'] },
   // Metro & Tier-1 Cities
+  { name: 'Bengaluru', state: 'Karnataka', lat: 12.9716, lng: 77.5946, popularHub: 'Silk Board / Hebbal Flyover', aliases: ['Bangalore', 'BLR'] },
+  { name: 'Mumbai', state: 'Maharashtra', lat: 19.076, lng: 72.8777, popularHub: 'Bandra Kurla Complex / Vashi', aliases: ['Bombay'] },
+  { name: 'Pune', state: 'Maharashtra', lat: 18.5204, lng: 73.8567, popularHub: 'Hinjewadi Phase 1 / Wakad' },
+  { name: 'Chennai', state: 'Tamil Nadu', lat: 13.0827, lng: 80.2707, popularHub: 'Guindy / Koyambedu', aliases: ['Madras'] },
   { name: 'Delhi', state: 'Delhi NCR', lat: 28.6139, lng: 77.209, popularHub: 'Connaught Place / Kashmere Gate', aliases: ['New Delhi', 'NCR'] },
   { name: 'Gurugram', state: 'Haryana', lat: 28.4595, lng: 77.0266, popularHub: 'CyberHub / IFFCO Chowk', aliases: ['Gurgaon'] },
   { name: 'Noida', state: 'Uttar Pradesh', lat: 28.5355, lng: 77.391, popularHub: 'Sector 18 / Pari Chowk', aliases: ['Greater Noida'] },
   { name: 'Faridabad', state: 'Haryana', lat: 28.4089, lng: 77.3178, popularHub: 'Bata Chowk / Badarpur Border' },
   { name: 'Ghaziabad', state: 'Uttar Pradesh', lat: 28.6692, lng: 77.4538, popularHub: 'Kaushambi / Indirapuram' },
-  { name: 'Mumbai', state: 'Maharashtra', lat: 19.076, lng: 72.8777, popularHub: 'Bandra Kurla Complex / Vashi', aliases: ['Bombay'] },
   { name: 'Navi Mumbai', state: 'Maharashtra', lat: 19.033, lng: 73.0297, popularHub: 'Vashi / Panvel Expressway' },
   { name: 'Thane', state: 'Maharashtra', lat: 19.2183, lng: 72.9781, popularHub: 'Ghodbunder Road / Viviana' },
-  { name: 'Bengaluru', state: 'Karnataka', lat: 12.9716, lng: 77.5946, popularHub: 'Silk Board / Hebbal Flyover', aliases: ['Bangalore', 'BLR'] },
-  { name: 'Hyderabad', state: 'Telangana', lat: 17.385, lng: 78.4867, popularHub: 'HITEC City / Gachibowli ORR', aliases: ['Hyd', 'Cyberabad'] },
-  { name: 'Chennai', state: 'Tamil Nadu', lat: 13.0827, lng: 80.2707, popularHub: 'Guindy / Koyambedu', aliases: ['Madras'] },
   { name: 'Kolkata', state: 'West Bengal', lat: 22.5726, lng: 88.3639, popularHub: 'Salt Lake / Esplanade', aliases: ['Calcutta'] },
-  { name: 'Pune', state: 'Maharashtra', lat: 18.5204, lng: 73.8567, popularHub: 'Hinjewadi Phase 1 / Wakad' },
   { name: 'Ahmedabad', state: 'Gujarat', lat: 23.0225, lng: 72.5714, popularHub: 'SG Highway / Kalupur' },
   { name: 'Jaipur', state: 'Rajasthan', lat: 26.9124, lng: 75.7873, popularHub: 'Sindhi Camp / MI Road' },
   { name: 'Surat', state: 'Gujarat', lat: 21.1702, lng: 72.8311, popularHub: 'Adajan / Ring Road' },
@@ -141,12 +142,12 @@ export const INDIAN_CITIES: IndianCity[] = [
 
 export const POPULAR_CORRIDORS = [
   {
-    from: 'Delhi',
-    to: 'Jaipur',
-    distanceKm: 280,
-    durationHours: '4h 45m',
-    typicalPriceInr: 620,
-    corridor: 'Delhi–Mumbai Expressway & NH 48',
+    from: 'Hyderabad',
+    to: 'Bengaluru',
+    distanceKm: 575,
+    durationHours: '8h 30m',
+    typicalPriceInr: 950,
+    corridor: 'NH 44 via Kurnool & Anantapur',
   },
   {
     from: 'Mumbai',
@@ -157,12 +158,12 @@ export const POPULAR_CORRIDORS = [
     corridor: 'Mumbai–Pune Expressway via Lonavala',
   },
   {
-    from: 'Hyderabad',
-    to: 'Bengaluru',
-    distanceKm: 575,
-    durationHours: '8h 30m',
-    typicalPriceInr: 950,
-    corridor: 'NH 44 via Kurnool & Anantapur',
+    from: 'Delhi',
+    to: 'Jaipur',
+    distanceKm: 280,
+    durationHours: '4h 45m',
+    typicalPriceInr: 620,
+    corridor: 'Delhi–Mumbai Expressway & NH 48',
   },
   {
     from: 'Bengaluru',
@@ -194,7 +195,7 @@ export function filterIndianCities(query: string, limit = 10): IndianCity[] {
   const lower = (query || '').trim().toLowerCase();
   if (!lower) return INDIAN_CITIES.slice(0, limit);
 
-  const scored = INDIAN_CITIES.map((city) => {
+  const scored = INDIAN_CITIES.map((city, idx) => {
     const nameL = city.name.toLowerCase();
     const stateL = city.state.toLowerCase();
     const hubL = city.popularHub.toLowerCase();
@@ -207,10 +208,19 @@ export function filterIndianCities(query: string, limit = 10): IndianCity[] {
     else if (hubL.includes(lower)) score = 40;
     else if (stateL.includes(lower)) score = 20;
 
-    return { city, score };
+    // Slight priority boost for Hyderabad & Telangana hubs so Hyderabad leads location listings
+    const hyderabadBoost =
+      city.name === 'Hyderabad' ? 15 : city.state === 'Telangana' ? 4 : 0;
+
+    return { city, score, hyderabadBoost, idx };
   })
     .filter((entry) => entry.score > 0)
-    .sort((a, b) => b.score - a.score || a.city.name.localeCompare(b.city.name));
+    .sort(
+      (a, b) =>
+        b.score - a.score ||
+        b.hyderabadBoost - a.hyderabadBoost ||
+        a.idx - b.idx
+    );
 
   return scored.slice(0, limit).map((e) => e.city);
 }
