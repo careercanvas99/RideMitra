@@ -565,6 +565,13 @@ async function ensureCoreAuthSchema(): Promise<void> {
     await runOptionalDdl(sql`ALTER TABLE public.email_gateway_configs ADD COLUMN IF NOT EXISTS support_smtp_host text NOT NULL DEFAULT 'smtp.gmail.com'`);
     await runOptionalDdl(sql`ALTER TABLE public.email_gateway_configs ADD COLUMN IF NOT EXISTS support_smtp_port integer NOT NULL DEFAULT 465`);
     await runOptionalDdl(sql`ALTER TABLE public.email_gateway_configs ADD COLUMN IF NOT EXISTS support_smtp_secure boolean NOT NULL DEFAULT true`);
+    await runOptionalDdl(sql`ALTER TABLE public.email_gateway_configs ADD COLUMN IF NOT EXISTS support_smtp_user text NOT NULL DEFAULT 'info@ridemitra.live'`);
+    await runOptionalDdl(sql`ALTER TABLE public.email_gateway_configs ADD COLUMN IF NOT EXISTS support_smtp_pass text NOT NULL DEFAULT ''`);
+    await runOptionalDdl(sql`ALTER TABLE public.email_gateway_configs ADD COLUMN IF NOT EXISTS support_from_address text NOT NULL DEFAULT 'RideMitra Support <info@ridemitra.live>'`);
+    await runOptionalDdl(sql`ALTER TABLE public.email_gateway_configs ADD COLUMN IF NOT EXISTS reply_to text NOT NULL DEFAULT 'info@ridemitra.live'`);
+    await runOptionalDdl(sql`ALTER TABLE public.profiles ALTER COLUMN city SET DEFAULT 'Hyderabad'`);
+    await runOptionalDdl(sql`ALTER TABLE public.profiles ALTER COLUMN state SET DEFAULT 'Telangana'`);
+    await runOptionalDdl(sql`ALTER TABLE public.passenger_profiles ALTER COLUMN preferred_city SET DEFAULT 'Hyderabad'`);
   } catch (err) {
     console.warn('ensureCoreAuthSchema warning:', err instanceof Error ? err.message : err);
   }

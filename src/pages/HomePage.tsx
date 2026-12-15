@@ -21,7 +21,7 @@ interface HomePageProps {
 
 interface ActiveHomeTrip {
   id: string;
-  kind: 'booking' | 'ride';
+  role: 'passenger' | 'driver';
   rideId: string;
   originCity: string;
   destinationCity: string;
@@ -49,121 +49,142 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
   const [date, setDate] = useState('');
   const [seats, setSeats] = useState(1);
 
-  const [activeTrips, setActiveTrips] = useState<ActiveHomeTrip[]>([]);
-  const [loadingActiveTrips, setLoadingActiveTrips] = useState(true);
+  const [activeBookings, setActiveBookings] = useState<ActiveHomeTrip[]>([]);
+  const [loadingActiveBookings, setLoadingActiveBookings] = useState(true);
   const [selectedTrip, setSelectedTrip] = useState<ActiveHomeTrip | null>(null);
+  const [tripRouteMetricsMap, setTripRouteMetricsMap] = useState<Record<string, RouteMetrics>>({});
 
   useEffect(() => {
     let cancelled = false;
 
-    const loadActiveTrips = async () => {
-      setLoadingActiveTrips(true);
+    const loadActiveBookings = async () => {
+      if (!authUser) {
+        if (!cancelled) {
+          setActiveBookings([]);
+          setSelectedTrip(null);
+          setLoadingActiveBookings(false);
+        }
+        return;
+      }
+
+      setLoadingActiveBookings(true);
       try {
         const combined: ActiveHomeTrip[] = [];
-        const seenRideIds = new Set<string>();
+        const seenBookingIds = new Set<string>();
 
-        if (authUser) {
-          try {
-            const bRes = await authFetch('/api/bookings/my');
-            if (bRes.ok) {
-              const bJson = await bRes.json();
-              const rawBookings = Array.isArray(bJson.bookings) ? bJson.bookings : [];
-              for (const b of rawBookings) {
-                const ride = b.ride;
-                if (!ride || ride.isDemo) continue;
-                const isBookingActive = ['requested', 'accepted', 'confirmed'].includes(
-                  String(b.bookingStatus || '').toLowerCase()
-                );
-                const isRideActive = ['scheduled', 'active'].includes(
-                  String(ride.status || '').toLowerCase()
-                );
-                if (!isBookingActive || !isRideActive) continue;
+        const [myBookingsRes, driverDashRes] = await Promise.all([
+          authFetch('/api/bookings/my').catch(() => null),
+          authFetch('/api/driver/dashboard').catch(() => null),
+        ]);
 
-                const oFallback = findCityCoordinates(ride.originCity || 'Hyderabad');
-                const dFallback = findCityCoordinates(ride.destinationCity || 'Bengaluru');
-                const oLat = Number(ride.originLat ?? oFallback.lat);
-                const oLng = Number(ride.originLng ?? oFallback.lng);
-                const dLat = Number(ride.destinationLat ?? dFallback.lat);
-                const dLng = Number(ride.destinationLng ?? dFallback.lng);
-                const km =
-                  Number(ride.distanceKm) > 0
-                    ? Number(ride.distanceKm)
-                    : haversineDistanceKm(oLat, oLng, dLat, dLng);
+        if (myBookingsRes && myBookingsRes.ok) {
+          const bJson = await myBookingsRes.json();
+          const rawBookings = Array.isArray(bJson.bookings) ? bJson.bookings : [];
+          for (const b of rawBookings) {
+            const ride = b.ride;
+            if (!ride || ride.isDemo || b.isDemo) continue;
+            const isBookingActive = ['requested', 'accepted', 'confirmed'].includes(
+              String(b.bookingStatus || '').toLowerCase()
+            );
+            const isRideActive = ['scheduled', 'active'].includes(
+              String(ride.status || '').toLowerCase()
+            );
+            if (!isBookingActive || !isRideActive) continue;
+            if (seenBookingIds.has(String(b.id))) continue;
 
-                seenRideIds.add(ride.id);
-                combined.push({
-                  id: `booking-${b.id}`,
-                  kind: 'booking',
-                  rideId: ride.id,
-                  originCity: ride.originCity,
-                  destinationCity: ride.destinationCity,
-                  originLat: oLat,
-                  originLng: oLng,
-                  destinationLat: dLat,
-                  destinationLng: dLng,
-                  distanceKm: km,
-                  durationMinutes:
-                    Number(ride.durationMinutes) > 0
-                      ? Number(ride.durationMinutes)
-                      : Math.max(20, Math.round(km)),
-                  departureTime: ride.departureTime,
-                  pricePaise: Number(b.totalPayablePaise || 0),
-                  seatsLabel: `${b.seatsBooked} seat${b.seatsBooked === 1 ? '' : 's'} booked`,
-                  statusLabel: `Your Booking (${b.bookingStatus})`,
-                });
-              }
-            }
-          } catch {
-            // ignore optional user bookings failure
-          }
-        }
-
-        const rRes = await fetch('/api/rides');
-        if (rRes.ok) {
-          const rJson = await rRes.json();
-          const rawRides: RideListing[] = Array.isArray(rJson.rides) ? rJson.rides : [];
-          for (const r of rawRides) {
-            if (r.isDemo || r.driver?.isDemo) continue;
-            if (!['scheduled', 'active'].includes(String(r.status || '').toLowerCase())) continue;
-            if (seenRideIds.has(r.id)) continue;
-
-            const oFallback = findCityCoordinates(r.originCity || 'Hyderabad');
-            const dFallback = findCityCoordinates(r.destinationCity || 'Bengaluru');
-            const oLat = Number(r.originLat ?? oFallback.lat);
-            const oLng = Number(r.originLng ?? oFallback.lng);
-            const dLat = Number(r.destinationLat ?? dFallback.lat);
-            const dLng = Number(r.destinationLng ?? dFallback.lng);
+            const oFallback = findCityCoordinates(ride.originCity || 'Hyderabad');
+            const dFallback = findCityCoordinates(ride.destinationCity || 'Bengaluru');
+            const oLat = Number(ride.originLat ?? oFallback.lat);
+            const oLng = Number(ride.originLng ?? oFallback.lng);
+            const dLat = Number(ride.destinationLat ?? dFallback.lat);
+            const dLng = Number(ride.destinationLng ?? dFallback.lng);
             const km =
-              Number(r.distanceKm) > 0
-                ? Number(r.distanceKm)
+              Number(ride.distanceKm) > 0
+                ? Number(ride.distanceKm)
                 : haversineDistanceKm(oLat, oLng, dLat, dLng);
 
+            seenBookingIds.add(String(b.id));
             combined.push({
-              id: `ride-${r.id}`,
-              kind: 'ride',
-              rideId: r.id,
-              originCity: r.originCity,
-              destinationCity: r.destinationCity,
+              id: `booking-${b.id}`,
+              role: 'passenger',
+              rideId: ride.id,
+              originCity: ride.originCity,
+              destinationCity: ride.destinationCity,
               originLat: oLat,
               originLng: oLng,
               destinationLat: dLat,
               destinationLng: dLng,
               distanceKm: km,
               durationMinutes:
-                Number(r.durationMinutes) > 0
-                  ? Number(r.durationMinutes)
+                Number(ride.durationMinutes) > 0
+                  ? Number(ride.durationMinutes)
                   : Math.max(20, Math.round(km)),
-              departureTime: r.departureTime,
-              pricePaise: Number(r.pricePerSeatPaise || 0),
-              seatsLabel: `${r.availableSeats} seat${r.availableSeats === 1 ? '' : 's'} left`,
-              statusLabel: r.status === 'active' ? 'Live Trip' : 'Active Listing',
+              departureTime: ride.departureTime,
+              pricePaise: Number(b.totalPayablePaise || 0),
+              seatsLabel: `${b.seatsBooked} seat${b.seatsBooked === 1 ? '' : 's'} booked`,
+              statusLabel: `Active Booking (${b.bookingStatus})`,
             });
           }
         }
 
-        // Prioritize active user bookings first, then Hyderabad trips first
+        if (driverDashRes && driverDashRes.ok) {
+          const dJson = await driverDashRes.json();
+          const driverRidesList: RideListing[] = Array.isArray(dJson.rides) ? dJson.rides : [];
+          const driverRideMap = new Map(driverRidesList.map((r) => [r.id, r]));
+          const bookingReqs = Array.isArray(dJson.bookingRequests) ? dJson.bookingRequests : [];
+
+          for (const br of bookingReqs) {
+            const b = br.booking;
+            const rideSummary = br.ride;
+            const fullRide = rideSummary?.id ? driverRideMap.get(rideSummary.id) : undefined;
+            if (!b || !rideSummary || b.isDemo || fullRide?.isDemo) continue;
+            if (seenBookingIds.has(String(b.id))) continue;
+
+            const isBookingActive = ['requested', 'accepted', 'confirmed'].includes(
+              String(b.bookingStatus || '').toLowerCase()
+            );
+            const isRideActive = ['scheduled', 'active'].includes(
+              String(rideSummary.status || '').toLowerCase()
+            );
+            if (!isBookingActive || !isRideActive) continue;
+
+            const oFallback = findCityCoordinates(rideSummary.originCity || 'Hyderabad');
+            const dFallback = findCityCoordinates(rideSummary.destinationCity || 'Bengaluru');
+            const oLat = Number(fullRide?.originLat ?? oFallback.lat);
+            const oLng = Number(fullRide?.originLng ?? oFallback.lng);
+            const dLat = Number(fullRide?.destinationLat ?? dFallback.lat);
+            const dLng = Number(fullRide?.destinationLng ?? dFallback.lng);
+            const km =
+              Number(fullRide?.distanceKm) > 0
+                ? Number(fullRide!.distanceKm)
+                : haversineDistanceKm(oLat, oLng, dLat, dLng);
+
+            seenBookingIds.add(String(b.id));
+            combined.push({
+              id: `booking-${b.id}`,
+              role: 'driver',
+              rideId: rideSummary.id,
+              originCity: rideSummary.originCity,
+              destinationCity: rideSummary.destinationCity,
+              originLat: oLat,
+              originLng: oLng,
+              destinationLat: dLat,
+              destinationLng: dLng,
+              distanceKm: km,
+              durationMinutes:
+                Number(fullRide?.durationMinutes) > 0
+                  ? Number(fullRide!.durationMinutes)
+                  : Math.max(20, Math.round(km)),
+              departureTime: rideSummary.departureTime,
+              pricePaise: Number(b.totalPayablePaise || 0),
+              seatsLabel: `${b.seatsBooked} seat${b.seatsBooked === 1 ? '' : 's'} · ${br.passengerName || 'Co-traveller'}`,
+              statusLabel: `Driver Booking (${b.bookingStatus})`,
+            });
+          }
+        }
+
+        // Prioritize Hyderabad active bookings first, then earliest departure
         combined.sort((a, b) => {
-          if (a.kind !== b.kind) return a.kind === 'booking' ? -1 : 1;
           const aHyd =
             a.originCity.toLowerCase().includes('hyderabad') ||
             a.destinationCity.toLowerCase().includes('hyderabad')
@@ -180,20 +201,20 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
 
         if (!cancelled) {
           const topList = combined.slice(0, 6);
-          setActiveTrips(topList);
+          setActiveBookings(topList);
           setSelectedTrip((prev) => {
             if (prev && topList.some((t) => t.id === prev.id)) return prev;
             return topList[0] || null;
           });
         }
       } catch (err) {
-        console.error('Failed to load active rides on home:', err);
+        console.error('Failed to load active bookings on home:', err);
       } finally {
-        if (!cancelled) setLoadingActiveTrips(false);
+        if (!cancelled) setLoadingActiveBookings(false);
       }
     };
 
-    void loadActiveTrips();
+    void loadActiveBookings();
     return () => {
       cancelled = true;
     };
@@ -227,20 +248,20 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
   };
 
   const hyderabadCoords = findCityCoordinates('Hyderabad');
-  const orig = fromCoords
-    ? fromCoords
-    : selectedTrip
+  const orig = selectedTrip
     ? { lat: selectedTrip.originLat, lng: selectedTrip.originLng, label: selectedTrip.originCity }
+    : fromCoords
+    ? fromCoords
     : { lat: hyderabadCoords.lat, lng: hyderabadCoords.lng, label: hyderabadCoords.name };
 
-  const dest = fromCoords
-    ? toCoords || undefined
-    : selectedTrip
+  const dest = selectedTrip
     ? {
         lat: selectedTrip.destinationLat,
         lng: selectedTrip.destinationLng,
         label: selectedTrip.destinationCity,
       }
+    : fromCoords
+    ? toCoords || undefined
     : toCoords || undefined;
 
   const hasUserRouteSelection = Boolean(fromCoords || toCoords);
@@ -257,13 +278,37 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
 
   return (
     <div className="space-y-16 pb-20">
-      {/* Background Google Maps route kilometer calculator */}
+      {/* Background Google Maps route kilometer calculator for Leaving From -> Going To */}
       <BackgroundRouteDistance
         origin={fromCoords}
         destination={toCoords}
         mapsEnabled={mapsEnabled}
         onMetricsChange={setHeroRouteMetrics}
       />
+
+      {/* Background Google Maps route kilometer calculator for selected Active Booking */}
+      {selectedTrip && (
+        <BackgroundRouteDistance
+          origin={{ lat: selectedTrip.originLat, lng: selectedTrip.originLng, label: selectedTrip.originCity }}
+          destination={{ lat: selectedTrip.destinationLat, lng: selectedTrip.destinationLng, label: selectedTrip.destinationCity }}
+          mapsEnabled={mapsEnabled}
+          onMetricsChange={(metrics) => {
+            if (!metrics) return;
+            setTripRouteMetricsMap((prev) => {
+              const existing = prev[selectedTrip.id];
+              if (
+                existing &&
+                existing.distanceKm === metrics.distanceKm &&
+                existing.durationMinutes === metrics.durationMinutes &&
+                existing.source === metrics.source
+              ) {
+                return prev;
+              }
+              return { ...prev, [selectedTrip.id]: metrics };
+            });
+          }}
+        />
+      )}
 
       {/* Hero Section */}
       <section className="bg-[#14213D] text-white">
@@ -447,15 +492,15 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
         </div>
       </section>
 
-      {/* Active Shared Rides & Bookings + Interactive Route Map Preview */}
+      {/* Active Bookings Only + Interactive Google Maps Route Preview */}
       <section className="max-w-7xl mx-auto px-4 sm:px-6 space-y-6">
         <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
           <div>
             <h2 className="text-2xl sm:text-3xl font-bold text-[#14213D] tracking-tight">
-              Active Shared Rides &amp; Bookings
+              Active Bookings
             </h2>
             <p className="text-sm text-slate-600 mt-1">
-              Click an active ride or booking to preview the live route on the map or launch Google Maps navigation.
+              View your live confirmed or requested bookings, actual Google Maps route distance, and turn-by-turn navigation.
             </p>
           </div>
           <button
@@ -463,14 +508,14 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
             onClick={() => onNavigate('find')}
             className="text-sm font-semibold text-[#20A66A] hover:text-[#14213D] flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
           >
-            <span>Browse all available rides</span>
+            <span>Browse available rides</span>
             <ArrowRight className="w-4 h-4" />
           </button>
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           <div className="lg:col-span-5 space-y-2.5">
-            {loadingActiveTrips ? (
+            {loadingActiveBookings ? (
               <div className="space-y-2.5">
                 {[1, 2, 3].map((sk) => (
                   <div key={sk} className="rounded-xl border border-slate-200 bg-white p-4 animate-pulse space-y-2">
@@ -479,14 +524,16 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
                   </div>
                 ))}
               </div>
-            ) : activeTrips.length === 0 ? (
+            ) : activeBookings.length === 0 ? (
               <div className="rounded-xl border border-slate-200 bg-white p-6 text-center space-y-3">
                 <MapPin className="w-8 h-8 text-[#20A66A] mx-auto" />
                 <div className="font-bold text-[#14213D] text-sm sm:text-base">
-                  No active bookings or shared trips right now
+                  No active bookings right now
                 </div>
                 <p className="text-xs text-slate-500">
-                  Live rides and active bookings appear here automatically as soon as drivers publish a trip.
+                  {authUser
+                    ? 'Only your live requested, accepted, or confirmed bookings appear here.'
+                    : 'Sign in and book a ride to see your active bookings and live Google Maps route navigation here.'}
                 </p>
                 <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
                   <button
@@ -506,8 +553,11 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
                 </div>
               </div>
             ) : (
-              activeTrips.map((trip) => {
+              activeBookings.map((trip) => {
                 const isSelected = selectedTrip?.id === trip.id;
+                const liveMetrics = tripRouteMetricsMap[trip.id];
+                const displayKm = liveMetrics?.distanceKm ?? trip.distanceKm;
+                const displayMins = liveMetrics?.durationMinutes ?? trip.durationMinutes;
                 const tripMapsUrl = buildGoogleMapsDirectionsUrl({
                   origin: { lat: trip.originLat, lng: trip.originLng },
                   destination: { lat: trip.destinationLat, lng: trip.destinationLng },
@@ -521,24 +571,14 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
                   >
                     <button
                       type="button"
-                      onClick={() => {
-                        setSelectedTrip(trip);
-                        setFrom(trip.originCity);
-                        setTo(trip.destinationCity);
-                        setFromCoords({ lat: trip.originLat, lng: trip.originLng, label: trip.originCity });
-                        setToCoords({
-                          lat: trip.destinationLat,
-                          lng: trip.destinationLng,
-                          label: trip.destinationCity,
-                        });
-                      }}
+                      onClick={() => setSelectedTrip(trip)}
                       className="text-left flex-1 cursor-pointer min-w-0"
                     >
                       <div className="font-bold text-[#14213D] text-sm sm:text-base truncate">
                         {trip.originCity} to {trip.destinationCity}
                       </div>
                       <div className="text-xs text-slate-500 mt-0.5 tabular-nums">
-                        {trip.distanceKm} km · {formatDurationCompact(trip.durationMinutes)} · {trip.statusLabel} ·{' '}
+                        {displayKm} km · {formatDurationCompact(displayMins)} · {trip.statusLabel} ·{' '}
                         {trip.seatsLabel}
                       </div>
                     </button>
@@ -561,13 +601,11 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
                       <button
                         type="button"
                         onClick={() =>
-                          trip.kind === 'booking'
-                            ? onNavigate('passenger-upcoming')
-                            : onSearch({ from: trip.originCity, to: trip.destinationCity, date: '', seats: 1 })
+                          onNavigate(trip.role === 'driver' ? 'driver-rides' : 'passenger-upcoming')
                         }
                         className="px-3 py-1.5 rounded-lg bg-[#14213D] hover:bg-[#1e2f54] text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
                       >
-                        {trip.kind === 'booking' ? 'View' : 'Find'}
+                        View
                       </button>
                     </div>
                   </div>
@@ -582,6 +620,17 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
               destination={dest}
               heightClass="h-[420px]"
               quotaExceeded={quotaExceeded}
+              onRouteCalculated={({ distanceKm, durationMinutes }) => {
+                if (!selectedTrip) return;
+                setTripRouteMetricsMap((prev) => ({
+                  ...prev,
+                  [selectedTrip.id]: {
+                    distanceKm,
+                    durationMinutes,
+                    source: 'google_maps',
+                  },
+                }));
+              }}
             />
             {sectionDirectionsUrl && (
               <div className="flex items-center justify-between text-xs text-slate-600 px-1">
@@ -670,7 +719,7 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
         </div>
       </section>
 
-      {/* Carpooling FAQ & Popular City Routes (Aligned with FAQPage Schema.org) */}
+      {/* Carpooling FAQ (Aligned with FAQPage Schema.org) */}
       <section className="max-w-7xl mx-auto px-4 sm:px-6 space-y-8" aria-labelledby="carpool-faq-heading">
         <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
           <div>
@@ -708,7 +757,7 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
             },
             {
               q: 'Which Indian routes and cities are supported for carpooling?',
-              a: 'RideMitra supports intercity highway corridors and daily commutes across all 28 Indian states and 8 union territories, including Hyderabad–Bengaluru, Mumbai–Pune, Delhi–Jaipur, Bengaluru–Chennai, Ahmedabad–Surat, and Kolkata–Bhubaneswar.',
+              a: 'RideMitra supports intercity highway corridors and daily commutes starting from Hyderabad and across all 28 Indian states and 8 union territories.',
             },
             {
               q: 'When do passengers pay for a shared ride on RideMitra?',
@@ -724,36 +773,6 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
               <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">{item.a}</p>
             </article>
           ))}
-        </div>
-
-        <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3">
-          <h3 className="text-sm font-bold text-[#14213D]">
-            Direct Carpooling Search by Indian City Corridor
-          </h3>
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
-            {[
-              ['Hyderabad', 'Bengaluru'],
-              ['Mumbai', 'Pune'],
-              ['Delhi', 'Jaipur'],
-              ['Bengaluru', 'Chennai'],
-              ['Ahmedabad', 'Surat'],
-              ['Kolkata', 'Bhubaneswar'],
-            ].map(([origCity, destCity]) => (
-              <a
-                key={`${origCity}-${destCity}`}
-                href={`/?page=find&from=${encodeURIComponent(origCity)}&to=${encodeURIComponent(destCity)}`}
-                onClick={(e) => {
-                  if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
-                    e.preventDefault();
-                    onSearch({ from: origCity, to: destCity, date: '', seats: 1 });
-                  }
-                }}
-                className="px-3 py-2 rounded-xl border border-slate-200 hover:border-[#20A66A] hover:bg-emerald-50/40 text-left text-xs font-semibold text-[#14213D] transition-colors cursor-pointer block"
-              >
-                {origCity} → {destCity}
-              </a>
-            ))}
-          </div>
         </div>
       </section>
 

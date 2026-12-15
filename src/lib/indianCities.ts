@@ -140,57 +140,6 @@ export const INDIAN_CITIES: IndianCity[] = [
   { name: 'Ujjain', state: 'Madhya Pradesh', lat: 23.1765, lng: 75.7885, popularHub: 'Nanakheda / Freeganj' },
 ];
 
-export const POPULAR_CORRIDORS = [
-  {
-    from: 'Hyderabad',
-    to: 'Bengaluru',
-    distanceKm: 575,
-    durationHours: '8h 30m',
-    typicalPriceInr: 950,
-    corridor: 'NH 44 via Kurnool & Anantapur',
-  },
-  {
-    from: 'Mumbai',
-    to: 'Pune',
-    distanceKm: 150,
-    durationHours: '3h 10m',
-    typicalPriceInr: 420,
-    corridor: 'Mumbai–Pune Expressway via Lonavala',
-  },
-  {
-    from: 'Delhi',
-    to: 'Jaipur',
-    distanceKm: 280,
-    durationHours: '4h 45m',
-    typicalPriceInr: 620,
-    corridor: 'Delhi–Mumbai Expressway & NH 48',
-  },
-  {
-    from: 'Bengaluru',
-    to: 'Chennai',
-    distanceKm: 345,
-    durationHours: '5h 30m',
-    typicalPriceInr: 650,
-    corridor: 'NH 48 via Hosur & Vellore',
-  },
-  {
-    from: 'Ahmedabad',
-    to: 'Surat',
-    distanceKm: 265,
-    durationHours: '4h 30m',
-    typicalPriceInr: 580,
-    corridor: 'NH 48 via Vadodara & Bharuch',
-  },
-  {
-    from: 'Kolkata',
-    to: 'Bhubaneswar',
-    distanceKm: 440,
-    durationHours: '7h 15m',
-    typicalPriceInr: 820,
-    corridor: 'NH 16 via Kharagpur & Balasore',
-  },
-];
-
 export function filterIndianCities(query: string, limit = 10): IndianCity[] {
   const lower = (query || '').trim().toLowerCase();
   if (!lower) return INDIAN_CITIES.slice(0, limit);
@@ -208,7 +157,7 @@ export function filterIndianCities(query: string, limit = 10): IndianCity[] {
     else if (hubL.includes(lower)) score = 40;
     else if (stateL.includes(lower)) score = 20;
 
-    // Slight priority boost for Hyderabad & Telangana hubs so Hyderabad leads location listings
+    // Priority boost for Hyderabad & Telangana hubs so Hyderabad leads location listings
     const hyderabadBoost =
       city.name === 'Hyderabad' ? 15 : city.state === 'Telangana' ? 4 : 0;
 
@@ -254,6 +203,7 @@ export function matchCityCoordinates(cityName: string): IndianCity | null {
       (c.aliases || []).some((a) => a.toLowerCase() === lower)
   );
   if (exact) return exact;
+  if (lower.length < 3) return null;
   return (
     INDIAN_CITIES.find(
       (c) =>

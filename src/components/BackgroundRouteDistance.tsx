@@ -58,6 +58,18 @@ type ComputeRoutesResult = {
   }>;
 };
 
+const googleRouteCache = new Map<string, RouteMetrics>();
+
+function buildRouteKey(
+  originLat: number,
+  originLng: number,
+  destLat: number,
+  destLng: number,
+  stopsKey: string
+): string {
+  return `${originLat.toFixed(5)},${originLng.toFixed(5)}->${stopsKey}->${destLat.toFixed(5)},${destLng.toFixed(5)}`;
+}
+
 function BackgroundGoogleRoutesBridge({
   originLat,
   originLng,
@@ -88,9 +100,15 @@ function BackgroundGoogleRoutesBridge({
   } | null>(null);
 
   useEffect(() => {
-    if (!routesLib?.Route) return;
+    const requestKey = buildRouteKey(originLat, originLng, destLat, destLng, stopsKey);
+    const cached = googleRouteCache.get(requestKey);
+    if (cached) {
+      lastFetchedKeyRef.current = requestKey;
+      onMetricsRef.current(cached);
+      return;
+    }
 
-    const requestKey = `${originLat.toFixed(5)},${originLng.toFixed(5)}->${stopsKey}->${destLat.toFixed(5)},${destLng.toFixed(5)}`;
+    if (!routesLib?.Route) return;
     if (lastFetchedKeyRef.current === requestKey) return;
 
     let cancelled = false;
@@ -119,29 +137,31 @@ function BackgroundGoogleRoutesBridge({
         if (inFlightRef.current?.key === requestKey) {
           inFlightRef.current = null;
         }
-        lastFetchedKeyRef.current = requestKey;
         const primary = res?.routes?.[0];
-        if (!primary) return;
-        const distanceKm = Math.max(1, Math.round((primary.distanceMeters || 0) / 1000));
+        if (!primary || !(primary.distanceMeters && primary.distanceMeters > 0)) return;
+        lastFetchedKeyRef.current = requestKey;
+        const distanceKm = Math.max(1, Math.round(primary.distanceMeters / 1000));
         const durationMinutes = Math.max(5, Math.round((primary.durationMillis || 0) / 60000));
-        onMetricsRef.current({
+        const resolved: RouteMetrics = {
           distanceKm,
           durationMinutes,
           source: 'google_maps',
-        });
+        };
+        googleRouteCache.set(requestKey, resolved);
+        onMetricsRef.current(resolved);
       })
       .catch((err: unknown) => {
         if (cancelled) return;
         if (inFlightRef.current?.key === requestKey) {
           inFlightRef.current = null;
         }
-        lastFetchedKeyRef.current = requestKey;
         const msg = err instanceof Error ? err.message : String(err);
         if (
           msg.includes('RESOURCE_EXHAUSTED') ||
           msg.includes('OVER_QUERY_LIMIT') ||
           msg.includes('429')
         ) {
+          lastFetchedKeyRef.current = requestKey;
           window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
         }
       });
@@ -191,6 +211,12 @@ export function BackgroundRouteDistance({
       onMetricsRef.current(null);
       return;
     }
+    const requestKey = buildRouteKey(originLat, originLng, destLat, destLng, stopsKey);
+    const cached = googleRouteCache.get(requestKey);
+    if (cached) {
+      onMetricsRef.current(cached);
+      return;
+    }
     const estKm = haversineDistanceKm(originLat, originLng, destLat, destLng);
     const estMins = Math.max(15, Math.round((estKm / 60) * 60));
     onMetricsRef.current({
@@ -198,7 +224,7 @@ export function BackgroundRouteDistance({
       durationMinutes: estMins,
       source: 'estimated',
     });
-  }, [originLat, originLng, destLat, destLng]);
+  }, [originLat, originLng, destLat, destLng, stopsKey]);
 
   if (
     !mapsEnabled ||
