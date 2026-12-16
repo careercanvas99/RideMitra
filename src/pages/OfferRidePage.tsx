@@ -7,7 +7,7 @@ import {
 import { LocationInput, SelectedLocation } from '../components/LocationInput';
 import { MapsView } from '../components/MapsView';
 import { useAuth } from '../context/AuthContext';
-import { findCityCoordinates } from '../lib/indianCities';
+import { findCityCoordinates, haversineDistanceKm } from '../lib/indianCities';
 import { AppPage } from '../types/ridemitra';
 
 interface OfferRidePageProps {
@@ -55,7 +55,7 @@ export function OfferRidePage({ mapsEnabled, quotaExceeded, onNavigate }: OfferR
     lat: 12.9716,
     lng: 77.5946,
   });
-  const [stops, setStops] = useState<string[]>(['Kurnool']);
+  const [stops, setStops] = useState<string[]>([]);
   const [newStop, setNewStop] = useState('');
   const [departureDate, setDepartureDate] = useState(() => {
     const d = new Date(Date.now() + 86400000);
@@ -64,8 +64,12 @@ export function OfferRidePage({ mapsEnabled, quotaExceeded, onNavigate }: OfferR
   const [departureTime, setDepartureTime] = useState('07:30');
   const [availableSeats, setAvailableSeats] = useState(3);
   const [pricePerSeatInr, setPricePerSeatInr] = useState(950);
-  const [distanceKm, setDistanceKm] = useState(575);
-  const [durationMinutes, setDurationMinutes] = useState(510);
+  const [distanceKm, setDistanceKm] = useState(() =>
+    haversineDistanceKm(17.385, 78.4867, 12.9716, 77.5946)
+  );
+  const [durationMinutes, setDurationMinutes] = useState(() =>
+    Math.max(30, Math.round((haversineDistanceKm(17.385, 78.4867, 12.9716, 77.5946) / 62) * 60))
+  );
   const [luggageAllowance, setLuggageAllowance] = useState('1 cabin bag + 1 small backpack');
   const [musicPreference, setMusicPreference] = useState('Soft instrumental / Bollywood');
   const [smokingAllowed, setSmokingAllowed] = useState(false);

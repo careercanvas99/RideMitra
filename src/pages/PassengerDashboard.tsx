@@ -23,7 +23,11 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { buildGoogleMapsDirectionsUrl } from '../components/BackgroundRouteDistance';
+import {
+  BackgroundRouteDistance,
+  buildGoogleMapsDirectionsUrl,
+  RouteMetrics,
+} from '../components/BackgroundRouteDistance';
 import { formatINR } from '../lib/commission';
 import { haversineDistanceKm, matchCityCoordinates } from '../lib/indianCities';
 import { downloadRidePaymentReceipt } from '../lib/receipt';
@@ -139,6 +143,7 @@ export function PassengerDashboard({
   const [payStatusFilter, setPayStatusFilter] = useState('all');
   const [loading, setLoading] = useState(true);
   const [tab, setTab] = useState<PassengerTab>(requestedTab || 'upcoming');
+  const [routeMetricsMap, setRouteMetricsMap] = useState<Record<string, RouteMetrics>>({});
 
   useEffect(() => {
     if (requestedTab) {
@@ -928,6 +933,45 @@ export function PassengerDashboard({
           <div className="lg:col-span-8 space-y-4">
             {(tab === 'upcoming' || tab === 'history') && (
               <>
+                {upcomingBookings.slice(0, 8).map((b) => {
+                  const oCoords = matchCityCoordinates(b.ride?.originCity || '');
+                  const dCoords = matchCityCoordinates(b.ride?.destinationCity || '');
+                  const oLat = b.ride?.originLat ?? oCoords?.lat;
+                  const oLng = b.ride?.originLng ?? oCoords?.lng;
+                  const dLat = b.ride?.destinationLat ?? dCoords?.lat;
+                  const dLng = b.ride?.destinationLng ?? dCoords?.lng;
+                  return (
+                    <BackgroundRouteDistance
+                      key={b.id}
+                      origin={
+                        typeof oLat === 'number' && typeof oLng === 'number'
+                          ? { lat: oLat, lng: oLng, label: b.ride?.originCity }
+                          : null
+                      }
+                      destination={
+                        typeof dLat === 'number' && typeof dLng === 'number'
+                          ? { lat: dLat, lng: dLng, label: b.ride?.destinationCity }
+                          : null
+                      }
+                      mapsEnabled={Boolean(import.meta.env.VITE_GOOGLE_MAPS_API_KEY)}
+                      onMetricsChange={(metrics) => {
+                        if (!metrics) return;
+                        setRouteMetricsMap((prev) => {
+                          const existing = prev[b.id];
+                          if (
+                            existing &&
+                            existing.distanceKm === metrics.distanceKm &&
+                            existing.durationMinutes === metrics.durationMinutes &&
+                            existing.source === metrics.source
+                          ) {
+                            return prev;
+                          }
+                          return { ...prev, [b.id]: metrics };
+                        });
+                      }}
+                    />
+                  );
+                })}
                 {loading ? (
                   <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center text-sm text-slate-500">
                     Loading journeys...
@@ -1011,7 +1055,8 @@ export function PassengerDashboard({
                                 const oCoords = matchCityCoordinates(b.ride?.originCity || '');
                                 const dCoords = matchCityCoordinates(b.ride?.destinationCity || '');
                                 const km =
-                                  Number(b.ride?.distanceKm) > 0
+                                  routeMetricsMap[b.id]?.distanceKm ??
+                                  (Number(b.ride?.distanceKm) > 0
                                     ? Number(b.ride?.distanceKm)
                                     : oCoords && dCoords
                                     ? haversineDistanceKm(
@@ -1020,7 +1065,7 @@ export function PassengerDashboard({
                                         b.ride?.destinationLat ?? dCoords.lat,
                                         b.ride?.destinationLng ?? dCoords.lng
                                       )
-                                    : null;
+                                    : null);
                                 return km ? `${km} km · ` : '';
                               })()}
                               Trip:{' '}

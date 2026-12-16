@@ -134,7 +134,7 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
           const bookingReqs = Array.isArray(dJson.bookingRequests) ? dJson.bookingRequests : [];
 
           for (const br of bookingReqs) {
-            const b = br.booking;
+            const b = br.booking || br;
             const rideSummary = br.ride;
             const fullRide = rideSummary?.id ? driverRideMap.get(rideSummary.id) : undefined;
             if (!b || !rideSummary || b.isDemo || fullRide?.isDemo) continue;
@@ -286,16 +286,17 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
         onMetricsChange={setHeroRouteMetrics}
       />
 
-      {/* Background Google Maps route kilometer calculator for selected Active Booking */}
-      {selectedTrip && (
+      {/* Background Google Maps route kilometer calculator for all Active Bookings */}
+      {activeBookings.map((trip) => (
         <BackgroundRouteDistance
-          origin={{ lat: selectedTrip.originLat, lng: selectedTrip.originLng, label: selectedTrip.originCity }}
-          destination={{ lat: selectedTrip.destinationLat, lng: selectedTrip.destinationLng, label: selectedTrip.destinationCity }}
+          key={trip.id}
+          origin={{ lat: trip.originLat, lng: trip.originLng, label: trip.originCity }}
+          destination={{ lat: trip.destinationLat, lng: trip.destinationLng, label: trip.destinationCity }}
           mapsEnabled={mapsEnabled}
           onMetricsChange={(metrics) => {
             if (!metrics) return;
             setTripRouteMetricsMap((prev) => {
-              const existing = prev[selectedTrip.id];
+              const existing = prev[trip.id];
               if (
                 existing &&
                 existing.distanceKm === metrics.distanceKm &&
@@ -304,11 +305,11 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
               ) {
                 return prev;
               }
-              return { ...prev, [selectedTrip.id]: metrics };
+              return { ...prev, [trip.id]: metrics };
             });
           }}
         />
-      )}
+      ))}
 
       {/* Hero Section */}
       <section className="bg-[#14213D] text-white">

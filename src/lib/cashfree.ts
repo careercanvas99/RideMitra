@@ -300,7 +300,7 @@ export async function initiateCashfreeOrder(params: {
     customer_details: {
       customer_id: sanitizeCustomerId(params.customerId),
       customer_name: (params.customerName || 'RideMitra Customer').slice(0, 80),
-      customer_email: (params.customerEmail || 'support@ridemitra.live').slice(0, 100),
+      customer_email: (params.customerEmail || 'info@ridemitra.live').slice(0, 100),
       customer_phone: sanitizeIndianPhone(params.customerPhone),
     },
     order_meta: {
@@ -363,7 +363,7 @@ export async function initiateCashfreeOrder(params: {
       ).slice(0, 120),
       customer_details: {
         customer_name: (params.customerName || 'RideMitra Customer').slice(0, 80),
-        customer_email: (params.customerEmail || 'support@ridemitra.live').slice(0, 100),
+        customer_email: (params.customerEmail || 'info@ridemitra.live').slice(0, 100),
         customer_phone: sanitizeIndianPhone(params.customerPhone),
       },
       ...(includeReturnUrl ? { link_meta: { return_url: safeReturnUrl } } : {}),

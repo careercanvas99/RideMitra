@@ -273,7 +273,7 @@ function FallbackCorridorMap({
   onRouteCalculated,
 }: MapsViewProps) {
   const fallbackKm =
-    origin && destination ? haversineDistanceKm(origin.lat, origin.lng, destination.lat, destination.lng) : 575;
+    origin && destination ? haversineDistanceKm(origin.lat, origin.lng, destination.lat, destination.lng) : 0;
   const fallbackMins = Math.max(30, Math.round((fallbackKm / 62) * 60));
 
   useEffect(() => {

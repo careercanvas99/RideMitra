@@ -1,20 +1,32 @@
 -- ============================================================================
--- RideMitra Migration: Today's Production Updates (2026-12-15)
--- Idempotent PostgreSQL / Supabase SQL Migration
+-- RideMitra Complete Catch-Up SQL Migration (Yesterday + Today's Updates)
+-- Safe, Idempotent PostgreSQL / Supabase SQL Editor Script
 --
--- Covers:
---   1. Dual-Mailbox SMTP Config (`public.email_gateway_configs`)
---      - admin@ridemitra.live (GoDaddy Email & Office: smtpout.secureserver.net:465 SSL)
---      - info@ridemitra.live (Google Workspace: smtp.gmail.com:465 SSL)
---      - Strict RLS denying client/anon access to SMTP secrets
---   2. Cashfree PG + Cashfree Payouts & Settlements
---      - `payment_gateway_configs.display_name`
---      - `driver_payouts` payout transfer & Cashfree Payouts tracking columns + indexes
---      - `admin_commission_payouts` table + indexes + strict RLS
---   3. Hyderabad 1st-Priority City Defaults
---      - `profiles.city = 'Hyderabad'`, `profiles.state = 'Telangana'`
---      - `passenger_profiles.preferred_city = 'Hyderabad'`
---   4. Zero Dummy Trips Enforcement & Active Bookings Performance Indexes
+-- Covers ALL Yesterday + Today Production Updates:
+--   1. Yesterday — Team Roles & Profile RBAC Governance
+--      - `public.team_roles` + default system roles
+--      - `public.profiles` RBAC/account governance & Hyderabad defaults
+--   2. Yesterday — Trip Lifecycle, Recurring Rides, Passenger Onboarding & Safety
+--      - `public.rides`: `started_at`, `completed_at`, `recurrence_group_id`, `recurrence_rule`
+--      - `public.booking_passengers`: `onboarding_status`, `onboarded_at`,
+--        `dropped_off_at`, `onboarded_by_profile_id`, `dropped_off_by_profile_id`
+--      - `public.sos_alerts`, `public.ride_live_locations`, `public.trip_share_links` + RLS
+--   3. Yesterday — Post-Trip Passenger-to-Driver Payments & Realtime
+--      - `public.ride_payments`, `public.ride_payment_notifications`,
+--        `public.ride_payment_webhook_events`, `public.ride_payment_audit_logs`
+--   4. Today — Dual-Mailbox SMTP Config (`public.email_gateway_configs`)
+--      - `admin@ridemitra.live` (GoDaddy Email & Office: `smtpout.secureserver.net:465` SSL)
+--      - `info@ridemitra.live` (Google Workspace: `smtp.gmail.com:465` SSL)
+--      - Strict RLS denying client/anon access to SMTP credentials
+--   5. Today — Cashfree PG + Cashfree Payouts & Settlements
+--      - `public.payment_gateway_configs.display_name`
+--      - `public.driver_payouts` transfer & Cashfree Payouts tracking columns + indexes
+--      - Auto-verify `public.driver_profiles.bank_details_verified` when UPI/Bank present
+--      - `public.admin_commission_payouts` table + indexes + strict RLS
+--   6. Today — Hyderabad 1st-Priority City Defaults
+--      - `public.profiles` (`city = 'Hyderabad'`, `state = 'Telangana'`)
+--      - `public.passenger_profiles` (`preferred_city = 'Hyderabad'`)
+--   7. Today — Zero Dummy Trips Enforcement & Active Bookings Performance Indexes
 --      - FK-safe purge of any legacy `is_demo = true` / `@demo.ridemitra.in` rows
 --      - Partial indexes for fast non-demo active rides and active bookings queries
 -- ============================================================================
@@ -22,7 +34,214 @@
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
 -- ----------------------------------------------------------------------------
--- 1. Dual-Mailbox SMTP Configuration (admin@ridemitra.live + info@ridemitra.live)
+-- 1. Yesterday: Team Roles & Profile RBAC Governance
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS public.team_roles (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  name text NOT NULL UNIQUE,
+  slug text NOT NULL UNIQUE,
+  description text NOT NULL DEFAULT '',
+  permissions jsonb NOT NULL DEFAULT '[]'::jsonb,
+  is_system boolean NOT NULL DEFAULT false,
+  is_active boolean NOT NULL DEFAULT true,
+  created_by_profile_id uuid,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS team_roles_slug_uidx ON public.team_roles (slug);
+
+INSERT INTO public.team_roles (name, slug, description, permissions, is_system, is_active)
+VALUES
+  ('Super Admin', 'super_admin', 'Full unrestricted platform access across all RideMitra modules', '["*"]'::jsonb, true, true),
+  ('Operations Admin', 'operations_admin', 'Manage rides, bookings, verifications, drivers, and passengers', '["rides","bookings","verifications","drivers","passengers","reports"]'::jsonb, true, true),
+  ('Finance & Payouts Lead', 'finance_lead', 'Manage Cashfree PG, Cashfree Payouts, refunds, and commissions', '["payments","payouts","refunds","commissions","reports"]'::jsonb, true, true),
+  ('Trust & Safety Officer', 'safety_officer', 'Monitor SOS alerts, live trips, reviews, and support tickets', '["sos","verifications","tickets","reviews"]'::jsonb, true, true)
+ON CONFLICT (slug) DO NOTHING;
+
+ALTER TABLE public.profiles
+  ADD COLUMN IF NOT EXISTS role text NOT NULL DEFAULT 'user',
+  ADD COLUMN IF NOT EXISTS team_role_id uuid REFERENCES public.team_roles(id) ON DELETE SET NULL,
+  ADD COLUMN IF NOT EXISTS account_status text NOT NULL DEFAULT 'active',
+  ADD COLUMN IF NOT EXISTS department text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS last_login_at timestamptz,
+  ADD COLUMN IF NOT EXISTS email_verified boolean NOT NULL DEFAULT false;
+
+-- Ensure `public.is_admin()` helper exists for RLS policies
+CREATE OR REPLACE FUNCTION public.is_admin()
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public, auth
+AS $$
+  SELECT EXISTS (
+    SELECT 1
+    FROM public.profiles p
+    WHERE (p.id = auth.uid() OR p.uid = auth.uid()::text)
+      AND lower(COALESCE(p.role, '')) IN ('admin', 'super_admin', 'staff')
+      AND lower(COALESCE(p.account_status, 'active')) = 'active'
+  );
+$$;
+
+-- ----------------------------------------------------------------------------
+-- 2. Yesterday: Rides Start/Complete Timestamps, Recurrence & Onboarding Status
+-- ----------------------------------------------------------------------------
+ALTER TABLE public.rides
+  ADD COLUMN IF NOT EXISTS recurrence_group_id uuid,
+  ADD COLUMN IF NOT EXISTS recurrence_rule text NOT NULL DEFAULT 'none',
+  ADD COLUMN IF NOT EXISTS started_at timestamptz,
+  ADD COLUMN IF NOT EXISTS completed_at timestamptz;
+
+CREATE INDEX IF NOT EXISTS rides_recurrence_idx
+  ON public.rides (recurrence_group_id)
+  WHERE recurrence_group_id IS NOT NULL;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint WHERE conname = 'rides_recurrence_rule_chk'
+  ) THEN
+    ALTER TABLE public.rides
+      ADD CONSTRAINT rides_recurrence_rule_chk
+      CHECK (recurrence_rule IN ('none', 'daily', 'weekdays', 'weekends', 'weekly'));
+  END IF;
+END $$;
+
+ALTER TABLE public.booking_passengers
+  ADD COLUMN IF NOT EXISTS onboarding_status text NOT NULL DEFAULT 'pending',
+  ADD COLUMN IF NOT EXISTS onboarded_at timestamptz,
+  ADD COLUMN IF NOT EXISTS dropped_off_at timestamptz,
+  ADD COLUMN IF NOT EXISTS onboarded_by_profile_id uuid,
+  ADD COLUMN IF NOT EXISTS dropped_off_by_profile_id uuid;
+
+CREATE INDEX IF NOT EXISTS booking_passengers_onboarding_idx
+  ON public.booking_passengers (booking_id, onboarding_status);
+
+-- ----------------------------------------------------------------------------
+-- 3. Yesterday: Safety & Live GPS Telemetry Tables + RLS
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS public.sos_alerts (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  ride_id uuid REFERENCES public.rides(id) ON DELETE SET NULL,
+  booking_id uuid REFERENCES public.bookings(id) ON DELETE SET NULL,
+  triggered_by_profile_id uuid NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  reporter_role text NOT NULL DEFAULT 'passenger',
+  lat double precision,
+  lng double precision,
+  location_label text NOT NULL DEFAULT '',
+  notes text NOT NULL DEFAULT '',
+  status text NOT NULL DEFAULT 'active',
+  acknowledged_by uuid,
+  admin_notes text NOT NULL DEFAULT '',
+  resolved_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS sos_alerts_status_idx ON public.sos_alerts (status, created_at DESC);
+CREATE INDEX IF NOT EXISTS sos_alerts_profile_idx ON public.sos_alerts (triggered_by_profile_id);
+
+CREATE TABLE IF NOT EXISTS public.ride_live_locations (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  ride_id uuid NOT NULL UNIQUE REFERENCES public.rides(id) ON DELETE CASCADE,
+  driver_profile_id uuid NOT NULL REFERENCES public.driver_profiles(id) ON DELETE CASCADE,
+  lat double precision NOT NULL,
+  lng double precision NOT NULL,
+  heading double precision,
+  speed_kmh double precision,
+  accuracy_meters double precision,
+  is_active boolean NOT NULL DEFAULT true,
+  recorded_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS ride_live_locations_driver_idx
+  ON public.ride_live_locations (driver_profile_id, recorded_at DESC);
+
+CREATE TABLE IF NOT EXISTS public.trip_share_links (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  share_token text NOT NULL UNIQUE,
+  ride_id uuid NOT NULL REFERENCES public.rides(id) ON DELETE CASCADE,
+  booking_id uuid REFERENCES public.bookings(id) ON DELETE CASCADE,
+  created_by_profile_id uuid NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  recipient_name text NOT NULL DEFAULT '',
+  recipient_phone text NOT NULL DEFAULT '',
+  is_active boolean NOT NULL DEFAULT true,
+  expires_at timestamptz NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS trip_share_links_token_uidx
+  ON public.trip_share_links (share_token);
+
+-- ----------------------------------------------------------------------------
+-- 4. Yesterday: Post-Trip Ride Payments Tables + Indexes + Realtime/RLS
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS public.ride_payments (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  booking_id uuid NOT NULL UNIQUE REFERENCES public.bookings(id) ON DELETE CASCADE,
+  passenger_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  driver_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  amount numeric(12,2) NOT NULL CHECK (amount > 0),
+  currency text NOT NULL DEFAULT 'INR',
+  payment_method text NOT NULL DEFAULT 'cashfree',
+  payment_status text NOT NULL DEFAULT 'pending'
+    CHECK (payment_status IN ('pending', 'processing', 'successful', 'failed', 'refunded', 'cancelled')),
+  gateway_name text NOT NULL DEFAULT 'cashfree',
+  gateway_order_id text,
+  gateway_payment_id text,
+  gateway_transaction_id text,
+  receipt_number text UNIQUE,
+  paid_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS ride_payments_passenger_idx ON public.ride_payments (passenger_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS ride_payments_driver_idx ON public.ride_payments (driver_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS ride_payments_status_idx ON public.ride_payments (payment_status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS public.ride_payment_notifications (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  payment_id uuid REFERENCES public.ride_payments(id) ON DELETE CASCADE,
+  booking_id uuid NOT NULL REFERENCES public.bookings(id) ON DELETE CASCADE,
+  recipient_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  sender_id uuid REFERENCES auth.users(id) ON DELETE SET NULL,
+  notification_title text NOT NULL,
+  notification_message text NOT NULL,
+  notification_type text NOT NULL DEFAULT 'payment_pending',
+  is_read boolean NOT NULL DEFAULT false,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS ride_payment_notifications_recipient_idx
+  ON public.ride_payment_notifications (recipient_id, is_read, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS public.ride_payment_webhook_events (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  gateway_name text NOT NULL DEFAULT 'cashfree',
+  gateway_event_id text NOT NULL UNIQUE,
+  gateway_payment_id text,
+  event_type text NOT NULL,
+  processing_status text NOT NULL DEFAULT 'received',
+  payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+  processed_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS public.ride_payment_audit_logs (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  payment_id uuid NOT NULL REFERENCES public.ride_payments(id) ON DELETE CASCADE,
+  action text NOT NULL,
+  previous_status text,
+  new_status text NOT NULL,
+  performed_by uuid,
+  metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- ----------------------------------------------------------------------------
+-- 5. Today: Dual-Mailbox SMTP Configuration (admin@ridemitra.live + info@ridemitra.live)
 -- ----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS public.email_gateway_configs (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -127,7 +346,7 @@ SET
   updated_at = now();
 
 -- ----------------------------------------------------------------------------
--- 2. Cashfree PG + Cashfree Payouts & Commission Settlements
+-- 6. Today: Cashfree PG + Cashfree Payouts & Commission Settlements
 -- ----------------------------------------------------------------------------
 ALTER TABLE public.payment_gateway_configs
   ADD COLUMN IF NOT EXISTS display_name text NOT NULL DEFAULT 'Online Payment';
@@ -212,7 +431,7 @@ CREATE POLICY admin_commission_payouts_select_admin
   USING (public.is_admin());
 
 -- ----------------------------------------------------------------------------
--- 3. Hyderabad 1st-Priority Default City & State
+-- 7. Today: Hyderabad 1st-Priority Default City & State
 -- ----------------------------------------------------------------------------
 ALTER TABLE public.profiles
   ALTER COLUMN city SET DEFAULT 'Hyderabad',
@@ -222,7 +441,7 @@ ALTER TABLE public.passenger_profiles
   ALTER COLUMN preferred_city SET DEFAULT 'Hyderabad';
 
 -- ----------------------------------------------------------------------------
--- 4. Purge Any Legacy Demo/Dummy Trips & Index Active Non-Demo Bookings/Rides
+-- 8. Today: Purge Any Legacy Demo/Dummy Trips & Index Active Non-Demo Bookings/Rides
 -- ----------------------------------------------------------------------------
 DO $$
 DECLARE

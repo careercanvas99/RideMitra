@@ -49,6 +49,7 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
   const [bookingRide, setBookingRide] = useState<RideListing | null>(null);
   const [showMapOnMobile, setShowMapOnMobile] = useState(false);
   const [searchRouteMetrics, setSearchRouteMetrics] = useState<RouteMetrics | null>(null);
+  const [rideMetricsMap, setRideMetricsMap] = useState<Record<string, RouteMetrics>>({});
 
   const handleFromInput = (val: string) => {
     setFrom(val);
@@ -127,6 +128,31 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
         mapsEnabled={mapsEnabled}
         onMetricsChange={setSearchRouteMetrics}
       />
+
+      {rides.slice(0, 10).map((r) => (
+        <BackgroundRouteDistance
+          key={r.id}
+          origin={{ lat: r.originLat, lng: r.originLng, label: r.originCity }}
+          destination={{ lat: r.destinationLat, lng: r.destinationLng, label: r.destinationCity }}
+          stops={r.stops.map((s) => ({ lat: s.lat, lng: s.lng, label: s.city }))}
+          mapsEnabled={mapsEnabled}
+          onMetricsChange={(metrics) => {
+            if (!metrics) return;
+            setRideMetricsMap((prev) => {
+              const existing = prev[r.id];
+              if (
+                existing &&
+                existing.distanceKm === metrics.distanceKm &&
+                existing.durationMinutes === metrics.durationMinutes &&
+                existing.source === metrics.source
+              ) {
+                return prev;
+              }
+              return { ...prev, [r.id]: metrics };
+            });
+          }}
+        />
+      ))}
 
       {/* Search Bar */}
       <form
@@ -419,7 +445,7 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
                             {arr.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}
                           </span>
                           <span aria-hidden="true">·</span>
-                          <span>{ride.distanceKm} km</span>
+                          <span>{rideMetricsMap[ride.id]?.distanceKm ?? ride.distanceKm} km</span>
                         </div>
                         <div className="text-xs text-slate-500 truncate max-w-xs">
                           Pickup: {ride.originAddress}
@@ -676,7 +702,8 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
                       <span className="font-semibold text-[#14213D]">Drop-off:</span> {selectedRide.destinationAddress}
                     </div>
                     <div>
-                      <span className="font-semibold text-[#14213D]">Distance:</span> {selectedRide.distanceKm} km
+                      <span className="font-semibold text-[#14213D]">Distance:</span>{' '}
+                      {rideMetricsMap[selectedRide.id]?.distanceKm ?? selectedRide.distanceKm} km
                     </div>
                     <div>
                       <span className="font-semibold text-[#14213D]">Luggage:</span> {selectedRide.luggageAllowance}
@@ -695,6 +722,7 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
       {detailRide && (
         <RideDetailsModal
           ride={detailRide}
+          mapsEnabled={mapsEnabled}
           onClose={() => setDetailRide(null)}
           onBookSeat={(rideToBook) => {
             setDetailRide(null);

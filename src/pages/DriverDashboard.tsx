@@ -27,7 +27,11 @@ import {
   X,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { buildGoogleMapsDirectionsUrl } from '../components/BackgroundRouteDistance';
+import {
+  BackgroundRouteDistance,
+  buildGoogleMapsDirectionsUrl,
+  RouteMetrics,
+} from '../components/BackgroundRouteDistance';
 import {
   DRIVER_RESTRICTION_MESSAGE,
   DRIVER_VERIFICATION_MESSAGE,
@@ -288,6 +292,7 @@ export function DriverDashboard({
   const [tripwiseStatusFilter, setTripwiseStatusFilter] = useState('all');
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState<DriverTab>(requestedTab || 'earnings');
+  const [rideMetricsMap, setRideMetricsMap] = useState<Record<string, RouteMetrics>>({});
 
   useEffect(() => {
     if (requestedTab) {
@@ -2169,6 +2174,37 @@ export function DriverDashboard({
           </div>
 
           {/* Published Rides */}
+          {(data.rides || []).slice(0, 8).map((r) => {
+            const oCoords = findCityCoordinates(r.originCity);
+            const dCoords = findCityCoordinates(r.destinationCity);
+            return (
+              <BackgroundRouteDistance
+                key={r.id}
+                origin={{ lat: r.originLat ?? oCoords.lat, lng: r.originLng ?? oCoords.lng, label: r.originCity }}
+                destination={{
+                  lat: r.destinationLat ?? dCoords.lat,
+                  lng: r.destinationLng ?? dCoords.lng,
+                  label: r.destinationCity,
+                }}
+                mapsEnabled={Boolean(import.meta.env.VITE_GOOGLE_MAPS_API_KEY)}
+                onMetricsChange={(metrics) => {
+                  if (!metrics) return;
+                  setRideMetricsMap((prev) => {
+                    const existing = prev[r.id];
+                    if (
+                      existing &&
+                      existing.distanceKm === metrics.distanceKm &&
+                      existing.durationMinutes === metrics.durationMinutes &&
+                      existing.source === metrics.source
+                    ) {
+                      return prev;
+                    }
+                    return { ...prev, [r.id]: metrics };
+                  });
+                }}
+              />
+            );
+          })}
           <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
             <h2 className="text-base font-bold text-[#14213D]">My Published Rides ({data.rides.length})</h2>
             {data.rides.length === 0 ? (
@@ -2190,9 +2226,10 @@ export function DriverDashboard({
                   const dLat = r.destinationLat ?? dCoords.lat;
                   const dLng = r.destinationLng ?? dCoords.lng;
                   const rideDistanceKm =
-                    Number(r.distanceKm) > 0
+                    rideMetricsMap[r.id]?.distanceKm ??
+                    (Number(r.distanceKm) > 0
                       ? Number(r.distanceKm)
-                      : haversineDistanceKm(oLat, oLng, dLat, dLng);
+                      : haversineDistanceKm(oLat, oLng, dLat, dLng));
                   const rideGmapsUrl = buildGoogleMapsDirectionsUrl({
                     origin: { lat: oLat, lng: oLng },
                     destination: { lat: dLat, lng: dLng },

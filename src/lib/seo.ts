@@ -10,7 +10,7 @@ const PUBLIC_PAGE_META: Record<string, SeoMetaEntry> = {
   home: {
     title: 'RideMitra – Carpooling & Intercity Ride Share India',
     description:
-      'Book verified intercity carpooling and daily shared rides across India. Split fuel costs on Hyderabad–Bengaluru, Mumbai–Pune & Delhi–Jaipur routes.',
+      'Book verified intercity carpooling and daily shared rides across India starting from Hyderabad & all 28 states and 8 union territories. Split fuel costs transparently in INR.',
     indexable: true,
   },
   find: {

@@ -2978,7 +2978,7 @@ export async function createExpressApp(options?: {
               .innerJoin(rides, eq(bookings.rideId, rides.id))
               .innerJoin(passengerProfiles, eq(bookings.passengerProfileId, passengerProfiles.id))
               .innerJoin(profiles, eq(passengerProfiles.profileId, profiles.id))
-              .where(eq(rides.driverProfileId, ctx.driverProfileId))
+              .where(and(eq(rides.driverProfileId, ctx.driverProfileId), eq(rides.isDemo, false), eq(bookings.isDemo, false)))
               .orderBy(desc(bookings.createdAt))
           : [];
 
@@ -3772,14 +3772,17 @@ export async function createExpressApp(options?: {
       const dLat = typeof destinationLat === 'number' && destinationLat !== 0 ? destinationLat : destFallback.lat;
       const dLng = typeof destinationLng === 'number' && destinationLng !== 0 ? destinationLng : destFallback.lng;
 
+      const directHaversineKm = haversineDistanceKm(oLat, oLng, dLat, dLng);
+      const hasStops = Array.isArray(stops) && stops.length > 0;
+      const rawClientDist = typeof distanceKm === 'number' && distanceKm > 0 ? Math.round(distanceKm) : 0;
       const calcDist =
-        typeof distanceKm === 'number' && distanceKm > 0
-          ? Math.round(distanceKm)
-          : haversineDistanceKm(oLat, oLng, dLat, dLng);
+        rawClientDist > 0 && (hasStops || directHaversineKm <= 0 || rawClientDist <= Math.max(80, directHaversineKm * 2.8))
+          ? rawClientDist
+          : Math.max(1, Math.round(directHaversineKm * 1.2));
       const calcMins =
-        typeof durationMinutes === 'number' && durationMinutes > 0
+        typeof durationMinutes === 'number' && durationMinutes > 0 && calcDist === rawClientDist
           ? Math.round(durationMinutes)
-          : Math.max(30, Math.round((calcDist / 65) * 60));
+          : Math.max(20, Math.round((calcDist / 60) * 60));
 
       const seats = Math.max(1, Math.min(veh.seatCapacity, Number(availableSeats || 3)));
       const pricePaise = Math.max(5000, Math.round(Number(pricePerSeatInr || 500) * 100));
@@ -12141,27 +12144,7 @@ export async function createExpressApp(options?: {
       { loc: `${baseUrl}/?page=privacy`, changefreq: 'monthly', priority: '0.4' },
       { loc: `${baseUrl}/?page=refund-policy`, changefreq: 'monthly', priority: '0.4' },
     ];
-    const popularRoutes = [
-      ['Hyderabad', 'Bengaluru'],
-      ['Bengaluru', 'Hyderabad'],
-      ['Mumbai', 'Pune'],
-      ['Pune', 'Mumbai'],
-      ['Delhi', 'Jaipur'],
-      ['Jaipur', 'Delhi'],
-      ['Bengaluru', 'Chennai'],
-      ['Chennai', 'Bengaluru'],
-      ['Ahmedabad', 'Surat'],
-      ['Kolkata', 'Bhubaneswar'],
-      ['Hyderabad', 'Vijayawada'],
-      ['Delhi', 'Chandigarh'],
-    ];
-    const corridorEntries = popularRoutes.map(([fromCity, toCity]) => ({
-      loc: `${baseUrl}/?page=find&amp;from=${encodeURIComponent(fromCity)}&amp;to=${encodeURIComponent(toCity)}`,
-      changefreq: 'daily',
-      priority: '0.85',
-    }));
-
-    const urlTags = [...staticEntries, ...corridorEntries]
+    const urlTags = staticEntries
       .map(
         (u) =>
           `  <url>\n    <loc>${u.loc}</loc>\n    <lastmod>${lastmod}</lastmod>\n    <changefreq>${u.changefreq}</changefreq>\n    <priority>${u.priority}</priority>\n  </url>`
@@ -12224,7 +12207,7 @@ export async function createExpressApp(options?: {
         home: {
           title: 'RideMitra – Carpooling & Intercity Ride Share India',
           description:
-            'Book verified intercity carpooling and daily shared rides across India. Split fuel costs on Hyderabad–Bengaluru, Mumbai–Pune & Delhi–Jaipur routes.',
+            'Book verified intercity carpooling and daily shared rides across India starting from Hyderabad & all 28 states and 8 union territories. Split fuel costs transparently in INR.',
           indexable: true,
         },
         find: {

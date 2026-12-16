@@ -4,8 +4,10 @@ import {
   Car,
   CheckCircle2,
   Clock,
+  ExternalLink,
   MapPin,
   Music,
+  Navigation,
   Repeat,
   ShieldAlert,
   ShieldCheck,
@@ -14,6 +16,12 @@ import {
   X,
   Zap,
 } from 'lucide-react';
+import {
+  BackgroundRouteDistance,
+  buildGoogleMapsDirectionsUrl,
+  formatDurationCompact,
+  RouteMetrics,
+} from './BackgroundRouteDistance';
 import { formatINR } from '../lib/commission';
 import { useAuth } from '../context/AuthContext';
 import { RideListing } from '../types/ridemitra';
@@ -45,15 +53,17 @@ interface PublicDriverDetail {
 
 interface RideDetailsModalProps {
   ride: RideListing;
+  mapsEnabled?: boolean;
   onClose: () => void;
   onBookSeat: (ride: RideListing) => void;
 }
 
-export function RideDetailsModal({ ride, onClose, onBookSeat }: RideDetailsModalProps) {
+export function RideDetailsModal({ ride, mapsEnabled = true, onClose, onBookSeat }: RideDetailsModalProps) {
   const { systemStatus } = useAuth();
   const gwName = systemStatus?.paymentGatewayName || 'Online Payment';
   const [driverDetail, setDriverDetail] = useState<PublicDriverDetail | null>(null);
   const [loadingDriver, setLoadingDriver] = useState(true);
+  const [liveMetrics, setLiveMetrics] = useState<RouteMetrics | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -76,8 +86,13 @@ export function RideDetailsModal({ ride, onClose, onBookSeat }: RideDetailsModal
 
   const dep = new Date(ride.departureTime);
   const arr = new Date(ride.estimatedArrivalTime);
-  const hrs = Math.floor(ride.durationMinutes / 60);
-  const mins = ride.durationMinutes % 60;
+  const displayKm = liveMetrics?.distanceKm ?? ride.distanceKm;
+  const displayMins = liveMetrics?.durationMinutes ?? ride.durationMinutes;
+  const directionsUrl = buildGoogleMapsDirectionsUrl({
+    origin: { lat: ride.originLat, lng: ride.originLng },
+    destination: { lat: ride.destinationLat, lng: ride.destinationLng },
+    stops: ride.stops.map((s) => ({ lat: s.lat, lng: s.lng })),
+  });
 
   const isLicenseVerified = driverDetail
     ? driverDetail.licenseVerified
@@ -92,6 +107,13 @@ export function RideDetailsModal({ ride, onClose, onBookSeat }: RideDetailsModal
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
+      <BackgroundRouteDistance
+        origin={{ lat: ride.originLat, lng: ride.originLng, label: ride.originCity }}
+        destination={{ lat: ride.destinationLat, lng: ride.destinationLng, label: ride.destinationCity }}
+        stops={ride.stops.map((s) => ({ lat: s.lat, lng: s.lng, label: s.city }))}
+        mapsEnabled={mapsEnabled && Boolean(import.meta.env.VITE_GOOGLE_MAPS_API_KEY)}
+        onMetricsChange={setLiveMetrics}
+      />
       <div className="bg-white rounded-2xl border border-slate-200 max-w-2xl w-full max-h-[90vh] overflow-y-auto shadow-xl">
         {/* Header */}
         <div className="sticky top-0 bg-white border-b border-slate-200 px-6 py-4 flex items-center justify-between gap-4 z-10">
@@ -107,7 +129,7 @@ export function RideDetailsModal({ ride, onClose, onBookSeat }: RideDetailsModal
                 year: 'numeric',
               })}{' '}
               · {dep.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })} →{' '}
-              {arr.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })} ({hrs}h {mins}m)
+              {arr.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })} ({formatDurationCompact(displayMins)})
             </p>
           </div>
           <button
@@ -156,6 +178,21 @@ export function RideDetailsModal({ ride, onClose, onBookSeat }: RideDetailsModal
                   <span className="capitalize">Recurring {ride.recurrenceRule} schedule</span>
                 </div>
               )}
+
+              {directionsUrl && (
+                <div className="pt-1">
+                  <a
+                    href={directionsUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-xs font-semibold text-[#20A66A] hover:underline"
+                  >
+                    <Navigation className="w-3.5 h-3.5" />
+                    <span>Open Directions in Google Maps</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                </div>
+              )}
             </div>
 
             <div className="sm:col-span-4 bg-white rounded-xl border border-slate-200 p-4 space-y-2 text-center">
@@ -168,8 +205,8 @@ export function RideDetailsModal({ ride, onClose, onBookSeat }: RideDetailsModal
               <div className="text-xs text-slate-600 tabular-nums">
                 {ride.availableSeats} of {ride.totalSeats} seats left
               </div>
-              <div className="text-[11px] text-slate-500">
-                {ride.distanceKm} km · {ride.instantBook ? 'Instant booking' : 'Driver approval'}
+              <div className="text-[11px] text-slate-500 tabular-nums">
+                {displayKm} km · {ride.instantBook ? 'Instant booking' : 'Driver approval'}
               </div>
             </div>
           </div>
