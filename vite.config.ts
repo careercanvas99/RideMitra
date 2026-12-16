@@ -27,10 +27,19 @@ export default defineConfig(({ mode }) => {
     ''
   ).trim();
 
+  const publicGoogleMapsKey = (
+    env.VITE_GOOGLE_MAPS_API_KEY ||
+    env.GOOGLE_MAPS_API_KEY ||
+    process.env.VITE_GOOGLE_MAPS_API_KEY ||
+    process.env.GOOGLE_MAPS_API_KEY ||
+    ''
+  ).trim();
+
   return {
     define: {
       'import.meta.env.VITE_SUPABASE_URL': JSON.stringify(publicSupabaseUrl),
       'import.meta.env.VITE_SUPABASE_ANON_KEY': JSON.stringify(publicSupabaseAnonKey),
+      'import.meta.env.VITE_GOOGLE_MAPS_API_KEY': JSON.stringify(publicGoogleMapsKey),
     },
     plugins: [
       react(),

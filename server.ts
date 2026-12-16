@@ -1070,7 +1070,7 @@ export async function createExpressApp(options?: {
         cashfreeConfigured: cfMeta.configured,
         cashfreeEnv: cfMeta.environment,
         cashfreeAppIdMasked: cfMeta.appIdMasked || 'UNCONFIGURED',
-        googleMapsConfigured: Boolean(process.env.VITE_GOOGLE_MAPS_API_KEY),
+        googleMapsConfigured: Boolean(process.env.VITE_GOOGLE_MAPS_API_KEY || process.env.GOOGLE_MAPS_API_KEY),
         defaultCommission: globalRule,
         platformUpiId: paySettings.upiId,
       });
@@ -2477,9 +2477,28 @@ export async function createExpressApp(options?: {
             : globalRule;
 
         const sampleCalc = calculateTripCommission(row.ride.pricePerSeatPaise, rule);
+        const rideStopsList = (stopsMap[row.ride.id] || []).sort((a, b) => a.stopOrder - b.stopOrder);
+        const directHaversine = haversineDistanceKm(
+          row.ride.originLat,
+          row.ride.originLng,
+          row.ride.destinationLat,
+          row.ride.destinationLng
+        );
+        const safeDistanceKm =
+          rideStopsList.length === 0 &&
+          directHaversine > 0 &&
+          row.ride.distanceKm > Math.max(80, directHaversine * 2.8)
+            ? Math.max(1, Math.round(directHaversine * 1.2))
+            : row.ride.distanceKm;
+        const safeDurationMins =
+          safeDistanceKm !== row.ride.distanceKm
+            ? Math.max(20, Math.round((safeDistanceKm / 55) * 60))
+            : row.ride.durationMinutes;
 
         return {
           ...row.ride,
+          distanceKm: safeDistanceKm,
+          durationMinutes: safeDurationMins,
           driver: {
             id: row.driver.id,
             profileId: row.driverUser.id,
@@ -2497,7 +2516,7 @@ export async function createExpressApp(options?: {
             isDemo: row.driverUser.isDemo,
           },
           vehicle: row.vehicle,
-          stops: (stopsMap[row.ride.id] || []).sort((a, b) => a.stopOrder - b.stopOrder),
+          stops: rideStopsList,
           pricingPreview: sampleCalc,
         };
       });

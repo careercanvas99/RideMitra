@@ -511,3 +511,49 @@ CREATE INDEX IF NOT EXISTS rides_active_non_demo_idx
 CREATE INDEX IF NOT EXISTS bookings_active_non_demo_idx
   ON public.bookings (passenger_profile_id, created_at DESC)
   WHERE is_demo = false AND booking_status IN ('requested', 'accepted', 'confirmed');
+
+-- Correct any active non-demo rides with no intermediate stops whose saved distance_km
+-- was inflated by >2.8x straight-line Haversine distance (e.g. old default detour stop)
+UPDATE public.rides r
+SET
+  distance_km = GREATEST(
+    1,
+    ROUND(
+      1.2 * 6371.0 * 2.0 * ASIN(
+        SQRT(
+          POWER(SIN(RADIANS(r.destination_lat - r.origin_lat) / 2.0), 2) +
+          COS(RADIANS(r.origin_lat)) * COS(RADIANS(r.destination_lat)) *
+          POWER(SIN(RADIANS(r.destination_lng - r.origin_lng) / 2.0), 2)
+        )
+      )
+    )::integer
+  ),
+  duration_minutes = GREATEST(
+    20,
+    ROUND(
+      (
+        1.2 * 6371.0 * 2.0 * ASIN(
+          SQRT(
+            POWER(SIN(RADIANS(r.destination_lat - r.origin_lat) / 2.0), 2) +
+            COS(RADIANS(r.origin_lat)) * COS(RADIANS(r.destination_lat)) *
+            POWER(SIN(RADIANS(r.destination_lng - r.origin_lng) / 2.0), 2)
+          )
+        )
+      ) / 55.0 * 60.0
+    )::integer
+  ),
+  updated_at = now()
+WHERE r.is_demo = false
+  AND NOT EXISTS (SELECT 1 FROM public.ride_stops rs WHERE rs.ride_id = r.id)
+  AND r.distance_km > GREATEST(
+    80,
+    ROUND(
+      2.8 * 6371.0 * 2.0 * ASIN(
+        SQRT(
+          POWER(SIN(RADIANS(r.destination_lat - r.origin_lat) / 2.0), 2) +
+          COS(RADIANS(r.origin_lat)) * COS(RADIANS(r.destination_lat)) *
+          POWER(SIN(RADIANS(r.destination_lng - r.origin_lng) / 2.0), 2)
+        )
+      )
+    )::integer
+  );
