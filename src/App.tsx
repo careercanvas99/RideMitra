@@ -738,6 +738,10 @@ function AppShell({
             </ul>
           </div>
         </div>
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 pt-4 border-t border-slate-800/80 flex flex-col sm:flex-row justify-between items-center gap-2 text-[11px] text-slate-400">
+          <span>© {new Date().getFullYear()} RideMitra (ridemitra.live) · All prices in INR (₹).</span>
+          <span>Hyderabad · Bengaluru · Mumbai · Pune · Delhi NCR · Chennai · Kolkata · Ahmedabad &amp; All India</span>
+        </div>
       </footer>
 
       {/* Toast Notification Stack */}

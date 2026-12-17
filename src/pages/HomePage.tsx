@@ -277,7 +277,7 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
   });
 
   return (
-    <div className="space-y-16 pb-20">
+    <div className="space-y-16 pb-16">
       {/* Background Google Maps route kilometer calculator for Leaving From -> Going To */}
       <BackgroundRouteDistance
         origin={fromCoords}
@@ -776,50 +776,6 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
           ))}
         </div>
       </section>
-
-      {/* Quiet Footer */}
-      <footer className="border-t border-slate-200 bg-white">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-10 grid grid-cols-2 sm:grid-cols-4 gap-8 text-sm">
-          <div className="col-span-2 sm:col-span-1 space-y-2">
-            <div className="font-extrabold text-lg text-[#14213D]">RideMitra</div>
-            <p className="text-xs text-slate-500">
-              Your Journey. Your People. Your Savings. Pan-India Shared Mobility Across All States &amp; Union Territories.
-            </p>
-          </div>
-          <div className="space-y-2">
-            <div className="font-semibold text-[#14213D] text-xs">Platform</div>
-            <ul className="space-y-1.5 text-xs text-slate-600">
-              <li><a href="/?page=find" onClick={(e) => { if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) { e.preventDefault(); onNavigate('find'); } }} className="hover:text-[#14213D] cursor-pointer">Find a Ride</a></li>
-              <li><a href="/?page=offer" onClick={(e) => { if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) { e.preventDefault(); onNavigate('offer'); } }} className="hover:text-[#14213D] cursor-pointer">Offer a Ride</a></li>
-              <li><a href="/?page=how-it-works" onClick={(e) => { if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) { e.preventDefault(); onNavigate('how-it-works'); } }} className="hover:text-[#14213D] cursor-pointer">How It Works</a></li>
-              <li><a href="/?page=safety" onClick={(e) => { if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) { e.preventDefault(); onNavigate('safety'); } }} className="hover:text-[#14213D] cursor-pointer">Safety</a></li>
-            </ul>
-          </div>
-          <div className="space-y-2">
-            <div className="font-semibold text-[#14213D] text-xs">Company</div>
-            <ul className="space-y-1.5 text-xs text-slate-600">
-              <li><a href="/?page=about" onClick={(e) => { if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) { e.preventDefault(); onNavigate('about'); } }} className="hover:text-[#14213D] cursor-pointer">About Us</a></li>
-              <li><a href="/?page=contact" onClick={(e) => { if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) { e.preventDefault(); onNavigate('contact'); } }} className="hover:text-[#14213D] cursor-pointer">Contact Us</a></li>
-              <li><a href="/?page=login" onClick={(e) => { if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) { e.preventDefault(); onNavigate('login'); } }} className="hover:text-[#14213D] cursor-pointer">Email Sign In</a></li>
-            </ul>
-          </div>
-          <div className="space-y-2">
-            <div className="font-semibold text-[#14213D] text-xs">Policies</div>
-            <ul className="space-y-1.5 text-xs text-slate-600">
-              <li><a href="/?page=terms" onClick={(e) => { if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) { e.preventDefault(); onNavigate('terms'); } }} className="hover:text-[#14213D] cursor-pointer">Terms & Conditions</a></li>
-              <li><a href="/?page=privacy" onClick={(e) => { if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) { e.preventDefault(); onNavigate('privacy'); } }} className="hover:text-[#14213D] cursor-pointer">Privacy Policy</a></li>
-              <li><a href="/?page=refund-policy" onClick={(e) => { if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) { e.preventDefault(); onNavigate('refund-policy'); } }} className="hover:text-[#14213D] cursor-pointer">Cancellation & Refund</a></li>
-            </ul>
-          </div>
-        </div>
-        <div className="border-t border-slate-100 py-4 px-4 sm:px-6 max-w-7xl mx-auto flex flex-col sm:flex-row justify-between items-center gap-2 text-xs text-slate-500">
-          <span>© {new Date().getFullYear()} RideMitra (ridemitra.live) · admin@ridemitra.live · All prices in INR (₹).</span>
-          <span>
-            <MapPin className="w-3.5 h-3.5 inline mr-1 text-[#20A66A]" />
-            Hyderabad · Bengaluru · Mumbai · Pune · Delhi NCR · Chennai · Kolkata · Ahmedabad &amp; All India
-          </span>
-        </div>
-      </footer>
     </div>
   );
 }
