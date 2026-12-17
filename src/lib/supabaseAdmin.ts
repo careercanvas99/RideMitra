@@ -1,12 +1,18 @@
 import { createClient, type SupabaseClient, type User as SupabaseUser } from '@supabase/supabase-js';
 
 const supabaseUrl = String(
-  process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || ''
+  process.env.SUPABASE_URL ||
+    process.env.VITE_SUPABASE_URL ||
+    process.env.NEXT_PUBLIC_SUPABASE_URL ||
+    ''
 ).trim();
-const supabaseServiceRoleKey = String(process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+const supabaseServiceRoleKey = String(
+  process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_SECRET_KEY || ''
+).trim();
 const supabaseAnonKey = String(
   process.env.SUPABASE_ANON_KEY ||
     process.env.VITE_SUPABASE_ANON_KEY ||
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
     process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
     ''
 ).trim();
