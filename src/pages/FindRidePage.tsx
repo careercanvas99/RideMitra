@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { Car, Clock, ExternalLink, Filter, Map as MapIcon, Navigation, Repeat, ShieldCheck, Star, Zap } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { Car, Clock, ExternalLink, Filter, Globe2, Map as MapIcon, Navigation, Repeat, ShieldCheck, Star, Zap } from 'lucide-react';
 import {
   BackgroundRouteDistance,
   buildGoogleMapsDirectionsUrl,
@@ -7,11 +7,11 @@ import {
   RouteMetrics,
 } from '../components/BackgroundRouteDistance';
 import { LocationInput } from '../components/LocationInput';
-import { MapsView } from '../components/MapsView';
+import { MapsView, OverviewCityPin, OverviewPinRole } from '../components/MapsView';
 import { BookingModal } from '../components/BookingModal';
 import { RideDetailsModal } from '../components/RideDetailsModal';
 import { formatINR } from '../lib/commission';
-import { matchCityCoordinates } from '../lib/indianCities';
+import { findCityCoordinates, INDIAN_CITIES, matchCityCoordinates } from '../lib/indianCities';
 import { RideListing, AppPage } from '../types/ridemitra';
 
 interface FindRidePageProps {
@@ -20,6 +20,21 @@ interface FindRidePageProps {
   quotaExceeded: boolean;
   onNavigate?: (page: AppPage) => void;
 }
+
+const PAN_INDIA_OVERVIEW_HUBS = [
+  'Hyderabad',
+  'Bengaluru',
+  'Mumbai',
+  'Pune',
+  'Chennai',
+  'Delhi',
+  'Kolkata',
+  'Ahmedabad',
+  'Jaipur',
+  'Kochi',
+  'Visakhapatnam',
+  'Nagpur',
+];
 
 export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavigate }: FindRidePageProps) {
   const [from, setFrom] = useState(initialParams.from);
@@ -32,9 +47,11 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
     const m = matchCityCoordinates(initialParams.to);
     return m ? { lat: m.lat, lng: m.lng, label: m.name } : null;
   });
-  const [mapFocus, setMapFocus] = useState<'search' | 'ride'>(
-    initialParams.from || initialParams.to ? 'search' : 'ride'
+  const [mapFocus, setMapFocus] = useState<'overview' | 'search' | 'ride'>(
+    initialParams.from && initialParams.to ? 'search' : 'overview'
   );
+  const [overviewRoleFilter, setOverviewRoleFilter] = useState<'all' | 'origin' | 'destination'>('all');
+  const [focusedOverviewPinId, setFocusedOverviewPinId] = useState<string | null>(null);
   const [date, setDate] = useState(initialParams.date);
   const [seats, setSeats] = useState(initialParams.seats || 1);
   const [departureWindow, setDepartureWindow] = useState('all');
@@ -47,7 +64,7 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
   const [selectedRide, setSelectedRide] = useState<RideListing | null>(null);
   const [detailRide, setDetailRide] = useState<RideListing | null>(null);
   const [bookingRide, setBookingRide] = useState<RideListing | null>(null);
-  const [showMapOnMobile, setShowMapOnMobile] = useState(false);
+  const [showMapOnMobile, setShowMapOnMobile] = useState(true);
   const [searchRouteMetrics, setSearchRouteMetrics] = useState<RouteMetrics | null>(null);
   const [rideMetricsMap, setRideMetricsMap] = useState<Record<string, RouteMetrics>>({});
 
@@ -56,7 +73,7 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
     const m = matchCityCoordinates(val);
     if (m) {
       setFromLoc({ lat: m.lat, lng: m.lng, label: m.name });
-      setMapFocus('search');
+      if (toLoc) setMapFocus('search');
     } else if (!val.trim()) {
       setFromLoc(null);
     }
@@ -67,7 +84,7 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
     const m = matchCityCoordinates(val);
     if (m) {
       setToLoc({ lat: m.lat, lng: m.lng, label: m.name });
-      setMapFocus('search');
+      if (fromLoc) setMapFocus('search');
     } else if (!val.trim()) {
       setToLoc(null);
     }
@@ -112,6 +129,173 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
     e.preventDefault();
     fetchRides();
   };
+
+  const handleSelectRideFromMap = useCallback(
+    (rideId: string) => {
+      const found = rides.find((r) => r.id === rideId);
+      if (found) {
+        setSelectedRide(found);
+        setMapFocus('ride');
+      }
+    },
+    [rides]
+  );
+
+  const handleFilterCityFromMap = useCallback((city: string, role: OverviewPinRole) => {
+    const cityInfo = findCityCoordinates(city);
+    if (role === 'destination') {
+      setTo(city);
+      setToLoc({ lat: cityInfo.lat, lng: cityInfo.lng, label: city });
+    } else {
+      setFrom(city);
+      setFromLoc({ lat: cityInfo.lat, lng: cityInfo.lng, label: city });
+    }
+    setFocusedOverviewPinId(null);
+  }, []);
+
+  const allOverviewPins = useMemo<OverviewCityPin[]>(() => {
+    if (rides.length === 0) {
+      return PAN_INDIA_OVERVIEW_HUBS.map((cityName) => {
+        const hub = INDIAN_CITIES.find((c) => c.name === cityName) || findCityCoordinates(cityName);
+        return {
+          id: `hub:${hub.name.toLowerCase()}`,
+          city: hub.name,
+          state: hub.state,
+          lat: hub.lat,
+          lng: hub.lng,
+          role: 'hub' as const,
+          rideCount: 0,
+          popularHub: hub.popularHub,
+          onFilterCity: handleFilterCityFromMap,
+        };
+      });
+    }
+
+    interface CityBucket {
+      id: string;
+      city: string;
+      state?: string;
+      lat: number;
+      lng: number;
+      originRideCount: number;
+      destinationRideCount: number;
+      minPricePaise?: number;
+      popularHub?: string;
+      connectedSet: Record<string, true>;
+      routesPreview: Array<{
+        rideId: string;
+        label: string;
+        priceInr: number;
+        departureLabel?: string;
+      }>;
+    }
+
+    const buckets: Record<string, CityBucket> = {};
+
+    const ensureBucket = (cityName: string, rawLat: number, rawLng: number): CityBucket => {
+      const cleanName = (cityName || '').trim() || 'Hyderabad';
+      const key = cleanName.toLowerCase();
+      if (!buckets[key]) {
+        const cityMeta = matchCityCoordinates(cleanName);
+        const fallbackCoords = findCityCoordinates(cleanName);
+        const lat = Number.isFinite(rawLat) && rawLat !== 0 ? rawLat : fallbackCoords.lat;
+        const lng = Number.isFinite(rawLng) && rawLng !== 0 ? rawLng : fallbackCoords.lng;
+        buckets[key] = {
+          id: `city:${key}`,
+          city: cityMeta?.name || cleanName,
+          state: cityMeta?.state,
+          lat,
+          lng,
+          originRideCount: 0,
+          destinationRideCount: 0,
+          popularHub: cityMeta?.popularHub,
+          connectedSet: {},
+          routesPreview: [],
+        };
+      }
+      return buckets[key];
+    };
+
+    for (const r of rides) {
+      const origBucket = ensureBucket(r.originCity, r.originLat, r.originLng);
+      const destBucket = ensureBucket(r.destinationCity, r.destinationLat, r.destinationLng);
+
+      origBucket.originRideCount += 1;
+      origBucket.connectedSet[destBucket.city] = true;
+      if (
+        origBucket.minPricePaise === undefined ||
+        r.pricePerSeatPaise < origBucket.minPricePaise
+      ) {
+        origBucket.minPricePaise = r.pricePerSeatPaise;
+      }
+      if (origBucket.routesPreview.length < 3) {
+        origBucket.routesPreview.push({
+          rideId: r.id,
+          label: `${r.originCity} → ${r.destinationCity}`,
+          priceInr: Math.round(r.pricePerSeatPaise / 100),
+        });
+      }
+
+      destBucket.destinationRideCount += 1;
+      destBucket.connectedSet[origBucket.city] = true;
+      if (
+        destBucket.minPricePaise === undefined ||
+        r.pricePerSeatPaise < destBucket.minPricePaise
+      ) {
+        destBucket.minPricePaise = r.pricePerSeatPaise;
+      }
+      if (destBucket.routesPreview.length < 3 && origBucket.id !== destBucket.id) {
+        destBucket.routesPreview.push({
+          rideId: r.id,
+          label: `${r.originCity} → ${r.destinationCity}`,
+          priceInr: Math.round(r.pricePerSeatPaise / 100),
+        });
+      }
+    }
+
+    return Object.values(buckets).map((b) => {
+      const role: OverviewPinRole =
+        b.originRideCount > 0 && b.destinationRideCount > 0
+          ? 'both'
+          : b.originRideCount > 0
+          ? 'origin'
+          : 'destination';
+      return {
+        id: b.id,
+        city: b.city,
+        state: b.state,
+        lat: b.lat,
+        lng: b.lng,
+        role,
+        rideCount: b.originRideCount + b.destinationRideCount,
+        originRideCount: b.originRideCount,
+        destinationRideCount: b.destinationRideCount,
+        minPricePaise: b.minPricePaise,
+        popularHub: b.popularHub,
+        connectedCities: Object.keys(b.connectedSet),
+        routesPreview: b.routesPreview,
+        onSelectRide: handleSelectRideFromMap,
+        onFilterCity: handleFilterCityFromMap,
+      };
+    });
+  }, [rides, handleSelectRideFromMap, handleFilterCityFromMap]);
+
+  const filteredOverviewPins = useMemo(() => {
+    if (rides.length === 0 || overviewRoleFilter === 'all') return allOverviewPins;
+    return allOverviewPins.filter((p) => {
+      if (overviewRoleFilter === 'origin') return p.role === 'origin' || p.role === 'both';
+      return p.role === 'destination' || p.role === 'both';
+    });
+  }, [allOverviewPins, overviewRoleFilter, rides.length]);
+
+  const originCitiesCount = useMemo(
+    () => allOverviewPins.filter((p) => p.role === 'origin' || p.role === 'both').length,
+    [allOverviewPins]
+  );
+  const destinationCitiesCount = useMemo(
+    () => allOverviewPins.filter((p) => p.role === 'destination' || p.role === 'both').length,
+    [allOverviewPins]
+  );
 
   const searchDirectionsUrl = buildGoogleMapsDirectionsUrl({
     origin: fromLoc,
@@ -167,7 +351,7 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
             onChange={handleFromInput}
             onSelectLocation={(loc) => {
               setFromLoc({ lat: loc.lat, lng: loc.lng, label: loc.city });
-              setMapFocus('search');
+              if (toLoc) setMapFocus('search');
             }}
             allowCurrentLocation
             mapsEnabled={mapsEnabled}
@@ -181,7 +365,7 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
             onChange={handleToInput}
             onSelectLocation={(loc) => {
               setToLoc({ lat: loc.lat, lng: loc.lng, label: loc.city });
-              setMapFocus('search');
+              if (fromLoc) setMapFocus('search');
             }}
             mapsEnabled={mapsEnabled}
           />
@@ -223,7 +407,9 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
               setTo('');
               setFromLoc(null);
               setToLoc(null);
-              setMapFocus('ride');
+              setMapFocus('overview');
+              setOverviewRoleFilter('all');
+              setFocusedOverviewPinId(null);
               setDate('');
               setSeats(1);
               setVehicleType('all');
@@ -272,10 +458,10 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
             <button
               type="button"
               onClick={() => setShowMapOnMobile((v) => !v)}
-              className="lg:hidden text-xs font-semibold text-[#20A66A] flex items-center gap-1"
+              className="lg:hidden text-xs font-semibold text-[#20A66A] flex items-center gap-1 cursor-pointer"
             >
               <MapIcon className="w-3.5 h-3.5" />
-              <span>{showMapOnMobile ? 'Hide Map' : 'Map View'}</span>
+              <span>{showMapOnMobile ? 'Hide Map' : 'India Map'}</span>
             </button>
           </div>
 
@@ -380,11 +566,21 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
 
         {/* Ride Listings */}
         <div className="lg:col-span-5 space-y-4">
-          <div className="flex items-center justify-between text-xs text-slate-500">
+          <div className="flex items-center justify-between gap-2 text-xs text-slate-500">
             <span className="font-semibold text-[#14213D]">
               {loading ? 'Searching available rides...' : `${rides.length} shared ride(s) found`}
             </span>
-            <span>All prices in INR (₹)</span>
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={() => setShowMapOnMobile((v) => !v)}
+                className="lg:hidden font-semibold text-[#20A66A] inline-flex items-center gap-1 cursor-pointer"
+              >
+                <Globe2 className="w-3.5 h-3.5" />
+                <span>{showMapOnMobile ? 'Hide Map' : 'India Cities Map'}</span>
+              </button>
+              <span>All prices in INR (₹)</span>
+            </div>
           </div>
 
           {loading ? (
@@ -402,7 +598,7 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
               <Car className="w-10 h-10 text-slate-300 mx-auto" />
               <h3 className="font-bold text-[#14213D]">No matching rides right now</h3>
               <p className="text-xs text-slate-500 max-w-sm mx-auto">
-                Try clearing the date filter, expanding your max price, or publish your own trip to share empty seats.
+                Click any city pinpoint on the India overview map to filter corridors, clear the date filter, or publish your own trip.
               </p>
               {onNavigate && (
                 <button
@@ -571,25 +767,32 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
           )}
         </div>
 
-        {/* Interactive Route Navigation Map Column */}
+        {/* Interactive India Cities Overview & Route Navigation Map Column */}
         {(() => {
           const hasSearchRoute = Boolean(fromLoc || toLoc);
-          const showSearchRoute =
-            hasSearchRoute && (mapFocus === 'search' || !selectedRide);
+          const effectiveFocus: 'overview' | 'search' | 'ride' =
+            mapFocus === 'search' && hasSearchRoute
+              ? 'search'
+              : mapFocus === 'ride' && selectedRide
+              ? 'ride'
+              : 'overview';
+
+          const isOverviewMode = effectiveFocus === 'overview';
+          const showSearchRoute = effectiveFocus === 'search';
           const activeOrigin = showSearchRoute
             ? fromLoc || toLoc!
-            : selectedRide
+            : effectiveFocus === 'ride' && selectedRide
             ? {
                 lat: selectedRide.originLat,
                 lng: selectedRide.originLng,
                 label: selectedRide.originCity,
               }
-            : { lat: 17.385, lng: 78.4867, label: 'Hyderabad' };
+            : undefined;
           const activeDestination = showSearchRoute
             ? fromLoc && toLoc
               ? toLoc
               : undefined
-            : selectedRide
+            : effectiveFocus === 'ride' && selectedRide
             ? {
                 lat: selectedRide.destinationLat,
                 lng: selectedRide.destinationLng,
@@ -597,7 +800,7 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
               }
             : undefined;
           const activeStops =
-            !showSearchRoute && selectedRide
+            effectiveFocus === 'ride' && selectedRide
               ? selectedRide.stops.map((s) => ({ lat: s.lat, lng: s.lng, label: s.city }))
               : [];
 
@@ -605,24 +808,56 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
             <div className={`lg:col-span-4 lg:sticky lg:top-20 ${showMapOnMobile ? 'block' : 'hidden lg:block'}`}>
               <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-3">
                 <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-sm font-bold text-[#14213D] truncate">
-                    {showSearchRoute
-                      ? fromLoc && toLoc
-                        ? `${fromLoc.label} → ${toLoc.label}`
-                        : `${(fromLoc || toLoc)?.label} Navigation`
-                      : selectedRide
-                      ? `${selectedRide.originCity} → ${selectedRide.destinationCity}`
-                      : 'Pan-India Route Discovery'}
+                  <h3 className="text-sm font-bold text-[#14213D] truncate flex items-center gap-1.5">
+                    {isOverviewMode && <Globe2 className="w-4 h-4 text-[#20A66A] shrink-0" />}
+                    <span className="truncate">
+                      {isOverviewMode
+                        ? rides.length > 0
+                          ? `India Cities Overview (${allOverviewPins.length})`
+                          : `Pan-India City Hubs (${allOverviewPins.length})`
+                        : showSearchRoute
+                        ? fromLoc && toLoc
+                          ? `${fromLoc.label} → ${toLoc.label}`
+                          : `${(fromLoc || toLoc)?.label} Navigation`
+                        : selectedRide
+                        ? `${selectedRide.originCity} → ${selectedRide.destinationCity}`
+                        : 'India Cities Overview'}
+                    </span>
                   </h3>
-                  {!showSearchRoute && selectedRide && (
+                  {effectiveFocus === 'ride' && selectedRide && (
                     <span className="text-xs font-mono tabular-nums text-[#20A66A] font-semibold shrink-0">
                       {formatINR(selectedRide.pricePerSeatPaise)}/seat
                     </span>
                   )}
                 </div>
 
-                {hasSearchRoute && selectedRide && (
-                  <div className="flex items-center gap-1.5 text-[11px]">
+                {/* Map Mode Switcher */}
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setMapFocus('overview')}
+                    className={`px-2.5 py-1 rounded-lg font-semibold cursor-pointer transition-colors ${
+                      isOverviewMode
+                        ? 'bg-[#14213D] text-white'
+                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                    }`}
+                  >
+                    India Overview
+                  </button>
+                  {selectedRide && (
+                    <button
+                      type="button"
+                      onClick={() => setMapFocus('ride')}
+                      className={`px-2.5 py-1 rounded-lg font-semibold cursor-pointer transition-colors ${
+                        effectiveFocus === 'ride'
+                          ? 'bg-[#14213D] text-white'
+                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                      }`}
+                    >
+                      Selected Ride
+                    </button>
+                  )}
+                  {hasSearchRoute && (
                     <button
                       type="button"
                       onClick={() => setMapFocus('search')}
@@ -634,17 +869,35 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
                     >
                       Searched Route
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => setMapFocus('ride')}
-                      className={`px-2.5 py-1 rounded-lg font-semibold cursor-pointer transition-colors ${
-                        !showSearchRoute
-                          ? 'bg-[#14213D] text-white'
-                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                      }`}
-                    >
-                      Selected Ride
-                    </button>
+                  )}
+                </div>
+
+                {/* Origin / Destination Role Filter in India Overview */}
+                {isOverviewMode && rides.length > 0 && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] pt-0.5">
+                    <div className="flex items-center gap-1">
+                      {[
+                        { id: 'all' as const, label: `All (${allOverviewPins.length})` },
+                        { id: 'origin' as const, label: `Origins (${originCitiesCount})` },
+                        { id: 'destination' as const, label: `Destinations (${destinationCitiesCount})` },
+                      ].map((tab) => (
+                        <button
+                          key={tab.id}
+                          type="button"
+                          onClick={() => {
+                            setOverviewRoleFilter(tab.id);
+                            setFocusedOverviewPinId(null);
+                          }}
+                          className={`px-2 py-1 rounded-md font-medium border cursor-pointer transition-colors ${
+                            overviewRoleFilter === tab.id
+                              ? 'border-[#20A66A] bg-[#20A66A]/10 text-[#14213D] font-semibold'
+                              : 'border-slate-200 text-slate-600 hover:bg-slate-50'
+                          }`}
+                        >
+                          {tab.label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 )}
 
@@ -652,48 +905,86 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
                   origin={activeOrigin}
                   destination={activeDestination}
                   stops={activeStops}
-                  ridePins={
-                    !showSearchRoute && !selectedRide
-                      ? rides.map((r) => ({
-                          id: r.id,
-                          lat: r.originLat,
-                          lng: r.originLng,
-                          title: `${r.originCity} ₹${Math.round(r.pricePerSeatPaise / 100)}`,
-                          subtitle: r.destinationCity,
-                          onSelect: () => {
-                            setSelectedRide(r);
-                            setMapFocus('ride');
-                          },
-                        }))
-                      : []
-                  }
-                  heightClass="h-[360px]"
+                  overviewPins={isOverviewMode ? filteredOverviewPins : []}
+                  focusedOverviewPinId={isOverviewMode ? focusedOverviewPinId : null}
+                  onSelectOverviewPin={(pinId) => setFocusedOverviewPinId(pinId)}
+                  heightClass="h-[380px]"
                   quotaExceeded={quotaExceeded}
                 />
 
-                {(() => {
-                  const mapDirectionsUrl = buildGoogleMapsDirectionsUrl({
-                    origin: activeOrigin,
-                    destination: activeDestination,
-                    stops: activeStops,
-                  });
-                  return mapDirectionsUrl ? (
-                    <div className="flex justify-end">
-                      <a
-                        href={mapDirectionsUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 text-xs font-semibold text-[#20A66A] hover:underline"
-                      >
-                        <Navigation className="w-3.5 h-3.5" />
-                        <span>Open Directions in Google Maps</span>
-                        <ExternalLink className="w-3 h-3" />
-                      </a>
+                {/* Pin Legend & Interactive City Quick-Select */}
+                {isOverviewMode ? (
+                  <div className="space-y-2.5 pt-1">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-600">
+                      {rides.length > 0 ? (
+                        <>
+                          <span className="inline-flex items-center gap-1.5">
+                            <span className="w-2.5 h-2.5 rounded-full bg-[#20A66A]" />
+                            Origin City
+                          </span>
+                          <span className="inline-flex items-center gap-1.5">
+                            <span className="w-2.5 h-2.5 rounded-full bg-[#14213D]" />
+                            Destination City
+                          </span>
+                          <span className="inline-flex items-center gap-1.5">
+                            <span className="w-2.5 h-2.5 rounded-full bg-[#FFB703]" />
+                            Both
+                          </span>
+                        </>
+                      ) : (
+                        <span className="inline-flex items-center gap-1.5 text-slate-500">
+                          <span className="w-2.5 h-2.5 rounded-full bg-[#0F766E]" />
+                          Pan-India Corridor Hubs — click any pin on the map to filter routes
+                        </span>
+                      )}
                     </div>
-                  ) : null;
-                })()}
 
-                {!showSearchRoute && selectedRide && (
+                    <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto pr-0.5">
+                      {filteredOverviewPins.map((pin) => {
+                        const isFocused = focusedOverviewPinId === pin.id;
+                        return (
+                          <button
+                            key={pin.id}
+                            type="button"
+                            onClick={() => setFocusedOverviewPinId(isFocused ? null : pin.id)}
+                            className={`px-2 py-1 rounded-lg border text-[11px] font-medium cursor-pointer transition-colors ${
+                              isFocused
+                                ? 'border-[#20A66A] bg-[#20A66A]/10 text-[#14213D] font-semibold'
+                                : 'border-slate-200 text-slate-700 hover:border-slate-300 bg-slate-50'
+                            }`}
+                          >
+                            {pin.city}
+                            {pin.rideCount > 0 ? ` (${pin.rideCount})` : ''}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : (
+                  (() => {
+                    const mapDirectionsUrl = buildGoogleMapsDirectionsUrl({
+                      origin: activeOrigin,
+                      destination: activeDestination,
+                      stops: activeStops,
+                    });
+                    return mapDirectionsUrl ? (
+                      <div className="flex justify-end">
+                        <a
+                          href={mapDirectionsUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-xs font-semibold text-[#20A66A] hover:underline"
+                        >
+                          <Navigation className="w-3.5 h-3.5" />
+                          <span>Open Directions in Google Maps</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      </div>
+                    ) : null;
+                  })()
+                )}
+
+                {effectiveFocus === 'ride' && selectedRide && (
                   <div className="text-xs text-slate-600 space-y-1.5 pt-1">
                     <div>
                       <span className="font-semibold text-[#14213D]">Pickup:</span> {selectedRide.originAddress}

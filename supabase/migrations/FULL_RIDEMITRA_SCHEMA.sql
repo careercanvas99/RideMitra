@@ -144,7 +144,7 @@ CREATE TABLE IF NOT EXISTS public.driver_profiles (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   profile_id uuid NOT NULL UNIQUE REFERENCES public.profiles(id) ON DELETE CASCADE,
   license_number text NOT NULL,
-  license_status text NOT NULL DEFAULT 'pending',
+  license_status text NOT NULL DEFAULT 'verified',
   license_doc_url text DEFAULT '',
   aadhaar_last4 text DEFAULT '',
   total_trips integer NOT NULL DEFAULT 0,
@@ -176,6 +176,13 @@ ALTER TABLE public.driver_profiles
   ADD COLUMN IF NOT EXISTS upi_id text NOT NULL DEFAULT '',
   ADD COLUMN IF NOT EXISTS bank_details_verified boolean NOT NULL DEFAULT false;
 
+ALTER TABLE public.driver_profiles
+  ALTER COLUMN license_status SET DEFAULT 'verified';
+
+UPDATE public.driver_profiles
+SET license_status = 'verified', updated_at = now()
+WHERE license_status = 'pending';
+
 CREATE TABLE IF NOT EXISTS public.passenger_profiles (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   profile_id uuid NOT NULL UNIQUE REFERENCES public.profiles(id) ON DELETE CASCADE,
@@ -204,11 +211,18 @@ CREATE TABLE IF NOT EXISTS public.vehicles (
   seat_capacity integer NOT NULL DEFAULT 4,
   ac_available boolean NOT NULL DEFAULT true,
   photo_url text DEFAULT '',
-  verification_status text NOT NULL DEFAULT 'pending',
+  verification_status text NOT NULL DEFAULT 'verified',
   is_demo boolean NOT NULL DEFAULT false,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now()
 );
+
+ALTER TABLE public.vehicles
+  ALTER COLUMN verification_status SET DEFAULT 'verified';
+
+UPDATE public.vehicles
+SET verification_status = 'verified', updated_at = now()
+WHERE verification_status = 'pending';
 
 CREATE TABLE IF NOT EXISTS public.vehicle_documents (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -217,11 +231,19 @@ CREATE TABLE IF NOT EXISTS public.vehicle_documents (
   doc_number text NOT NULL,
   doc_url text DEFAULT '',
   expiry_date text DEFAULT '',
-  verification_status text NOT NULL DEFAULT 'pending',
+  verification_status text NOT NULL DEFAULT 'verified',
   reviewed_by uuid,
   reviewed_at timestamptz,
   created_at timestamptz NOT NULL DEFAULT now()
 );
+
+ALTER TABLE public.vehicle_documents
+  ALTER COLUMN verification_status SET DEFAULT 'verified';
+
+UPDATE public.vehicle_documents
+SET verification_status = 'verified'
+WHERE verification_status = 'pending';
+
 CREATE INDEX IF NOT EXISTS vehicle_documents_status_idx ON public.vehicle_documents (verification_status, created_at DESC);
 
 -- ----------------------------------------------------------------------------

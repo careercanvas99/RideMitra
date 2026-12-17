@@ -1064,19 +1064,15 @@ export function DriverDashboard({
           <h1 className="text-2xl font-bold text-[#14213D]">Driver Hub &amp; Commission Wallet</h1>
           <div className="text-xs text-slate-500 mt-1 flex flex-wrap items-center gap-2">
             <span className="inline-flex items-center gap-1 font-medium text-[#14213D]">
-              {data.driverProfile?.licenseStatus === 'verified' ? (
-                <ShieldCheck className="w-4 h-4 text-[#20A66A]" />
+              {data.driverProfile?.licenseStatus === 'rejected' ? (
+                <Clock className="w-4 h-4 text-rose-600" />
               ) : (
-                <Clock className="w-4 h-4 text-amber-600" />
+                <ShieldCheck className="w-4 h-4 text-[#20A66A]" />
               )}
               Licence:{' '}
               {data.driverProfile?.licenseNumber && data.driverProfile.licenseNumber !== 'PENDING_UPDATE'
                 ? `${data.driverProfile.licenseNumber} (${
-                    data.driverProfile?.licenseStatus === 'verified'
-                      ? 'Verified'
-                      : data.driverProfile?.licenseStatus === 'rejected'
-                      ? 'Rejected'
-                      : 'Verification Pending'
+                    data.driverProfile?.licenseStatus === 'rejected' ? 'Rejected' : 'Active'
                   })`
                 : 'Add Vehicle / Licence in Offer Ride'}
             </span>

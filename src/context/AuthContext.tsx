@@ -580,12 +580,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           }),
         }).catch(() => null);
 
-        if (regRes && regRes.status !== 503) {
+        if (regRes && (regRes.ok || regRes.status === 400 || regRes.status === 409)) {
           const regJson = await regRes.json().catch(() => ({}));
           if (!regRes.ok) {
             return {
               ok: false,
-              error: extractErrorMessage(regJson.error, 'Registration failed. Please try again.'),
+              error: extractErrorMessage(regJson.error, 'Registration failed. Please check your details and try again.'),
             };
           }
 

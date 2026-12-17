@@ -131,7 +131,7 @@ export function OfferRidePage({ mapsEnabled, quotaExceeded, onNavigate }: OfferR
         return;
       }
       await refreshProfile();
-      showToast('Driver profile and vehicle registered!', 'success');
+      showToast('Driver profile and vehicle activated! You can offer rides immediately.', 'success');
     } catch {
       showToast('Network error during registration.', 'error');
     } finally {
@@ -358,18 +358,14 @@ export function OfferRidePage({ mapsEnabled, quotaExceeded, onNavigate }: OfferR
         <div>
           <h1 className="text-2xl font-bold text-[#14213D]">Offer a Shared Ride</h1>
           <p className="text-xs text-slate-500 mt-0.5 flex items-center gap-1.5">
-            {driverProfile.licenseStatus === 'verified' ? (
-              <ShieldCheck className="w-4 h-4 text-[#20A66A]" />
+            {driverProfile.licenseStatus === 'rejected' ? (
+              <Clock className="w-4 h-4 text-rose-600" />
             ) : (
-              <Clock className="w-4 h-4 text-amber-600" />
+              <ShieldCheck className="w-4 h-4 text-[#20A66A]" />
             )}
             <span>
               Vehicle: {vehicles[0]?.makeModel} ({vehicles[0]?.registrationNumber}) · Licence{' '}
-              {driverProfile.licenseStatus === 'verified'
-                ? 'Verified'
-                : driverProfile.licenseStatus === 'rejected'
-                ? 'Rejected'
-                : 'Verification Pending'}
+              {driverProfile.licenseStatus === 'rejected' ? 'Rejected' : 'Active'}
             </span>
           </p>
         </div>

@@ -91,7 +91,7 @@ export function RegisterPage({ onNavigate }: { onNavigate: (page: AppPage) => vo
           </div>
           <h1 className="text-2xl font-bold tracking-tight text-[#14213D]">Create your account</h1>
           <p className="text-sm text-slate-600">
-            Sign up with any valid email address — instant activation with no admin approval required.
+            Sign up with any valid email address for instant access.
           </p>
         </div>
 

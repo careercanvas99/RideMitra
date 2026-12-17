@@ -1,21 +1,52 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AdvancedMarker,
+  CollisionBehavior,
+  InfoWindow,
   Map as GoogleMap,
   Pin,
+  useAdvancedMarkerRef,
   useApiIsLoaded,
   useApiLoadingStatus,
   APILoadingStatus,
   useMap,
   useMapsLibrary,
 } from '@vis.gl/react-google-maps';
-import { ExternalLink, MapPin, Navigation, Route } from 'lucide-react';
+import { ExternalLink, MapPin, Navigation, Route, X } from 'lucide-react';
 import { haversineDistanceKm, INDIAN_CITIES } from '../lib/indianCities';
 
 export interface MapPoint {
   lat: number;
   lng: number;
   label: string;
+}
+
+export type OverviewPinRole = 'origin' | 'destination' | 'both' | 'hub';
+
+export interface OverviewRoutePreview {
+  rideId: string;
+  label: string;
+  priceInr: number;
+  departureLabel?: string;
+}
+
+export interface OverviewCityPin {
+  id: string;
+  city: string;
+  state?: string;
+  lat: number;
+  lng: number;
+  role: OverviewPinRole;
+  rideCount: number;
+  originRideCount?: number;
+  destinationRideCount?: number;
+  minPricePaise?: number;
+  popularHub?: string;
+  connectedCities?: string[];
+  routesPreview?: OverviewRoutePreview[];
+  isSelected?: boolean;
+  onSelectRide?: (rideId: string) => void;
+  onFilterCity?: (city: string, role: OverviewPinRole) => void;
 }
 
 interface RouteOverlayProps {
@@ -37,6 +68,10 @@ interface ComputedRouteLike {
   durationMillis?: number;
 }
 
+type MarkerAnchorInstance = NonNullable<ReturnType<typeof useAdvancedMarkerRef>[1]>;
+
+const INDIA_DEFAULT_CENTER = { lat: 21.1458, lng: 79.0882 };
+
 function buildGoogleMapsNavUrl(origin: MapPoint, destination: MapPoint, stops: MapPoint[] = []): string {
   const params = new URLSearchParams({
     api: '1',
@@ -53,27 +88,158 @@ function buildGoogleMapsNavUrl(origin: MapPoint, destination: MapPoint, stops: M
   return `https://www.google.com/maps/dir/?${params.toString()}`;
 }
 
-function MapCameraSync({ origin, destination }: { origin?: MapPoint; destination?: MapPoint }) {
+function getPinPalette(role: OverviewPinRole, isActive: boolean) {
+  if (role === 'origin') {
+    return {
+      background: isActive ? '#15803D' : '#20A66A',
+      borderColor: '#0F5132',
+      glyphColor: '#FFFFFF',
+      glyphText: 'O',
+      roleLabel: 'Origin City',
+      badgeClass: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+    };
+  }
+  if (role === 'destination') {
+    return {
+      background: isActive ? '#0F172A' : '#14213D',
+      borderColor: '#091122',
+      glyphColor: '#FFFFFF',
+      glyphText: 'D',
+      roleLabel: 'Destination City',
+      badgeClass: 'bg-slate-100 text-[#14213D] border-slate-300',
+    };
+  }
+  if (role === 'both') {
+    return {
+      background: isActive ? '#D97706' : '#FFB703',
+      borderColor: '#14213D',
+      glyphColor: '#14213D',
+      glyphText: '⇄',
+      roleLabel: 'Origin & Destination',
+      badgeClass: 'bg-amber-50 text-amber-900 border-amber-200',
+    };
+  }
+  return {
+    background: isActive ? '#0D9488' : '#0F766E',
+    borderColor: '#14213D',
+    glyphColor: '#FFFFFF',
+    glyphText: 'H',
+    roleLabel: 'Pan-India Hub',
+    badgeClass: 'bg-teal-50 text-teal-900 border-teal-200',
+  };
+}
+
+function MapCameraSync({
+  origin,
+  destination,
+  overviewPins = [],
+  focusedPinId,
+}: {
+  origin?: MapPoint;
+  destination?: MapPoint;
+  overviewPins?: OverviewCityPin[];
+  focusedPinId?: string | null;
+}) {
   const map = useMap();
   const coreLib = useMapsLibrary('core');
 
+  const pinsBoundsKey = overviewPins
+    .map((p) => `${p.id}:${p.lat.toFixed(4)},${p.lng.toFixed(4)}`)
+    .join('|');
+
+  const originLat = origin?.lat;
+  const originLng = origin?.lng;
+  const destLat = destination?.lat;
+  const destLng = destination?.lng;
+
   useEffect(() => {
-    if (!map || !origin) return;
-    if (destination && coreLib && (coreLib as unknown as { LatLngBounds?: new () => { extend: (pt: { lat: number; lng: number }) => void } }).LatLngBounds) {
-      const BoundsCtor = (coreLib as unknown as { LatLngBounds: new () => { extend: (pt: { lat: number; lng: number }) => void } }).LatLngBounds;
-      const bounds = new BoundsCtor();
-      bounds.extend({ lat: origin.lat, lng: origin.lng });
-      bounds.extend({ lat: destination.lat, lng: destination.lng });
-      (map as unknown as { fitBounds: (b: unknown, padding?: number) => void }).fitBounds(bounds, 48);
-    } else if (!destination) {
-      (map as unknown as { panTo: (pt: { lat: number; lng: number }) => void }).panTo({
-        lat: origin.lat,
-        lng: origin.lng,
-      });
+    if (!map) return;
+
+    const BoundsCtor = (
+      coreLib as unknown as {
+        LatLngBounds?: new () => { extend: (pt: { lat: number; lng: number }) => void };
+      } | null
+    )?.LatLngBounds;
+
+    if (typeof originLat === 'number' && typeof originLng === 'number') {
+      if (typeof destLat === 'number' && typeof destLng === 'number' && BoundsCtor) {
+        const bounds = new BoundsCtor();
+        bounds.extend({ lat: originLat, lng: originLng });
+        bounds.extend({ lat: destLat, lng: destLng });
+        (map as unknown as { fitBounds: (b: unknown, padding?: number) => void }).fitBounds(bounds, 48);
+      } else if (typeof destLat !== 'number') {
+        map.panTo({ lat: originLat, lng: originLng });
+      }
+      return;
     }
-  }, [map, coreLib, origin?.lat, origin?.lng, destination?.lat, destination?.lng]);
+
+    if (overviewPins.length === 1) {
+      map.panTo({ lat: overviewPins[0].lat, lng: overviewPins[0].lng });
+      map.setZoom(7);
+      return;
+    }
+
+    if (overviewPins.length > 1 && BoundsCtor) {
+      const bounds = new BoundsCtor();
+      overviewPins.forEach((p) => bounds.extend({ lat: p.lat, lng: p.lng }));
+      (map as unknown as { fitBounds: (b: unknown, padding?: number) => void }).fitBounds(bounds, 52);
+    }
+  }, [map, coreLib, originLat, originLng, destLat, destLng, pinsBoundsKey]);
+
+  useEffect(() => {
+    if (!map || !focusedPinId) return;
+    const focused = overviewPins.find((p) => p.id === focusedPinId);
+    if (focused) {
+      map.panTo({ lat: focused.lat, lng: focused.lng });
+    }
+  }, [map, focusedPinId, pinsBoundsKey]);
 
   return null;
+}
+
+function OverviewPinMarker({
+  pin,
+  zIndex,
+  isActive,
+  onSelectPin,
+  onRegisterMarker,
+}: {
+  pin: OverviewCityPin;
+  zIndex: number;
+  isActive: boolean;
+  onSelectPin: (pin: OverviewCityPin, marker: MarkerAnchorInstance) => void;
+  onRegisterMarker: (id: string, marker: MarkerAnchorInstance | null) => void;
+}) {
+  const [markerRef, marker] = useAdvancedMarkerRef();
+  const palette = getPinPalette(pin.role, isActive);
+
+  useEffect(() => {
+    onRegisterMarker(pin.id, marker);
+    return () => onRegisterMarker(pin.id, null);
+  }, [pin.id, marker, onRegisterMarker]);
+
+  return (
+    <AdvancedMarker
+      ref={markerRef}
+      position={{ lat: pin.lat, lng: pin.lng }}
+      zIndex={zIndex}
+      collisionBehavior={CollisionBehavior.OPTIONAL_AND_HIDES_LOWER_PRIORITY}
+      title={`${pin.city} — ${palette.roleLabel}${pin.rideCount > 0 ? ` (${pin.rideCount} rides)` : ''}`}
+      onClick={() => {
+        if (marker) {
+          onSelectPin(pin, marker);
+        }
+      }}
+    >
+      <Pin
+        background={palette.background}
+        borderColor={palette.borderColor}
+        glyphColor={palette.glyphColor}
+        glyphText={palette.glyphText}
+        scale={isActive ? 1.2 : 1.0}
+      />
+    </AdvancedMarker>
+  );
 }
 
 function GoogleRouteLayer({ origin, destination, stops = [], onRouteCalculated }: RouteOverlayProps) {
@@ -256,6 +422,9 @@ interface MapsViewProps {
   destination?: MapPoint;
   stops?: MapPoint[];
   driverMarker?: MapPoint;
+  overviewPins?: OverviewCityPin[];
+  focusedOverviewPinId?: string | null;
+  onSelectOverviewPin?: (pinId: string | null) => void;
   ridePins?: Array<{ id: string; lat: number; lng: number; title: string; subtitle: string; onSelect?: () => void }>;
   heightClass?: string;
   quotaExceeded?: boolean;
@@ -263,15 +432,138 @@ interface MapsViewProps {
   onRouteCalculated?: (info: { distanceKm: number; durationMinutes: number; alternativeCount: number }) => void;
 }
 
+function OverviewInfoWindowCard({
+  pin,
+  onClose,
+}: {
+  pin: OverviewCityPin;
+  onClose?: () => void;
+}) {
+  const palette = getPinPalette(pin.role, true);
+  return (
+    <div className="min-w-[210px] max-w-[255px] text-xs text-[#172033] space-y-2 p-0.5">
+      <div className="flex items-start justify-between gap-2">
+        <div className="min-w-0">
+          <div className="font-bold text-sm text-[#14213D] leading-tight">
+            {pin.city}
+          </div>
+          {pin.state && <div className="text-[11px] text-slate-500">{pin.state}</div>}
+        </div>
+        <div className="flex items-center gap-1 shrink-0">
+          <span
+            className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${palette.badgeClass}`}
+          >
+            {palette.roleLabel}
+          </span>
+          {onClose && (
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close city info"
+              className="text-slate-400 hover:text-slate-700 p-0.5 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {pin.popularHub && (
+        <div className="text-[11px] text-slate-600">
+          <span className="font-semibold text-[#14213D]">Hub:</span> {pin.popularHub}
+        </div>
+      )}
+
+      {pin.rideCount > 0 ? (
+        <div className="text-[11px] text-slate-600 flex flex-wrap items-center gap-x-2 gap-y-0.5 tabular-nums">
+          {typeof pin.originRideCount === 'number' && pin.originRideCount > 0 && (
+            <span className="text-emerald-700 font-semibold">
+              {pin.originRideCount} outgoing
+            </span>
+          )}
+          {typeof pin.destinationRideCount === 'number' && pin.destinationRideCount > 0 && (
+            <span className="text-[#14213D] font-semibold">
+              {pin.destinationRideCount} incoming
+            </span>
+          )}
+          {typeof pin.minPricePaise === 'number' && pin.minPricePaise > 0 && (
+            <span className="font-mono font-bold text-[#20A66A]">
+              From ₹{Math.round(pin.minPricePaise / 100)}
+            </span>
+          )}
+        </div>
+      ) : (
+        <div className="text-[11px] text-slate-500">
+          Active Pan-India RideMitra corridor city
+        </div>
+      )}
+
+      {pin.connectedCities && pin.connectedCities.length > 0 && (
+        <div className="text-[11px] text-slate-600">
+          <span className="font-semibold text-[#14213D]">Corridors:</span>{' '}
+          {pin.connectedCities.slice(0, 4).join(', ')}
+          {pin.connectedCities.length > 4 ? ` +${pin.connectedCities.length - 4}` : ''}
+        </div>
+      )}
+
+      {pin.routesPreview && pin.routesPreview.length > 0 && pin.onSelectRide && (
+        <div className="space-y-1 pt-1 border-t border-slate-100">
+          {pin.routesPreview.slice(0, 3).map((rp) => (
+            <button
+              key={rp.rideId}
+              type="button"
+              onClick={() => pin.onSelectRide?.(rp.rideId)}
+              className="w-full text-left px-2 py-1.5 rounded-lg bg-slate-50 hover:bg-emerald-50 border border-slate-200 hover:border-[#20A66A] flex items-center justify-between gap-2 cursor-pointer transition-colors"
+            >
+              <span className="truncate font-semibold text-[#14213D] text-[11px]">
+                {rp.label}
+              </span>
+              <span className="font-mono font-bold text-[#20A66A] text-[11px] shrink-0">
+                ₹{rp.priceInr}
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+
+      {pin.onFilterCity && (
+        <div className="flex items-center gap-1.5 pt-1 border-t border-slate-100">
+          <button
+            type="button"
+            onClick={() => pin.onFilterCity?.(pin.city, 'origin')}
+            className="flex-1 py-1 px-2 rounded-lg bg-[#20A66A] hover:bg-[#1a8d59] text-white text-[11px] font-semibold cursor-pointer"
+          >
+            From {pin.city}
+          </button>
+          <button
+            type="button"
+            onClick={() => pin.onFilterCity?.(pin.city, 'destination')}
+            className="flex-1 py-1 px-2 rounded-lg bg-[#14213D] hover:bg-[#1e2f54] text-white text-[11px] font-semibold cursor-pointer"
+          >
+            To {pin.city}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function FallbackCorridorMap({
   origin,
   destination,
   stops = [],
   driverMarker,
+  overviewPins = [],
+  focusedOverviewPinId,
+  onSelectOverviewPin,
   ridePins = [],
   heightClass = 'h-80',
   onRouteCalculated,
 }: MapsViewProps) {
+  const [localActivePinId, setLocalActivePinId] = useState<string | null>(null);
+  const activePinId = focusedOverviewPinId !== undefined ? focusedOverviewPinId : localActivePinId;
+  const activeOverviewPin = overviewPins.find((p) => p.id === activePinId) || null;
+
   const fallbackKm =
     origin && destination ? haversineDistanceKm(origin.lat, origin.lng, destination.lat, destination.lng) : 0;
   const fallbackMins = Math.max(30, Math.round((fallbackKm / 62) * 60));
@@ -316,6 +608,8 @@ function FallbackCorridorMap({
           <span className="truncate">
             {origin && destination
               ? `Route Navigation: ${origin.label} → ${destination.label}`
+              : overviewPins.length > 0
+              ? `Pan-India Cities Overview (${overviewPins.length} cities)`
               : 'Pan-India Route Preview Map'}
           </span>
         </div>
@@ -359,6 +653,51 @@ function FallbackCorridorMap({
       </svg>
 
       <div className="relative flex-1 w-full">
+        {overviewPins.map((pin) => {
+          const p = project(pin.lat, pin.lng);
+          const isActive = activePinId === pin.id;
+          const palette = getPinPalette(pin.role, isActive);
+          return (
+            <button
+              key={pin.id}
+              type="button"
+              onClick={() => {
+                const next = isActive ? null : pin.id;
+                setLocalActivePinId(next);
+                onSelectOverviewPin?.(next);
+              }}
+              style={{ left: `${p.x}%`, top: `${p.y}%` }}
+              className={`absolute -translate-x-1/2 -translate-y-1/2 flex flex-col items-center cursor-pointer ${
+                isActive ? 'z-30' : 'z-10'
+              }`}
+              title={`${pin.city} (${palette.roleLabel})`}
+            >
+              <span
+                style={{ backgroundColor: palette.background }}
+                className="px-1.5 py-0.5 rounded text-white text-[10px] font-semibold shadow whitespace-nowrap mb-0.5 border border-white/60"
+              >
+                {pin.city}
+              </span>
+              <span
+                style={{ backgroundColor: palette.background }}
+                className="w-3 h-3 rounded-full border-2 border-white shadow"
+              />
+            </button>
+          );
+        })}
+
+        {activeOverviewPin && (
+          <div className="absolute bottom-2 left-2 right-2 sm:right-auto sm:w-64 z-40 bg-white rounded-xl border border-slate-200 shadow-lg p-2.5">
+            <OverviewInfoWindowCard
+              pin={activeOverviewPin}
+              onClose={() => {
+                setLocalActivePinId(null);
+                onSelectOverviewPin?.(null);
+              }}
+            />
+          </div>
+        )}
+
         {origin && (
           <div
             style={{ left: `${pOrig.x}%`, top: `${pOrig.y}%` }}
@@ -453,9 +792,84 @@ function FallbackCorridorMap({
 }
 
 function LiveGoogleMapView(props: MapsViewProps) {
-  const { origin, destination, stops = [], driverMarker, ridePins = [], heightClass = 'h-80', onMapPick, onRouteCalculated } = props;
+  const {
+    origin,
+    destination,
+    stops = [],
+    driverMarker,
+    overviewPins = [],
+    focusedOverviewPinId,
+    onSelectOverviewPin,
+    ridePins = [],
+    heightClass = 'h-80',
+    onMapPick,
+    onRouteCalculated,
+  } = props;
   const isLoaded = useApiIsLoaded();
   const status = useApiLoadingStatus();
+  const [selectedPinId, setSelectedPinId] = useState<string | null>(null);
+  const [selectedMarker, setSelectedMarker] = useState<MarkerAnchorInstance | null>(null);
+  const markersRegistryRef = useRef<Record<string, MarkerAnchorInstance | null>>({});
+
+  const registerOverviewMarker = useCallback(
+    (id: string, marker: MarkerAnchorInstance | null) => {
+      if (marker) {
+        markersRegistryRef.current[id] = marker;
+      } else {
+        delete markersRegistryRef.current[id];
+      }
+    },
+    []
+  );
+
+  const pinsSignature = overviewPins.map((p) => p.id).join('|');
+  useEffect(() => {
+    if (selectedPinId && !overviewPins.some((p) => p.id === selectedPinId)) {
+      setSelectedPinId(null);
+      setSelectedMarker(null);
+    }
+  }, [pinsSignature, selectedPinId, overviewPins]);
+
+  useEffect(() => {
+    if (focusedOverviewPinId === undefined) return;
+    if (!focusedOverviewPinId) {
+      setSelectedPinId(null);
+      setSelectedMarker(null);
+      return;
+    }
+    setSelectedPinId(focusedOverviewPinId);
+    const registered = markersRegistryRef.current[focusedOverviewPinId] || null;
+    if (registered) {
+      setSelectedMarker(registered);
+    }
+  }, [focusedOverviewPinId]);
+
+  const sortedOverviewPins = useMemo(() => {
+    return [...overviewPins]
+      .sort((a, b) => b.lat - a.lat)
+      .map((item, idx) => ({ item, baseZIndex: idx + 1 }));
+  }, [overviewPins]);
+
+  const effectiveActivePinId = focusedOverviewPinId ?? selectedPinId;
+  const activePinData = useMemo(
+    () => overviewPins.find((p) => p.id === selectedPinId) || null,
+    [overviewPins, selectedPinId]
+  );
+
+  const handleSelectPin = useCallback(
+    (pin: OverviewCityPin, marker: MarkerAnchorInstance) => {
+      setSelectedPinId(pin.id);
+      setSelectedMarker(marker);
+      onSelectOverviewPin?.(pin.id);
+    },
+    [onSelectOverviewPin]
+  );
+
+  const handleCloseInfoWindow = useCallback(() => {
+    setSelectedPinId(null);
+    setSelectedMarker(null);
+    onSelectOverviewPin?.(null);
+  }, [onSelectOverviewPin]);
 
   if (status === APILoadingStatus.FAILED || status === APILoadingStatus.AUTH_FAILURE) {
     return <FallbackCorridorMap {...props} />;
@@ -463,6 +877,8 @@ function LiveGoogleMapView(props: MapsViewProps) {
 
   const defaultCenter = origin
     ? { lat: origin.lat, lng: origin.lng }
+    : overviewPins.length > 0
+    ? INDIA_DEFAULT_CENTER
     : { lat: 17.385, lng: 78.4867 };
 
   return (
@@ -482,6 +898,9 @@ function LiveGoogleMapView(props: MapsViewProps) {
         internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
         style={{ width: '100%', height: '100%' }}
         onClick={(ev) => {
+          if (selectedPinId) {
+            handleCloseInfoWindow();
+          }
           if (!onMapPick || !ev.detail.latLng) return;
           const { lat, lng } = ev.detail.latLng;
           let nearest = INDIAN_CITIES[0];
@@ -496,7 +915,37 @@ function LiveGoogleMapView(props: MapsViewProps) {
           onMapPick({ lat, lng, nearestCity: nearest.name });
         }}
       >
-        <MapCameraSync origin={origin} destination={destination} />
+        <MapCameraSync
+          origin={origin}
+          destination={destination}
+          overviewPins={overviewPins}
+          focusedPinId={focusedOverviewPinId}
+        />
+
+        {sortedOverviewPins.map(({ item, baseZIndex }) => {
+          const isActive = effectiveActivePinId === item.id || Boolean(item.isSelected);
+          return (
+            <OverviewPinMarker
+              key={item.id}
+              pin={item}
+              zIndex={isActive ? 1000 : baseZIndex}
+              isActive={isActive}
+              onSelectPin={handleSelectPin}
+              onRegisterMarker={registerOverviewMarker}
+            />
+          );
+        })}
+
+        {activePinData && selectedMarker && (
+          <InfoWindow
+            anchor={selectedMarker}
+            pixelOffset={[0, -4]}
+            maxWidth={280}
+            onCloseClick={handleCloseInfoWindow}
+          >
+            <OverviewInfoWindowCard pin={activePinData} />
+          </InfoWindow>
+        )}
 
         {origin && (
           <AdvancedMarker position={{ lat: origin.lat, lng: origin.lng }} title={origin.label}>

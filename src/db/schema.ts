@@ -85,7 +85,7 @@ export const driverProfiles = pgTable('driver_profiles', {
     .notNull()
     .unique(),
   licenseNumber: text('license_number').notNull(),
-  licenseStatus: text('license_status').default('pending').notNull(), // 'pending' | 'verified' | 'rejected'
+  licenseStatus: text('license_status').default('verified').notNull(), // 'pending' | 'verified' | 'rejected'
   licenseDocUrl: text('license_doc_url').default(''),
   aadhaarLast4: text('aadhaar_last4').default(''),
   totalTrips: integer('total_trips').default(0).notNull(),
@@ -136,7 +136,7 @@ export const vehicles = pgTable('vehicles', {
   seatCapacity: integer('seat_capacity').default(4).notNull(),
   acAvailable: boolean('ac_available').default(true).notNull(),
   photoUrl: text('photo_url').default(''),
-  verificationStatus: text('verification_status').default('pending').notNull(), // 'pending' | 'verified' | 'rejected'
+  verificationStatus: text('verification_status').default('verified').notNull(), // 'pending' | 'verified' | 'rejected'
   isDemo: boolean('is_demo').default(false).notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
@@ -151,7 +151,7 @@ export const vehicleDocuments = pgTable('vehicle_documents', {
   docNumber: text('doc_number').notNull(),
   docUrl: text('doc_url').default(''),
   expiryDate: text('expiry_date').default(''),
-  verificationStatus: text('verification_status').default('pending').notNull(),
+  verificationStatus: text('verification_status').default('verified').notNull(),
   reviewedBy: uuid('reviewed_by'),
   reviewedAt: timestamp('reviewed_at'),
   createdAt: timestamp('created_at').defaultNow().notNull(),

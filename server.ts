@@ -1316,30 +1316,55 @@ export async function createExpressApp(options?: {
 
       const supaUser = created.user;
       const isOwner = isConfiguredAdminEmail(cleanEmail);
-      const [profileRow] = await db
-        .insert(profiles)
-        .values({
-          id: supaUser.id,
-          uid: supaUser.id,
-          email: cleanEmail,
-          fullName: cleanName,
-          role: isOwner ? 'super_admin' : 'user',
-          accountStatus: 'active',
-          phone: cleanPhone,
-          city: cleanCity,
-          emailVerified: true,
-          lastLoginAt: new Date(),
-        })
-        .onConflictDoUpdate({
-          target: profiles.id,
-          set: {
+      let [profileRow] = await db
+        .select()
+        .from(profiles)
+        .where(sql`${profiles.id} = ${supaUser.id}::uuid OR lower(${profiles.email}) = ${cleanEmail}`)
+        .limit(1);
+
+      if (profileRow) {
+        [profileRow] = await db
+          .update(profiles)
+          .set({
+            uid: supaUser.id,
+            email: cleanEmail,
             fullName: cleanName,
+            role: isOwner ? 'super_admin' : profileRow.role || 'user',
             emailVerified: true,
             accountStatus: 'active',
+            ...(cleanPhone ? { phone: cleanPhone } : {}),
+            ...(cleanCity ? { city: cleanCity } : {}),
+            lastLoginAt: new Date(),
             updatedAt: new Date(),
-          },
-        })
-        .returning();
+          })
+          .where(eq(profiles.id, profileRow.id))
+          .returning();
+      } else {
+        [profileRow] = await db
+          .insert(profiles)
+          .values({
+            id: supaUser.id,
+            uid: supaUser.id,
+            email: cleanEmail,
+            fullName: cleanName,
+            role: isOwner ? 'super_admin' : 'user',
+            accountStatus: 'active',
+            phone: cleanPhone,
+            city: cleanCity,
+            emailVerified: true,
+            lastLoginAt: new Date(),
+          })
+          .onConflictDoUpdate({
+            target: profiles.id,
+            set: {
+              fullName: cleanName,
+              emailVerified: true,
+              accountStatus: 'active',
+              updatedAt: new Date(),
+            },
+          })
+          .returning();
+      }
 
       await db
         .insert(passengerProfiles)
@@ -2760,7 +2785,7 @@ export async function createExpressApp(options?: {
           .values({
             profileId: ctx.profileId,
             licenseNumber: licenseNumber.trim().toUpperCase(),
-            licenseStatus: 'pending',
+            licenseStatus: 'verified',
             aadhaarLast4: typeof aadhaarLast4 === 'string' ? aadhaarLast4.trim().slice(0, 4) : '',
             instantBookDefault: Boolean(instantBookDefault),
             accountStatus: 'active',
@@ -2770,8 +2795,10 @@ export async function createExpressApp(options?: {
             target: driverProfiles.profileId,
             set: {
               licenseNumber: licenseNumber.trim().toUpperCase(),
+              licenseStatus: 'verified',
               aadhaarLast4: typeof aadhaarLast4 === 'string' ? aadhaarLast4.trim().slice(0, 4) : '',
               instantBookDefault: Boolean(instantBookDefault),
+              accountStatus: 'active',
               updatedAt: new Date(),
             },
           })
@@ -2788,7 +2815,7 @@ export async function createExpressApp(options?: {
             seatCapacity: seats,
             acAvailable: acAvailable !== false,
             photoUrl: '/src/assets/images/safety_verified_car_1795674179064.jpg',
-            verificationStatus: 'pending',
+            verificationStatus: 'verified',
             isDemo: false,
           })
           .onConflictDoUpdate({
@@ -2797,6 +2824,7 @@ export async function createExpressApp(options?: {
               makeModel: makeModel.trim(),
               vehicleType: typeof vehicleType === 'string' ? vehicleType.toLowerCase() : 'sedan',
               seatCapacity: seats,
+              verificationStatus: 'verified',
               updatedAt: new Date(),
             },
           })
@@ -2807,13 +2835,13 @@ export async function createExpressApp(options?: {
             vehicleId: veh.id,
             docType: 'driving_license',
             docNumber: licenseNumber.trim().toUpperCase(),
-            verificationStatus: 'pending',
+            verificationStatus: 'verified',
           },
           {
             vehicleId: veh.id,
             docType: 'rc_book',
             docNumber: cleanReg,
-            verificationStatus: 'pending',
+            verificationStatus: 'verified',
           },
         ]);
 
@@ -2919,7 +2947,7 @@ export async function createExpressApp(options?: {
           docType,
           docNumber: docNumber.trim().toUpperCase(),
           docUrl: cleanDocUrl,
-          verificationStatus: 'pending',
+          verificationStatus: 'verified',
         })
         .returning();
 
@@ -3256,7 +3284,7 @@ export async function createExpressApp(options?: {
           .values({
             profileId: ctx.profileId,
             licenseNumber: 'PENDING_UPDATE',
-            licenseStatus: 'pending',
+            licenseStatus: 'verified',
             accountStatus: 'active',
             bankDetailsVerified: true,
             isDemo: false,

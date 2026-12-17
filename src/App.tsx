@@ -859,6 +859,7 @@ export default function App() {
         {mapsApiKey ? (
           <APIProvider
             apiKey={mapsApiKey}
+            libraries={['marker']}
             language="en"
             region="IN"
           >
