@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { APIProvider } from '@vis.gl/react-google-maps';
 import { CheckCircle2, Info, ShieldAlert, X } from 'lucide-react';
 import { AuthProvider, extractErrorMessage, useAuth } from './context/AuthContext';
+import { MapsRuntimeProvider, useMapsRuntime } from './context/MapsContext';
 import { Navbar } from './components/Navbar';
 import { HomePage } from './pages/HomePage';
 import { FindRidePage } from './pages/FindRidePage';
@@ -841,9 +842,29 @@ class AppErrorBoundary extends React.Component<
   }
 }
 
+function MapsShellRoot() {
+  const { apiKey, mapsEnabled, quotaExceeded } = useMapsRuntime();
+
+  return (
+    <AuthProvider>
+      {apiKey ? (
+        <APIProvider
+          apiKey={apiKey}
+          libraries={['marker']}
+          language="en"
+          region="IN"
+        >
+          <AppShell mapsEnabled={mapsEnabled} quotaExceeded={quotaExceeded} />
+        </APIProvider>
+      ) : (
+        <AppShell mapsEnabled={false} quotaExceeded={quotaExceeded} />
+      )}
+    </AuthProvider>
+  );
+}
+
 export default function App() {
   const [quotaExceeded, setQuotaExceeded] = useState(false);
-  const mapsApiKey = import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined;
 
   useEffect(() => {
     const onQuotaExceeded = () => setQuotaExceeded(true);
@@ -851,24 +872,11 @@ export default function App() {
     return () => window.removeEventListener('gmp-quota-exceeded', onQuotaExceeded);
   }, []);
 
-  const mapsEnabled = Boolean(mapsApiKey) && !quotaExceeded;
-
   return (
     <AppErrorBoundary>
-      <AuthProvider>
-        {mapsApiKey ? (
-          <APIProvider
-            apiKey={mapsApiKey}
-            libraries={['marker']}
-            language="en"
-            region="IN"
-          >
-            <AppShell mapsEnabled={mapsEnabled} quotaExceeded={quotaExceeded} />
-          </APIProvider>
-        ) : (
-          <AppShell mapsEnabled={false} quotaExceeded={quotaExceeded} />
-        )}
-      </AuthProvider>
+      <MapsRuntimeProvider quotaExceeded={quotaExceeded}>
+        <MapsShellRoot />
+      </MapsRuntimeProvider>
     </AppErrorBoundary>
   );
 }

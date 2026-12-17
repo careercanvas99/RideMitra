@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react';
-import { ArrowRight, Calendar, CheckCircle2, ExternalLink, MapPin, Navigation, Shield, Users } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { ArrowRight, Calendar, CheckCircle2, ExternalLink, Globe2, MapPin, Navigation, Shield, Users } from 'lucide-react';
 import {
   BackgroundRouteDistance,
   buildGoogleMapsDirectionsUrl,
@@ -7,9 +7,9 @@ import {
   RouteMetrics,
 } from '../components/BackgroundRouteDistance';
 import { LocationInput } from '../components/LocationInput';
-import { MapsView } from '../components/MapsView';
+import { MapsView, OverviewCityPin, OverviewPinRole } from '../components/MapsView';
 import { useAuth } from '../context/AuthContext';
-import { findCityCoordinates, haversineDistanceKm, matchCityCoordinates } from '../lib/indianCities';
+import { findCityCoordinates, haversineDistanceKm, INDIAN_CITIES, matchCityCoordinates } from '../lib/indianCities';
 import { AppPage, RideListing } from '../types/ridemitra';
 
 interface HomePageProps {
@@ -21,7 +21,8 @@ interface HomePageProps {
 
 interface ActiveHomeTrip {
   id: string;
-  role: 'passenger' | 'driver';
+  kind: 'booking' | 'driver_ride' | 'available_ride';
+  role: 'passenger' | 'driver' | 'public';
   rideId: string;
   originCity: string;
   destinationCity: string;
@@ -29,13 +30,28 @@ interface ActiveHomeTrip {
   originLng: number;
   destinationLat: number;
   destinationLng: number;
+  stops: Array<{ lat: number; lng: number; label: string }>;
   distanceKm: number;
   durationMinutes: number;
   departureTime: string;
   pricePaise: number;
   seatsLabel: string;
   statusLabel: string;
+  metaLabel?: string;
 }
+
+const HOME_PAN_INDIA_HUBS = [
+  'Hyderabad',
+  'Bengaluru',
+  'Mumbai',
+  'Pune',
+  'Chennai',
+  'Delhi',
+  'Kolkata',
+  'Ahmedabad',
+  'Jaipur',
+  'Kochi',
+];
 
 export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: HomePageProps) {
   const { authUser, authFetch, systemStatus } = useAuth();
@@ -49,33 +65,37 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
   const [date, setDate] = useState('');
   const [seats, setSeats] = useState(1);
 
+  const [publicRides, setPublicRides] = useState<RideListing[]>([]);
   const [activeBookings, setActiveBookings] = useState<ActiveHomeTrip[]>([]);
   const [loadingActiveBookings, setLoadingActiveBookings] = useState(true);
   const [selectedTrip, setSelectedTrip] = useState<ActiveHomeTrip | null>(null);
+  const [sectionMapMode, setSectionMapMode] = useState<'route' | 'overview'>('route');
+  const [focusedOverviewPinId, setFocusedOverviewPinId] = useState<string | null>(null);
   const [tripRouteMetricsMap, setTripRouteMetricsMap] = useState<Record<string, RouteMetrics>>({});
 
   useEffect(() => {
     let cancelled = false;
 
-    const loadActiveBookings = async () => {
-      if (!authUser) {
-        if (!cancelled) {
-          setActiveBookings([]);
-          setSelectedTrip(null);
-          setLoadingActiveBookings(false);
-        }
-        return;
-      }
-
+    const loadActiveTripsAndBookings = async () => {
       setLoadingActiveBookings(true);
       try {
         const combined: ActiveHomeTrip[] = [];
         const seenBookingIds = new Set<string>();
+        const coveredRideIds = new Set<string>();
 
-        const [myBookingsRes, driverDashRes] = await Promise.all([
-          authFetch('/api/bookings/my').catch(() => null),
-          authFetch('/api/driver/dashboard').catch(() => null),
+        const [publicRidesRes, myBookingsRes, driverDashRes] = await Promise.all([
+          fetch('/api/rides').catch(() => null),
+          authUser ? authFetch('/api/bookings/my').catch(() => null) : Promise.resolve(null),
+          authUser ? authFetch('/api/driver/dashboard').catch(() => null) : Promise.resolve(null),
         ]);
+
+        let fetchedPublicRides: RideListing[] = [];
+        if (publicRidesRes && publicRidesRes.ok) {
+          const rJson = await publicRidesRes.json();
+          fetchedPublicRides = (Array.isArray(rJson.rides) ? rJson.rides : []).filter(
+            (r: RideListing) => !r.isDemo && !r.driver?.isDemo
+          );
+        }
 
         if (myBookingsRes && myBookingsRes.ok) {
           const bJson = await myBookingsRes.json();
@@ -104,8 +124,10 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
                 : haversineDistanceKm(oLat, oLng, dLat, dLng);
 
             seenBookingIds.add(String(b.id));
+            coveredRideIds.add(String(ride.id));
             combined.push({
               id: `booking-${b.id}`,
+              kind: 'booking',
               role: 'passenger',
               rideId: ride.id,
               originCity: ride.originCity,
@@ -114,6 +136,7 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
               originLng: oLng,
               destinationLat: dLat,
               destinationLng: dLng,
+              stops: [],
               distanceKm: km,
               durationMinutes:
                 Number(ride.durationMinutes) > 0
@@ -160,8 +183,10 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
                 : haversineDistanceKm(oLat, oLng, dLat, dLng);
 
             seenBookingIds.add(String(b.id));
+            coveredRideIds.add(String(rideSummary.id));
             combined.push({
               id: `booking-${b.id}`,
+              kind: 'booking',
               role: 'driver',
               rideId: rideSummary.id,
               originCity: rideSummary.originCity,
@@ -170,6 +195,7 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
               originLng: oLng,
               destinationLat: dLat,
               destinationLng: dLng,
+              stops: (fullRide?.stops || []).map((s) => ({ lat: s.lat, lng: s.lng, label: s.city })),
               distanceKm: km,
               durationMinutes:
                 Number(fullRide?.durationMinutes) > 0
@@ -181,10 +207,86 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
               statusLabel: `Driver Booking (${b.bookingStatus})`,
             });
           }
+
+          // Also surface driver's published active/scheduled rides even before bookings arrive
+          for (const dr of driverRidesList) {
+            if (dr.isDemo || coveredRideIds.has(String(dr.id))) continue;
+            if (!['scheduled', 'active'].includes(String(dr.status || '').toLowerCase())) continue;
+
+            const oFallback = findCityCoordinates(dr.originCity || 'Hyderabad');
+            const dFallback = findCityCoordinates(dr.destinationCity || 'Bengaluru');
+            const oLat = Number(dr.originLat ?? oFallback.lat);
+            const oLng = Number(dr.originLng ?? oFallback.lng);
+            const dLat = Number(dr.destinationLat ?? dFallback.lat);
+            const dLng = Number(dr.destinationLng ?? dFallback.lng);
+            const km = Number(dr.distanceKm) > 0 ? Number(dr.distanceKm) : haversineDistanceKm(oLat, oLng, dLat, dLng);
+
+            coveredRideIds.add(String(dr.id));
+            combined.push({
+              id: `driver-ride-${dr.id}`,
+              kind: 'driver_ride',
+              role: 'driver',
+              rideId: dr.id,
+              originCity: dr.originCity,
+              destinationCity: dr.destinationCity,
+              originLat: oLat,
+              originLng: oLng,
+              destinationLat: dLat,
+              destinationLng: dLng,
+              stops: (dr.stops || []).map((s) => ({ lat: s.lat, lng: s.lng, label: s.city })),
+              distanceKm: km,
+              durationMinutes:
+                Number(dr.durationMinutes) > 0
+                  ? Number(dr.durationMinutes)
+                  : Math.max(20, Math.round(km)),
+              departureTime: dr.departureTime,
+              pricePaise: Number(dr.pricePerSeatPaise || 0),
+              seatsLabel: `${dr.availableSeats} of ${dr.totalSeats} seats left`,
+              statusLabel: `Your Published Ride (${dr.status})`,
+              metaLabel: dr.vehicle?.makeModel ? `${dr.vehicle.makeModel}` : undefined,
+            });
+          }
         }
 
-        // Prioritize Hyderabad active bookings first, then earliest departure
+        // Reflect active/scheduled live trips from Find a Ride (/api/rides) on Home Page too
+        for (const r of fetchedPublicRides) {
+          if (coveredRideIds.has(String(r.id))) continue;
+          const oFallback = findCityCoordinates(r.originCity || 'Hyderabad');
+          const dFallback = findCityCoordinates(r.destinationCity || 'Bengaluru');
+          const oLat = Number(r.originLat ?? oFallback.lat);
+          const oLng = Number(r.originLng ?? oFallback.lng);
+          const dLat = Number(r.destinationLat ?? dFallback.lat);
+          const dLng = Number(r.destinationLng ?? dFallback.lng);
+          const km = Number(r.distanceKm) > 0 ? Number(r.distanceKm) : haversineDistanceKm(oLat, oLng, dLat, dLng);
+
+          coveredRideIds.add(String(r.id));
+          combined.push({
+            id: `ride-${r.id}`,
+            kind: 'available_ride',
+            role: 'public',
+            rideId: r.id,
+            originCity: r.originCity,
+            destinationCity: r.destinationCity,
+            originLat: oLat,
+            originLng: oLng,
+            destinationLat: dLat,
+            destinationLng: dLng,
+            stops: (r.stops || []).map((s) => ({ lat: s.lat, lng: s.lng, label: s.city })),
+            distanceKm: km,
+            durationMinutes:
+              Number(r.durationMinutes) > 0 ? Number(r.durationMinutes) : Math.max(20, Math.round(km)),
+            departureTime: r.departureTime,
+            pricePaise: Number(r.pricePerSeatPaise || 0),
+            seatsLabel: `${r.availableSeats} of ${r.totalSeats} seats left`,
+            statusLabel: r.status === 'active' ? 'Live Trip' : 'Available Ride',
+            metaLabel: [r.driver?.fullName, r.vehicle?.makeModel].filter(Boolean).join(' · '),
+          });
+        }
+
+        // Prioritize user's bookings/driver rides first, then Hyderabad corridors, then earliest departure
         combined.sort((a, b) => {
+          const rank = (k: ActiveHomeTrip['kind']) => (k === 'booking' ? 0 : k === 'driver_ride' ? 1 : 2);
+          if (rank(a.kind) !== rank(b.kind)) return rank(a.kind) - rank(b.kind);
           const aHyd =
             a.originCity.toLowerCase().includes('hyderabad') ||
             a.destinationCity.toLowerCase().includes('hyderabad')
@@ -200,7 +302,8 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
         });
 
         if (!cancelled) {
-          const topList = combined.slice(0, 6);
+          const topList = combined.slice(0, 8);
+          setPublicRides(fetchedPublicRides);
           setActiveBookings(topList);
           setSelectedTrip((prev) => {
             if (prev && topList.some((t) => t.id === prev.id)) return prev;
@@ -208,17 +311,159 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
           });
         }
       } catch (err) {
-        console.error('Failed to load active bookings on home:', err);
+        console.error('Failed to load active trips & bookings on home:', err);
       } finally {
         if (!cancelled) setLoadingActiveBookings(false);
       }
     };
 
-    void loadActiveBookings();
+    void loadActiveTripsAndBookings();
     return () => {
       cancelled = true;
     };
   }, [authFetch, authUser]);
+
+  const handleSelectRideFromMap = useCallback(
+    (rideId: string) => {
+      const existingTrip = activeBookings.find((t) => t.rideId === rideId);
+      if (existingTrip) {
+        setSelectedTrip(existingTrip);
+        setSectionMapMode('route');
+        return;
+      }
+      const found = publicRides.find((r) => r.id === rideId);
+      if (found) {
+        onSearch({ from: found.originCity, to: found.destinationCity, date: '', seats: 1 });
+      }
+    },
+    [activeBookings, publicRides, onSearch]
+  );
+
+  const handleFilterCityFromMap = useCallback(
+    (city: string, role: OverviewPinRole) => {
+      onSearch({
+        from: role === 'destination' ? '' : city,
+        to: role === 'destination' ? city : '',
+        date: '',
+        seats: 1,
+      });
+    },
+    [onSearch]
+  );
+
+  const homeOverviewPins = useMemo<OverviewCityPin[]>(() => {
+    if (publicRides.length === 0) {
+      return HOME_PAN_INDIA_HUBS.map((cityName) => {
+        const hub = INDIAN_CITIES.find((c) => c.name === cityName) || findCityCoordinates(cityName);
+        return {
+          id: `hub:${hub.name.toLowerCase()}`,
+          city: hub.name,
+          state: hub.state,
+          lat: hub.lat,
+          lng: hub.lng,
+          role: 'hub' as const,
+          rideCount: 0,
+          popularHub: hub.popularHub,
+          onFilterCity: handleFilterCityFromMap,
+        };
+      });
+    }
+
+    interface CityBucket {
+      id: string;
+      city: string;
+      state?: string;
+      lat: number;
+      lng: number;
+      originRideCount: number;
+      destinationRideCount: number;
+      minPricePaise?: number;
+      popularHub?: string;
+      connectedSet: Record<string, true>;
+      routesPreview: Array<{ rideId: string; label: string; priceInr: number }>;
+    }
+
+    const buckets: Record<string, CityBucket> = {};
+    const ensureBucket = (cityName: string, rawLat: number, rawLng: number): CityBucket => {
+      const cleanName = (cityName || '').trim() || 'Hyderabad';
+      const key = cleanName.toLowerCase();
+      if (!buckets[key]) {
+        const cityMeta = matchCityCoordinates(cleanName);
+        const fallbackCoords = findCityCoordinates(cleanName);
+        const lat = Number.isFinite(rawLat) && rawLat !== 0 ? rawLat : fallbackCoords.lat;
+        const lng = Number.isFinite(rawLng) && rawLng !== 0 ? rawLng : fallbackCoords.lng;
+        buckets[key] = {
+          id: `city:${key}`,
+          city: cityMeta?.name || cleanName,
+          state: cityMeta?.state,
+          lat,
+          lng,
+          originRideCount: 0,
+          destinationRideCount: 0,
+          popularHub: cityMeta?.popularHub,
+          connectedSet: {},
+          routesPreview: [],
+        };
+      }
+      return buckets[key];
+    };
+
+    for (const r of publicRides) {
+      const origBucket = ensureBucket(r.originCity, r.originLat, r.originLng);
+      const destBucket = ensureBucket(r.destinationCity, r.destinationLat, r.destinationLng);
+      origBucket.originRideCount += 1;
+      origBucket.connectedSet[destBucket.city] = true;
+      if (origBucket.minPricePaise === undefined || r.pricePerSeatPaise < origBucket.minPricePaise) {
+        origBucket.minPricePaise = r.pricePerSeatPaise;
+      }
+      if (origBucket.routesPreview.length < 3) {
+        origBucket.routesPreview.push({
+          rideId: r.id,
+          label: `${r.originCity} → ${r.destinationCity}`,
+          priceInr: Math.round(r.pricePerSeatPaise / 100),
+        });
+      }
+
+      destBucket.destinationRideCount += 1;
+      destBucket.connectedSet[origBucket.city] = true;
+      if (destBucket.minPricePaise === undefined || r.pricePerSeatPaise < destBucket.minPricePaise) {
+        destBucket.minPricePaise = r.pricePerSeatPaise;
+      }
+      if (destBucket.routesPreview.length < 3 && origBucket.id !== destBucket.id) {
+        destBucket.routesPreview.push({
+          rideId: r.id,
+          label: `${r.originCity} → ${r.destinationCity}`,
+          priceInr: Math.round(r.pricePerSeatPaise / 100),
+        });
+      }
+    }
+
+    return Object.values(buckets).map((b) => {
+      const role: OverviewPinRole =
+        b.originRideCount > 0 && b.destinationRideCount > 0
+          ? 'both'
+          : b.originRideCount > 0
+          ? 'origin'
+          : 'destination';
+      return {
+        id: b.id,
+        city: b.city,
+        state: b.state,
+        lat: b.lat,
+        lng: b.lng,
+        role,
+        rideCount: b.originRideCount + b.destinationRideCount,
+        originRideCount: b.originRideCount,
+        destinationRideCount: b.destinationRideCount,
+        minPricePaise: b.minPricePaise,
+        popularHub: b.popularHub,
+        connectedCities: Object.keys(b.connectedSet),
+        routesPreview: b.routesPreview,
+        onSelectRide: handleSelectRideFromMap,
+        onFilterCity: handleFilterCityFromMap,
+      };
+    });
+  }, [publicRides, handleSelectRideFromMap, handleFilterCityFromMap]);
 
   const handleFromChange = (val: string) => {
     setFrom(val);
@@ -247,12 +492,9 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
     onSearch({ from, to, date, seats });
   };
 
-  const hyderabadCoords = findCityCoordinates('Hyderabad');
   const orig = selectedTrip
     ? { lat: selectedTrip.originLat, lng: selectedTrip.originLng, label: selectedTrip.originCity }
-    : fromCoords
-    ? fromCoords
-    : { lat: hyderabadCoords.lat, lng: hyderabadCoords.lng, label: hyderabadCoords.name };
+    : fromCoords || undefined;
 
   const dest = selectedTrip
     ? {
@@ -260,21 +502,45 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
         lng: selectedTrip.destinationLng,
         label: selectedTrip.destinationCity,
       }
-    : fromCoords
-    ? toCoords || undefined
-    : toCoords || undefined;
+    : fromCoords && toCoords
+    ? toCoords
+    : undefined;
+
+  const hasTwoPointHeroSearch = Boolean(fromCoords && toCoords);
+  const heroMapOrigin = hasTwoPointHeroSearch
+    ? fromCoords!
+    : fromCoords || toCoords
+    ? fromCoords || toCoords!
+    : selectedTrip
+    ? { lat: selectedTrip.originLat, lng: selectedTrip.originLng, label: selectedTrip.originCity }
+    : undefined;
+  const heroMapDestination = hasTwoPointHeroSearch
+    ? toCoords!
+    : !fromCoords && !toCoords && selectedTrip
+    ? { lat: selectedTrip.destinationLat, lng: selectedTrip.destinationLng, label: selectedTrip.destinationCity }
+    : undefined;
+  const heroOverviewPins =
+    !heroMapDestination && homeOverviewPins.length > 0 ? homeOverviewPins : [];
 
   const hasUserRouteSelection = Boolean(fromCoords || toCoords);
   const heroDirectionsUrl = buildGoogleMapsDirectionsUrl({
-    origin: fromCoords,
-    destination: toCoords,
-    originText: from,
-    destinationText: to,
+    origin: heroMapOrigin || null,
+    destination: heroMapDestination || null,
+    originText: from || heroMapOrigin?.label,
+    destinationText: to || heroMapDestination?.label,
   });
-  const sectionDirectionsUrl = buildGoogleMapsDirectionsUrl({
-    origin: orig,
-    destination: dest,
-  });
+
+  const effectiveSectionMode: 'route' | 'overview' =
+    sectionMapMode === 'route' && orig && dest ? 'route' : 'overview';
+
+  const sectionDirectionsUrl =
+    effectiveSectionMode === 'route' && orig && dest
+      ? buildGoogleMapsDirectionsUrl({
+          origin: orig,
+          destination: dest,
+          stops: selectedTrip?.stops || [],
+        })
+      : null;
 
   return (
     <div className="space-y-16 pb-16">
@@ -286,12 +552,13 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
         onMetricsChange={setHeroRouteMetrics}
       />
 
-      {/* Background Google Maps route kilometer calculator for all Active Bookings */}
+      {/* Background Google Maps route kilometer calculator for Active Trips & Live Rides */}
       {activeBookings.map((trip) => (
         <BackgroundRouteDistance
           key={trip.id}
           origin={{ lat: trip.originLat, lng: trip.originLng, label: trip.originCity }}
           destination={{ lat: trip.destinationLat, lng: trip.destinationLng, label: trip.destinationCity }}
+          stops={trip.stops}
           mapsEnabled={mapsEnabled}
           onMetricsChange={(metrics) => {
             if (!metrics) return;
@@ -406,6 +673,8 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
                   <span className="text-slate-600 font-medium tabular-nums">
                     {heroRouteMetrics
                       ? `Route distance: ${heroRouteMetrics.distanceKm} km · Est. ${formatDurationCompact(heroRouteMetrics.durationMinutes)}${heroRouteMetrics.source === 'google_maps' ? ' (Google Maps)' : ''}`
+                      : heroMapOrigin && heroMapDestination
+                      ? `${heroMapOrigin.label} → ${heroMapDestination.label}`
                       : `${from || 'Origin'} → ${to || 'Destination'}`}
                   </span>
                   {heroDirectionsUrl && (
@@ -433,7 +702,11 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
                   <span className="text-xs font-bold text-[#14213D] inline-flex items-center gap-1.5 truncate">
                     <Navigation className="w-3.5 h-3.5 text-[#20A66A] shrink-0" />
                     <span className="truncate">
-                      {fromCoords?.label || 'Hyderabad'} {toCoords ? `→ ${toCoords.label}` : 'Route Navigation'}
+                      {heroMapOrigin && heroMapDestination
+                        ? `${heroMapOrigin.label} → ${heroMapDestination.label}`
+                        : heroMapOrigin
+                        ? `${heroMapOrigin.label} Route Preview`
+                        : 'Pan-India Active Routes'}
                     </span>
                   </span>
                   <div className="flex items-center gap-2 shrink-0">
@@ -457,14 +730,16 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
                   </div>
                 </div>
                 <MapsView
-                  origin={fromCoords || toCoords || orig}
-                  destination={fromCoords && toCoords ? toCoords : undefined}
-                  heightClass="h-[260px]"
+                  origin={heroMapOrigin}
+                  destination={heroMapDestination}
+                  stops={!hasUserRouteSelection && selectedTrip ? selectedTrip.stops : []}
+                  overviewPins={heroOverviewPins}
+                  heightClass="h-[280px] sm:h-[310px]"
                   quotaExceeded={quotaExceeded}
                 />
               </div>
             ) : (
-              <div className="relative w-full min-h-[260px] lg:h-full rounded-2xl overflow-hidden bg-[#1b2b4e] border border-white/10">
+              <div className="relative w-full min-h-[280px] lg:h-full rounded-2xl overflow-hidden bg-[#1b2b4e] border border-white/10">
                 <img
                   src="/src/assets/images/hero_indian_highway_1795674178190.jpg"
                   alt="Modern SUV travelling on an Indian expressway at golden hour"
@@ -493,15 +768,15 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
         </div>
       </section>
 
-      {/* Active Bookings Only + Interactive Google Maps Route Preview */}
+      {/* Active Bookings & Live Published Rides + Interactive Google Maps Route Preview */}
       <section className="max-w-7xl mx-auto px-4 sm:px-6 space-y-6">
         <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
           <div>
             <h2 className="text-2xl sm:text-3xl font-bold text-[#14213D] tracking-tight">
-              Active Bookings
+              Active Bookings &amp; Live Rides
             </h2>
             <p className="text-sm text-slate-600 mt-1">
-              View your live confirmed or requested bookings, actual Google Maps route distance, and turn-by-turn navigation.
+              Live bookings and published rides reflected directly from Find a Ride with interactive Google Maps route navigation.
             </p>
           </div>
           <button
@@ -509,7 +784,7 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
             onClick={() => onNavigate('find')}
             className="text-sm font-semibold text-[#20A66A] hover:text-[#14213D] flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
           >
-            <span>Browse available rides</span>
+            <span>Browse all available rides</span>
             <ArrowRight className="w-4 h-4" />
           </button>
         </div>
@@ -529,12 +804,10 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
               <div className="rounded-xl border border-slate-200 bg-white p-6 text-center space-y-3">
                 <MapPin className="w-8 h-8 text-[#20A66A] mx-auto" />
                 <div className="font-bold text-[#14213D] text-sm sm:text-base">
-                  No active bookings right now
+                  No active rides or bookings right now
                 </div>
                 <p className="text-xs text-slate-500">
-                  {authUser
-                    ? 'Only your live requested, accepted, or confirmed bookings appear here.'
-                    : 'Sign in and book a ride to see your active bookings and live Google Maps route navigation here.'}
+                  Publish a ride or search Pan-India routes to see live corridors and Google Maps navigation here.
                 </p>
                 <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
                   <button
@@ -562,28 +835,42 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
                 const tripMapsUrl = buildGoogleMapsDirectionsUrl({
                   origin: { lat: trip.originLat, lng: trip.originLng },
                   destination: { lat: trip.destinationLat, lng: trip.destinationLng },
+                  stops: trip.stops,
                 });
+                const departureLabel = trip.departureTime
+                  ? new Date(trip.departureTime).toLocaleDateString('en-IN', {
+                      day: 'numeric',
+                      month: 'short',
+                    })
+                  : '';
                 return (
                   <div
                     key={trip.id}
                     className={`rounded-xl border p-4 transition-colors bg-white flex items-center justify-between gap-4 ${
-                      isSelected ? 'border-[#20A66A]' : 'border-slate-200 hover:border-slate-300'
+                      isSelected ? 'border-[#20A66A] ring-1 ring-[#20A66A]/20' : 'border-slate-200 hover:border-slate-300'
                     }`}
                   >
                     <button
                       type="button"
-                      onClick={() => setSelectedTrip(trip)}
-                      className="text-left flex-1 cursor-pointer min-w-0"
+                      onClick={() => {
+                        setSelectedTrip(trip);
+                        setSectionMapMode('route');
+                      }}
+                      className="text-left flex-1 cursor-pointer min-w-0 space-y-0.5"
                     >
                       <div className="font-bold text-[#14213D] text-sm sm:text-base truncate">
                         {trip.originCity} to {trip.destinationCity}
                       </div>
-                      <div className="text-xs text-slate-500 mt-0.5 tabular-nums">
-                        {displayKm} km · {formatDurationCompact(displayMins)} · {trip.statusLabel} ·{' '}
-                        {trip.seatsLabel}
+                      <div className="text-xs text-slate-500 tabular-nums truncate">
+                        {displayKm} km · {formatDurationCompact(displayMins)} · {trip.statusLabel} · {trip.seatsLabel}
                       </div>
+                      {(trip.metaLabel || departureLabel) && (
+                        <div className="text-[11px] text-slate-500 truncate">
+                          {[departureLabel, trip.metaLabel].filter(Boolean).join(' · ')}
+                        </div>
+                      )}
                     </button>
-                    <div className="flex items-center gap-2.5 shrink-0">
+                    <div className="flex items-center gap-2 shrink-0">
                       <span className="font-mono tabular-nums font-bold text-sm text-[#20A66A]">
                         ₹{Math.round(trip.pricePaise / 100).toLocaleString('en-IN')}
                       </span>
@@ -601,12 +888,21 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
                       )}
                       <button
                         type="button"
-                        onClick={() =>
-                          onNavigate(trip.role === 'driver' ? 'driver-rides' : 'passenger-upcoming')
-                        }
+                        onClick={() => {
+                          if (trip.kind === 'available_ride') {
+                            onSearch({
+                              from: trip.originCity,
+                              to: trip.destinationCity,
+                              date: '',
+                              seats: 1,
+                            });
+                          } else {
+                            onNavigate(trip.role === 'driver' ? 'driver-rides' : 'passenger-upcoming');
+                          }
+                        }}
                         className="px-3 py-1.5 rounded-lg bg-[#14213D] hover:bg-[#1e2f54] text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
                       >
-                        View
+                        {trip.kind === 'available_ride' ? 'Book' : 'View'}
                       </button>
                     </div>
                   </div>
@@ -615,10 +911,57 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
             )}
           </div>
 
-          <div className="lg:col-span-7 space-y-2">
+          <div className="lg:col-span-7 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
+              <div className="flex items-center gap-1.5 text-xs">
+                {orig && dest && (
+                  <button
+                    type="button"
+                    onClick={() => setSectionMapMode('route')}
+                    className={`px-3 py-1.5 rounded-lg font-semibold cursor-pointer transition-colors ${
+                      effectiveSectionMode === 'route'
+                        ? 'bg-[#14213D] text-white'
+                        : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-50'
+                    }`}
+                  >
+                    Route Preview
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setSectionMapMode('overview')}
+                  className={`px-3 py-1.5 rounded-lg font-semibold cursor-pointer inline-flex items-center gap-1.5 transition-colors ${
+                    effectiveSectionMode === 'overview'
+                      ? 'bg-[#14213D] text-white'
+                      : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-50'
+                  }`}
+                >
+                  <Globe2 className="w-3.5 h-3.5 text-[#20A66A]" />
+                  <span>India Overview ({homeOverviewPins.length})</span>
+                </button>
+              </div>
+
+              {sectionDirectionsUrl && (
+                <a
+                  href={sectionDirectionsUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 text-xs font-semibold text-[#20A66A] hover:underline"
+                >
+                  <Navigation className="w-3.5 h-3.5" />
+                  <span>Open Directions in Google Maps</span>
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+              )}
+            </div>
+
             <MapsView
-              origin={orig}
-              destination={dest}
+              origin={effectiveSectionMode === 'route' ? orig : undefined}
+              destination={effectiveSectionMode === 'route' ? dest : undefined}
+              stops={effectiveSectionMode === 'route' && selectedTrip ? selectedTrip.stops : []}
+              overviewPins={effectiveSectionMode === 'overview' ? homeOverviewPins : []}
+              focusedOverviewPinId={effectiveSectionMode === 'overview' ? focusedOverviewPinId : null}
+              onSelectOverviewPin={(pinId) => setFocusedOverviewPinId(pinId)}
               heightClass="h-[420px]"
               quotaExceeded={quotaExceeded}
               onRouteCalculated={({ distanceKm, durationMinutes }) => {
@@ -633,21 +976,34 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
                 }));
               }}
             />
-            {sectionDirectionsUrl && (
+
+            {effectiveSectionMode === 'route' && orig && dest ? (
               <div className="flex items-center justify-between text-xs text-slate-600 px-1">
                 <span>
-                  {orig.label} → {dest?.label}
+                  {orig.label} → {dest.label}
                 </span>
-                <a
-                  href={sectionDirectionsUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 font-semibold text-[#20A66A] hover:underline"
-                >
-                  <Navigation className="w-3.5 h-3.5" />
-                  <span>Open Directions in Google Maps</span>
-                  <ExternalLink className="w-3 h-3" />
-                </a>
+                {selectedTrip && (
+                  <span className="font-mono tabular-nums font-semibold text-[#14213D]">
+                    {tripRouteMetricsMap[selectedTrip.id]?.distanceKm ?? selectedTrip.distanceKm} km · ₹
+                    {Math.round(selectedTrip.pricePaise / 100).toLocaleString('en-IN')}
+                  </span>
+                )}
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-slate-600 px-1">
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-full bg-[#20A66A]" />
+                  Origin City
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-full bg-[#14213D]" />
+                  Destination City
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-full bg-[#FFB703]" />
+                  Origin &amp; Destination
+                </span>
+                <span className="text-slate-500">Click any city pin to preview or book rides</span>
               </div>
             )}
           </div>

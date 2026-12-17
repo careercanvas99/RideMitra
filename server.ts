@@ -1064,13 +1064,19 @@ export async function createExpressApp(options?: {
       const globalRule = await getActiveGlobalCommissionRule();
       const paySettings = await getOrInitPlatformPaymentSettings();
       const cfMeta = await getCashfreePublicMeta();
+      const runtimeMapsKey = (
+        process.env.VITE_GOOGLE_MAPS_API_KEY ||
+        process.env.GOOGLE_MAPS_API_KEY ||
+        ''
+      ).trim();
       res.json({
         paymentModel: 'cashfree_post_trip_start',
         paymentGateway: 'cashfree',
         cashfreeConfigured: cfMeta.configured,
         cashfreeEnv: cfMeta.environment,
         cashfreeAppIdMasked: cfMeta.appIdMasked || 'UNCONFIGURED',
-        googleMapsConfigured: Boolean(process.env.VITE_GOOGLE_MAPS_API_KEY || process.env.GOOGLE_MAPS_API_KEY),
+        googleMapsConfigured: Boolean(runtimeMapsKey),
+        googleMapsApiKey: runtimeMapsKey,
         defaultCommission: globalRule,
         platformUpiId: paySettings.upiId,
       });

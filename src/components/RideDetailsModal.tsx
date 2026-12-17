@@ -111,7 +111,7 @@ export function RideDetailsModal({ ride, mapsEnabled = true, onClose, onBookSeat
         origin={{ lat: ride.originLat, lng: ride.originLng, label: ride.originCity }}
         destination={{ lat: ride.destinationLat, lng: ride.destinationLng, label: ride.destinationCity }}
         stops={ride.stops.map((s) => ({ lat: s.lat, lng: s.lng, label: s.city }))}
-        mapsEnabled={mapsEnabled && Boolean(import.meta.env.VITE_GOOGLE_MAPS_API_KEY)}
+        mapsEnabled={mapsEnabled}
         onMetricsChange={setLiveMetrics}
       />
       <div className="bg-white rounded-2xl border border-slate-200 max-w-2xl w-full max-h-[90vh] overflow-y-auto shadow-xl">

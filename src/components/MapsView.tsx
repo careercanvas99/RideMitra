@@ -13,6 +13,7 @@ import {
   useMapsLibrary,
 } from '@vis.gl/react-google-maps';
 import { ExternalLink, MapPin, Navigation, Route, X } from 'lucide-react';
+import { useMapsRuntime } from '../context/MapsContext';
 import { haversineDistanceKm, INDIAN_CITIES } from '../lib/indianCities';
 
 export interface MapPoint {
@@ -167,7 +168,16 @@ function MapCameraSync({
         bounds.extend({ lat: originLat, lng: originLng });
         bounds.extend({ lat: destLat, lng: destLng });
         (map as unknown as { fitBounds: (b: unknown, padding?: number) => void }).fitBounds(bounds, 48);
-      } else if (typeof destLat !== 'number') {
+        return;
+      }
+      if (overviewPins.length > 1 && BoundsCtor) {
+        const bounds = new BoundsCtor();
+        overviewPins.forEach((p) => bounds.extend({ lat: p.lat, lng: p.lng }));
+        bounds.extend({ lat: originLat, lng: originLng });
+        (map as unknown as { fitBounds: (b: unknown, padding?: number) => void }).fitBounds(bounds, 52);
+        return;
+      }
+      if (typeof destLat !== 'number') {
         map.panTo({ lat: originLat, lng: originLng });
       }
       return;
@@ -548,6 +558,51 @@ function OverviewInfoWindowCard({
   );
 }
 
+const INDIA_OUTLINE_COORDS: Array<[number, number]> = [
+  [35.4, 74.6],
+  [34.6, 77.6],
+  [32.5, 79.0],
+  [30.5, 79.9],
+  [28.9, 81.1],
+  [27.8, 84.8],
+  [26.9, 88.2],
+  [27.8, 91.8],
+  [28.2, 95.8],
+  [26.5, 96.2],
+  [24.2, 94.3],
+  [22.3, 92.9],
+  [24.0, 91.2],
+  [22.0, 89.0],
+  [21.6, 87.3],
+  [19.5, 85.2],
+  [17.6, 83.3],
+  [15.8, 80.5],
+  [13.0, 80.3],
+  [10.3, 79.9],
+  [8.1, 77.5],
+  [9.8, 76.2],
+  [12.9, 74.8],
+  [15.5, 73.8],
+  [19.0, 72.8],
+  [21.2, 72.6],
+  [20.8, 70.4],
+  [22.8, 68.7],
+  [24.2, 70.8],
+  [27.0, 69.8],
+  [30.0, 73.8],
+  [32.8, 74.0],
+];
+
+const FALLBACK_REFERENCE_HUBS: Array<{ name: string; lat: number; lng: number }> = [
+  { name: 'Delhi', lat: 28.6139, lng: 77.209 },
+  { name: 'Mumbai', lat: 19.076, lng: 72.8777 },
+  { name: 'Bengaluru', lat: 12.9716, lng: 77.5946 },
+  { name: 'Chennai', lat: 13.0827, lng: 80.2707 },
+  { name: 'Kolkata', lat: 22.5726, lng: 88.3639 },
+  { name: 'Pune', lat: 18.5204, lng: 73.8567 },
+  { name: 'Hyderabad', lat: 17.385, lng: 78.4867 },
+];
+
 function FallbackCorridorMap({
   origin,
   destination,
@@ -578,29 +633,56 @@ function FallbackCorridorMap({
     }
   }, [origin?.lat, origin?.lng, destination?.lat, destination?.lng, fallbackKm, fallbackMins]);
 
-  // Pan-India geographic projection bounds (covers Kashmir to Kanyakumari, Gujarat to Northeast)
-  const minLat = 7;
-  const maxLat = 36;
-  const minLng = 68;
-  const maxLng = 97.5;
+  const isRouteZoomMode = Boolean(origin && destination && overviewPins.length === 0);
+
+  let minLat = 6.5;
+  let maxLat = 36.5;
+  let minLng = 67.5;
+  let maxLng = 97.5;
+
+  if (isRouteZoomMode && origin && destination) {
+    const pts = [origin, destination, ...stops];
+    const lats = pts.map((p) => p.lat);
+    const lngs = pts.map((p) => p.lng);
+    const rawMinLat = Math.min(...lats);
+    const rawMaxLat = Math.max(...lats);
+    const rawMinLng = Math.min(...lngs);
+    const rawMaxLng = Math.max(...lngs);
+    const latSpan = Math.max(1.8, (rawMaxLat - rawMinLat) * 1.9);
+    const lngSpan = Math.max(2.4, (rawMaxLng - rawMinLng) * 1.9);
+    const midLat = (rawMinLat + rawMaxLat) / 2;
+    const midLng = (rawMinLng + rawMaxLng) / 2;
+    minLat = midLat - latSpan / 2;
+    maxLat = midLat + latSpan / 2;
+    minLng = midLng - lngSpan / 2;
+    maxLng = midLng + lngSpan / 2;
+  }
+
   const project = (lat: number, lng: number) => {
     const x = ((lng - minLng) / (maxLng - minLng)) * 100;
     const y = (1 - (lat - minLat) / (maxLat - minLat)) * 100;
     return {
-      x: Math.max(8, Math.min(92, x)),
-      y: Math.max(12, Math.min(88, y)),
+      x: Math.max(10, Math.min(90, x)),
+      y: Math.max(14, Math.min(86, y)),
     };
   };
+
+  const indiaSvgPoints = INDIA_OUTLINE_COORDS.map(([lat, lng]) => {
+    const x = ((lng - 67.5) / (97.5 - 67.5)) * 100;
+    const y = (1 - (lat - 6.5) / (36.5 - 6.5)) * 100;
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  }).join(' ');
 
   const pOrig = origin ? project(origin.lat, origin.lng) : project(17.385, 78.4867);
   const pDest = destination ? project(destination.lat, destination.lng) : project(12.9716, 77.5946);
   const hrs = Math.floor(fallbackMins / 60);
   const mins = fallbackMins % 60;
   const googleNavUrl = origin && destination ? buildGoogleMapsNavUrl(origin, destination, stops) : null;
+  const showRefHubs = !isRouteZoomMode && overviewPins.length === 0;
 
   return (
     <div
-      className={`relative w-full ${heightClass} rounded-2xl border border-slate-200 bg-[#EEF3F8] overflow-hidden flex flex-col justify-between`}
+      className={`relative w-full ${heightClass} rounded-2xl border border-slate-200 bg-[#E6EEF6] overflow-hidden flex flex-col justify-between`}
     >
       <div className="flex items-center justify-between px-4 py-2.5 bg-white/95 border-b border-slate-200 z-10 text-xs gap-2">
         <div className="flex items-center gap-2 font-semibold text-[#14213D] min-w-0">
@@ -626,26 +708,38 @@ function FallbackCorridorMap({
         className="absolute inset-0 w-full h-full pointer-events-none"
       >
         <defs>
-          <pattern id="rm-grid" width="10" height="10" patternUnits="userSpaceOnUse">
-            <path d="M 10 0 L 0 0 0 10" fill="none" stroke="#CBD5E1" strokeWidth="0.25" />
+          <pattern id="rm-grid" width="12.5" height="12.5" patternUnits="userSpaceOnUse">
+            <path d="M 12.5 0 L 0 0 0 12.5" fill="none" stroke="#CBD5E1" strokeOpacity="0.45" strokeWidth="0.22" />
           </pattern>
         </defs>
         <rect width="100" height="100" fill="url(#rm-grid)" />
 
+        {!isRouteZoomMode && (
+          <polygon
+            points={indiaSvgPoints}
+            fill="#F8FAFC"
+            fillOpacity="0.92"
+            stroke="#94A3B8"
+            strokeOpacity="0.65"
+            strokeWidth="0.45"
+            strokeLinejoin="round"
+          />
+        )}
+
         {origin && destination && (
           <>
             <path
-              d={`M ${pOrig.x} ${pOrig.y} Q ${(pOrig.x + pDest.x) / 2 + 4} ${(pOrig.y + pDest.y) / 2 - 4} ${pDest.x} ${pDest.y}`}
+              d={`M ${pOrig.x} ${pOrig.y} Q ${(pOrig.x + pDest.x) / 2 + 5} ${(pOrig.y + pDest.y) / 2 - 5} ${pDest.x} ${pDest.y}`}
               fill="none"
               stroke="#94A3B8"
               strokeWidth="0.9"
               strokeDasharray="1.8 1.4"
             />
             <path
-              d={`M ${pOrig.x} ${pOrig.y} Q ${(pOrig.x + pDest.x) / 2 - 3} ${(pOrig.y + pDest.y) / 2 + 2} ${pDest.x} ${pDest.y}`}
+              d={`M ${pOrig.x} ${pOrig.y} Q ${(pOrig.x + pDest.x) / 2 - 4} ${(pOrig.y + pDest.y) / 2 + 3} ${pDest.x} ${pDest.y}`}
               fill="none"
               stroke="#20A66A"
-              strokeWidth="1.5"
+              strokeWidth="1.6"
               strokeLinecap="round"
             />
           </>
@@ -653,6 +747,24 @@ function FallbackCorridorMap({
       </svg>
 
       <div className="relative flex-1 w-full">
+        {showRefHubs &&
+          FALLBACK_REFERENCE_HUBS.map((hub) => {
+            if (origin && hub.name.toLowerCase() === origin.label.toLowerCase()) return null;
+            const p = project(hub.lat, hub.lng);
+            return (
+              <div
+                key={hub.name}
+                style={{ left: `${p.x}%`, top: `${p.y}%` }}
+                className="absolute -translate-x-1/2 -translate-y-1/2 flex flex-col items-center opacity-75 pointer-events-none"
+              >
+                <span className="w-2 h-2 rounded-full bg-slate-500 border border-white shadow-sm" />
+                <span className="text-[9px] font-medium text-slate-600 mt-0.5 whitespace-nowrap">
+                  {hub.name}
+                </span>
+              </div>
+            );
+          })}
+
         {overviewPins.map((pin) => {
           const p = project(pin.lat, pin.lng);
           const isActive = activePinId === pin.id;
@@ -701,9 +813,9 @@ function FallbackCorridorMap({
         {origin && (
           <div
             style={{ left: `${pOrig.x}%`, top: `${pOrig.y}%` }}
-            className="absolute -translate-x-1/2 -translate-y-1/2 flex flex-col items-center"
+            className="absolute -translate-x-1/2 -translate-y-1/2 flex flex-col items-center z-20"
           >
-            <span className="px-2 py-0.5 rounded bg-[#14213D] text-white text-[11px] font-semibold shadow whitespace-nowrap mb-1">
+            <span className="px-2 py-0.5 rounded bg-[#20A66A] text-white text-[11px] font-semibold shadow whitespace-nowrap mb-1">
               From: {origin.label}
             </span>
             <span className="w-3.5 h-3.5 rounded-full bg-[#20A66A] border-2 border-white shadow" />
@@ -716,7 +828,7 @@ function FallbackCorridorMap({
             <div
               key={`${st.label}-${idx}`}
               style={{ left: `${p.x}%`, top: `${p.y}%` }}
-              className="absolute -translate-x-1/2 -translate-y-1/2 flex flex-col items-center"
+              className="absolute -translate-x-1/2 -translate-y-1/2 flex flex-col items-center z-15"
             >
               <span className="px-1.5 py-0.5 rounded bg-white border border-slate-300 text-[#172033] text-[10px] font-medium shadow-sm whitespace-nowrap mb-0.5">
                 {st.label}
@@ -729,7 +841,7 @@ function FallbackCorridorMap({
         {destination && (
           <div
             style={{ left: `${pDest.x}%`, top: `${pDest.y}%` }}
-            className="absolute -translate-x-1/2 -translate-y-1/2 flex flex-col items-center"
+            className="absolute -translate-x-1/2 -translate-y-1/2 flex flex-col items-center z-20"
           >
             <span className="px-2 py-0.5 rounded bg-[#14213D] text-white text-[11px] font-semibold shadow whitespace-nowrap mb-1">
               To: {destination.label}
@@ -1005,8 +1117,8 @@ function LiveGoogleMapView(props: MapsViewProps) {
 }
 
 export function MapsView(props: MapsViewProps) {
-  const apiKey = import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined;
-  if (!apiKey || props.quotaExceeded) {
+  const { apiKey, quotaExceeded: runtimeQuotaExceeded } = useMapsRuntime();
+  if (!apiKey || props.quotaExceeded || runtimeQuotaExceeded) {
     return <FallbackCorridorMap {...props} />;
   }
   return <LiveGoogleMapView {...props} />;
