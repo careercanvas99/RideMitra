@@ -1065,8 +1065,8 @@ export async function createExpressApp(options?: {
       const paySettings = await getOrInitPlatformPaymentSettings();
       const cfMeta = await getCashfreePublicMeta();
       const runtimeMapsKey = (
-        process.env.VITE_GOOGLE_MAPS_API_KEY ||
-        process.env.GOOGLE_MAPS_API_KEY ||
+        process.env.VITE_GOOGLE_MAPS_API_KEY |AIzaSyBY0d47YIx6xzRrSB3w2qC1CaxEDJRM4W8|
+        process.env.GOOGLE_MAPS_API_KEY |AIzaSyBY0d47YIx6xzRrSB3w2qC1CaxEDJRM4W8|
         ''
       ).trim();
       res.json({
