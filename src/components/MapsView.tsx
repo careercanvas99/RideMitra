@@ -371,7 +371,7 @@ function GoogleRouteLayer({ origin, destination, stops = [], onRouteCalculated }
         }
         lastFetchedKeyRef.current = requestKey;
         const msg = err instanceof Error ? err.message : String(err);
-        if (msg.includes('RESOURCE_EXHAUSTED') || msg.includes('OVER_QUERY_LIMIT') || msg.includes('429')) {
+        if (msg.includes('RESOURCE_EXHAUSTED') || msg.includes('OVER_QUERY_LIMIT') || /\b429\b/.test(msg)) {
           window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
         }
       });

@@ -552,18 +552,18 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
         onMetricsChange={setHeroRouteMetrics}
       />
 
-      {/* Background Google Maps route kilometer calculator for Active Trips & Live Rides */}
-      {activeBookings.map((trip) => (
+      {/* Background Google Maps route kilometer calculator for the selected trip (avoids N parallel quota calls) */}
+      {selectedTrip && effectiveSectionMode !== 'route' && (
         <BackgroundRouteDistance
-          key={trip.id}
-          origin={{ lat: trip.originLat, lng: trip.originLng, label: trip.originCity }}
-          destination={{ lat: trip.destinationLat, lng: trip.destinationLng, label: trip.destinationCity }}
-          stops={trip.stops}
+          key={selectedTrip.id}
+          origin={{ lat: selectedTrip.originLat, lng: selectedTrip.originLng, label: selectedTrip.originCity }}
+          destination={{ lat: selectedTrip.destinationLat, lng: selectedTrip.destinationLng, label: selectedTrip.destinationCity }}
+          stops={selectedTrip.stops}
           mapsEnabled={mapsEnabled}
           onMetricsChange={(metrics) => {
             if (!metrics) return;
             setTripRouteMetricsMap((prev) => {
-              const existing = prev[trip.id];
+              const existing = prev[selectedTrip.id];
               if (
                 existing &&
                 existing.distanceKm === metrics.distanceKm &&
@@ -572,11 +572,11 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
               ) {
                 return prev;
               }
-              return { ...prev, [trip.id]: metrics };
+              return { ...prev, [selectedTrip.id]: metrics };
             });
           }}
         />
-      ))}
+      )}
 
       {/* Hero Section */}
       <section className="bg-[#14213D] text-white">

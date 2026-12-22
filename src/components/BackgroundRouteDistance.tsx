@@ -58,7 +58,55 @@ type ComputeRoutesResult = {
   }>;
 };
 
+const ROUTE_CACHE_STORAGE_KEY = 'ridemitra_gmp_route_cache_v1';
+const ROUTE_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24h (well within 30-day Maps ToS caching limit)
+const MAX_CACHE_ENTRIES = 120;
+
+interface CachedRouteEntry extends RouteMetrics {
+  ts: number;
+}
+
 const googleRouteCache = new Map<string, RouteMetrics>();
+const globalInFlightRoutes = new Map<string, Promise<ComputeRoutesResult>>();
+let cacheHydrated = false;
+
+function hydrateRouteCache() {
+  if (cacheHydrated || typeof window === 'undefined') return;
+  cacheHydrated = true;
+  try {
+    const raw = window.localStorage.getItem(ROUTE_CACHE_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as Record<string, CachedRouteEntry>;
+    const now = Date.now();
+    for (const [k, v] of Object.entries(parsed)) {
+      if (v && typeof v.distanceKm === 'number' && v.distanceKm > 0 && now - (v.ts || 0) < ROUTE_CACHE_TTL_MS) {
+        googleRouteCache.set(k, {
+          distanceKm: v.distanceKm,
+          durationMinutes: v.durationMinutes,
+          source: 'google_maps',
+        });
+      }
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+}
+
+function persistRouteCache(key: string, metrics: RouteMetrics) {
+  googleRouteCache.set(key, metrics);
+  if (typeof window === 'undefined') return;
+  try {
+    const raw = window.localStorage.getItem(ROUTE_CACHE_STORAGE_KEY);
+    const parsed: Record<string, CachedRouteEntry> = raw ? JSON.parse(raw) : {};
+    parsed[key] = { ...metrics, ts: Date.now() };
+    const entries = Object.entries(parsed)
+      .sort((a, b) => (b[1].ts || 0) - (a[1].ts || 0))
+      .slice(0, MAX_CACHE_ENTRIES);
+    window.localStorage.setItem(ROUTE_CACHE_STORAGE_KEY, JSON.stringify(Object.fromEntries(entries)));
+  } catch {
+    // Ignore storage write errors (e.g. private browsing / storage full)
+  }
+}
 
 function buildRouteKey(
   originLat: number,
@@ -67,7 +115,7 @@ function buildRouteKey(
   destLng: number,
   stopsKey: string
 ): string {
-  return `${originLat.toFixed(5)},${originLng.toFixed(5)}->${stopsKey}->${destLat.toFixed(5)},${destLng.toFixed(5)}`;
+  return `${originLat.toFixed(4)},${originLng.toFixed(4)}->${stopsKey}->${destLat.toFixed(4)},${destLng.toFixed(4)}`;
 }
 
 function BackgroundGoogleRoutesBridge({
@@ -94,12 +142,9 @@ function BackgroundGoogleRoutesBridge({
   } | null;
 
   const lastFetchedKeyRef = useRef<string | null>(null);
-  const inFlightRef = useRef<{
-    key: string;
-    promise: Promise<ComputeRoutesResult>;
-  } | null>(null);
 
   useEffect(() => {
+    hydrateRouteCache();
     const requestKey = buildRouteKey(originLat, originLng, destLat, destLng, stopsKey);
     const cached = googleRouteCache.get(requestKey);
     if (cached) {
@@ -112,11 +157,9 @@ function BackgroundGoogleRoutesBridge({
     if (lastFetchedKeyRef.current === requestKey) return;
 
     let cancelled = false;
-    let activePromise: Promise<ComputeRoutesResult>;
+    let activePromise = globalInFlightRoutes.get(requestKey);
 
-    if (inFlightRef.current?.key === requestKey) {
-      activePromise = inFlightRef.current.promise;
-    } else {
+    if (!activePromise) {
       const intermediates = (stopsRef.current || []).map((s) => ({
         location: { lat: s.lat, lng: s.lng },
       }));
@@ -127,16 +170,15 @@ function BackgroundGoogleRoutesBridge({
         travelMode: 'DRIVING',
         fields: ['distanceMeters', 'durationMillis'],
       };
-      activePromise = routesLib.Route.computeRoutes(request);
-      inFlightRef.current = { key: requestKey, promise: activePromise };
+      activePromise = routesLib.Route.computeRoutes(request).finally(() => {
+        globalInFlightRoutes.delete(requestKey);
+      });
+      globalInFlightRoutes.set(requestKey, activePromise);
     }
 
     activePromise
       .then((res) => {
         if (cancelled) return;
-        if (inFlightRef.current?.key === requestKey) {
-          inFlightRef.current = null;
-        }
         const primary = res?.routes?.[0];
         if (!primary || !(primary.distanceMeters && primary.distanceMeters > 0)) return;
         lastFetchedKeyRef.current = requestKey;
@@ -147,19 +189,16 @@ function BackgroundGoogleRoutesBridge({
           durationMinutes,
           source: 'google_maps',
         };
-        googleRouteCache.set(requestKey, resolved);
+        persistRouteCache(requestKey, resolved);
         onMetricsRef.current(resolved);
       })
       .catch((err: unknown) => {
         if (cancelled) return;
-        if (inFlightRef.current?.key === requestKey) {
-          inFlightRef.current = null;
-        }
         const msg = err instanceof Error ? err.message : String(err);
         if (
           msg.includes('RESOURCE_EXHAUSTED') ||
           msg.includes('OVER_QUERY_LIMIT') ||
-          msg.includes('429')
+          /\b429\b/.test(msg)
         ) {
           lastFetchedKeyRef.current = requestKey;
           window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));

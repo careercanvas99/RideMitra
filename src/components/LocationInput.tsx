@@ -138,7 +138,7 @@ function PlacesSuggestionBridge({
         if (
           msg.includes('RESOURCE_EXHAUSTED') ||
           msg.includes('OVER_QUERY_LIMIT') ||
-          msg.includes('429')
+          /\b429\b/.test(msg)
         ) {
           window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
         }
