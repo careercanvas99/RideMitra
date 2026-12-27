@@ -39,15 +39,63 @@ export default defineConfig(({ mode }) => {
     ''
   ).trim();
 
+  const publicAdSensePublisherId = (
+    env.VITE_ADSENSE_PUBLISHER_ID ||
+    env.ADSENSE_PUBLISHER_ID ||
+    process.env.VITE_ADSENSE_PUBLISHER_ID ||
+    process.env.ADSENSE_PUBLISHER_ID ||
+    ''
+  ).trim();
+  const hasValidAdSenseId = /^ca-pub-\d{10,20}$/.test(publicAdSensePublisherId);
+
+  const adSenseSlotHome = (env.VITE_ADSENSE_SLOT_HOME || process.env.VITE_ADSENSE_SLOT_HOME || '').trim();
+  const adSenseSlotSearch = (env.VITE_ADSENSE_SLOT_SEARCH || process.env.VITE_ADSENSE_SLOT_SEARCH || '').trim();
+  const adSenseSlotInfo = (env.VITE_ADSENSE_SLOT_INFO || process.env.VITE_ADSENSE_SLOT_INFO || '').trim();
+  const adSenseSlotFooter = (env.VITE_ADSENSE_SLOT_FOOTER || process.env.VITE_ADSENSE_SLOT_FOOTER || '').trim();
+
   return {
     define: {
       'import.meta.env.VITE_SUPABASE_URL': JSON.stringify(publicSupabaseUrl),
       'import.meta.env.VITE_SUPABASE_ANON_KEY': JSON.stringify(publicSupabaseAnonKey),
       'import.meta.env.VITE_GOOGLE_MAPS_API_KEY': JSON.stringify(publicGoogleMapsKey),
+      'import.meta.env.VITE_ADSENSE_PUBLISHER_ID': JSON.stringify(
+        hasValidAdSenseId ? publicAdSensePublisherId : ''
+      ),
+      'import.meta.env.VITE_ADSENSE_SLOT_HOME': JSON.stringify(adSenseSlotHome),
+      'import.meta.env.VITE_ADSENSE_SLOT_SEARCH': JSON.stringify(adSenseSlotSearch),
+      'import.meta.env.VITE_ADSENSE_SLOT_INFO': JSON.stringify(adSenseSlotInfo),
+      'import.meta.env.VITE_ADSENSE_SLOT_FOOTER': JSON.stringify(adSenseSlotFooter),
     },
     plugins: [
       react(),
       tailwindcss(),
+      // Inject official Google AdSense verification meta + async script into HTML <head>
+      // only when a valid Publisher ID is configured and not already hardcoded in index.html.
+      {
+        name: 'inject-google-adsense-head',
+        transformIndexHtml(html) {
+          if (!hasValidAdSenseId) return html;
+          const uncommentedHtml = html.replace(/<!--[\s\S]*?-->/g, '');
+          const tags: string[] = [];
+          const hasMeta = /<meta\s+[^>]*name=["']google-adsense-account["']/i.test(uncommentedHtml);
+          const hasScript =
+            /<script\s+[^>]*src=["']https:\/\/pagead2\.googlesyndication\.com\/pagead\/js\/adsbygoogle\.js/i.test(
+              uncommentedHtml
+            );
+          if (!hasMeta) {
+            tags.push(
+              `    <meta name="google-adsense-account" content="${publicAdSensePublisherId}" />`
+            );
+          }
+          if (!hasScript) {
+            tags.push(
+              `    <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=${publicAdSensePublisherId}" crossorigin="anonymous"></script>`
+            );
+          }
+          if (tags.length === 0) return html;
+          return html.replace('</head>', `${tags.join('\n')}\n  </head>`);
+        },
+      },
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.

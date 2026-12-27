@@ -6,10 +6,12 @@ import {
   formatDurationCompact,
   RouteMetrics,
 } from '../components/BackgroundRouteDistance';
+import { AdSenseUnit } from '../components/AdSenseUnit';
 import { LocationInput } from '../components/LocationInput';
 import { MapsView, OverviewCityPin, OverviewPinRole } from '../components/MapsView';
 import { BookingModal } from '../components/BookingModal';
 import { RideDetailsModal } from '../components/RideDetailsModal';
+import { ADSENSE_SLOTS } from '../lib/adsense';
 import { formatINR } from '../lib/commission';
 import { findCityCoordinates, INDIAN_CITIES, matchCityCoordinates } from '../lib/indianCities';
 import { RideListing, AppPage } from '../types/ridemitra';
@@ -612,13 +614,13 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
             </div>
           ) : (
             <div className="space-y-3">
-              {rides.map((ride) => {
+              {rides.map((ride, idx) => {
                 const dep = new Date(ride.departureTime);
                 const arr = new Date(ride.estimatedArrivalTime);
                 const isSelected = selectedRide?.id === ride.id;
                 return (
+                  <React.Fragment key={ride.id}>
                   <div
-                    key={ride.id}
                     onClick={() => {
                       setSelectedRide(ride);
                       setMapFocus('ride');
@@ -761,8 +763,23 @@ export function FindRidePage({ initialParams, mapsEnabled, quotaExceeded, onNavi
                       </div>
                     </div>
                   </div>
+                  {rides.length >= 3 && idx === 1 && (
+                    <AdSenseUnit
+                      page="find"
+                      slotId={ADSENSE_SLOTS.findResults}
+                      format="auto"
+                    />
+                  )}
+                  </React.Fragment>
                 );
               })}
+              {rides.length > 0 && rides.length < 3 && (
+                <AdSenseUnit
+                  page="find"
+                  slotId={ADSENSE_SLOTS.findResults}
+                  format="auto"
+                />
+              )}
             </div>
           )}
         </div>

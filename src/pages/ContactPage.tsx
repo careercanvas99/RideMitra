@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
 import { CheckCircle2, Mail, MapPin, Shield } from 'lucide-react';
+import { AdSenseUnit } from '../components/AdSenseUnit';
 import { useAuth } from '../context/AuthContext';
+import { ADSENSE_SLOTS } from '../lib/adsense';
 import { AppPage } from '../types/ridemitra';
 
 export function ContactPage(_props: { onNavigate?: (p: AppPage) => void }) {
@@ -199,6 +201,8 @@ export function ContactPage(_props: { onNavigate?: (p: AppPage) => void }) {
           )}
         </form>
       </div>
+
+      <AdSenseUnit page="contact" slotId={ADSENSE_SLOTS.infoPage} format="auto" />
     </div>
   );
 }

@@ -30,9 +30,12 @@ export function TermsPage(_props: { onNavigate?: (p: AppPage) => void }) {
           </a>
           .
         </p>
+        <p>
+          RideMitra may display third-party advertisements (such as Google AdSense) strictly on eligible public informational pages to support free platform access. Advertised products and external links belong to independent third parties, and RideMitra is not responsible for their content, offers, or privacy practices. Users are never required or encouraged to click advertisements to access any RideMitra feature.
+        </p>
         <div className="pt-2 flex items-center gap-2 text-xs text-slate-500">
           <Shield className="w-4 h-4 text-[#20A66A]" />
-          <span>Last updated November 2026 · RideMitra India</span>
+          <span>Last updated December 2026 · RideMitra India</span>
         </div>
       </div>
     </div>

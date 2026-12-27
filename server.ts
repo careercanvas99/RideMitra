@@ -1065,8 +1065,8 @@ export async function createExpressApp(options?: {
       const paySettings = await getOrInitPlatformPaymentSettings();
       const cfMeta = await getCashfreePublicMeta();
       const runtimeMapsKey = (
-        process.env.VITE_GOOGLE_MAPS_API_KEY |AIzaSyBY0d47YIx6xzRrSB3w2qC1CaxEDJRM4W8|
-        process.env.GOOGLE_MAPS_API_KEY |AIzaSyBY0d47YIx6xzRrSB3w2qC1CaxEDJRM4W8|
+        process.env.VITE_GOOGLE_MAPS_API_KEY ||
+        process.env.GOOGLE_MAPS_API_KEY ||
         ''
       ).trim();
       res.json({
@@ -12164,9 +12164,43 @@ export async function createExpressApp(options?: {
     return `${proto}://${host}`;
   };
 
+  app.get('/ads.txt', (_req, res) => {
+    const rawPubId = (
+      process.env.ADSENSE_PUBLISHER_ID ||
+      process.env.VITE_ADSENSE_PUBLISHER_ID ||
+      ''
+    ).trim();
+    const match = rawPubId.match(/^(?:ca-)?(pub-\d{10,20})$/);
+    if (match?.[1]) {
+      res
+        .type('text/plain')
+        .set('Cache-Control', 'public, max-age=3600')
+        .send(`google.com, ${match[1]}, DIRECT, f08c47fec0942fa0\n`);
+      return;
+    }
+
+    const publicAdsTxt = path.resolve(__dirname, 'public', 'ads.txt');
+    const distAdsTxt = path.resolve(__dirname, 'dist', 'ads.txt');
+    const candidate = fs.existsSync(distAdsTxt) ? distAdsTxt : publicAdsTxt;
+    if (fs.existsSync(candidate)) {
+      res
+        .type('text/plain')
+        .set('Cache-Control', 'public, max-age=300')
+        .send(fs.readFileSync(candidate, 'utf8'));
+      return;
+    }
+
+    res
+      .type('text/plain')
+      .send('# google.com, pub-XXXXXXXXXXXXXXXX, DIRECT, f08c47fec0942fa0\n');
+  });
+
   app.get('/robots.txt', (req, res) => {
     const baseUrl = resolveSeoBaseUrl(req);
     const lines = [
+      'User-agent: Mediapartners-Google',
+      'Allow: /',
+      '',
       'User-agent: *',
       'Allow: /',
       'Disallow: /api/',
@@ -12391,10 +12425,46 @@ export async function createExpressApp(options?: {
           /<meta\s+name="twitter:description"[\s\S]*?\/>/,
           `<meta name="twitter:description" content="${safeDesc}" />`
         );
-        html = html.replace(
-          '</head>',
-          `  <link rel="canonical" href="${safeCanonical}" />\n  </head>`
-        );
+        if (/<link\s+[^>]*rel="canonical"[^>]*\/?>/i.test(html)) {
+          html = html.replace(
+            /<link\s+[^>]*rel="canonical"[^>]*\/?>/i,
+            `<link rel="canonical" href="${safeCanonical}" />`
+          );
+        } else {
+          html = html.replace(
+            '</head>',
+            `  <link rel="canonical" href="${safeCanonical}" />\n  </head>`
+          );
+        }
+
+        const runtimePubId = (
+          process.env.ADSENSE_PUBLISHER_ID ||
+          process.env.VITE_ADSENSE_PUBLISHER_ID ||
+          ''
+        ).trim();
+        if (/^ca-pub-\d{10,20}$/.test(runtimePubId)) {
+          const uncommented = html.replace(/<!--[\s\S]*?-->/g, '');
+          const injectTags: string[] = [];
+          if (!/<meta\s+[^>]*name=["']google-adsense-account["']/i.test(uncommented)) {
+            injectTags.push(
+              `  <meta name="google-adsense-account" content="${escapeHtmlAttr(runtimePubId)}" />`
+            );
+          }
+          if (
+            !/<script\s+[^>]*src=["']https:\/\/pagead2\.googlesyndication\.com\/pagead\/js\/adsbygoogle\.js/i.test(
+              uncommented
+            )
+          ) {
+            injectTags.push(
+              `  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=${escapeHtmlAttr(
+                runtimePubId
+              )}" crossorigin="anonymous"></script>`
+            );
+          }
+          if (injectTags.length > 0) {
+            html = html.replace('</head>', `${injectTags.join('\n')}\n  </head>`);
+          }
+        }
         res.type('text/html').send(html);
       });
     }

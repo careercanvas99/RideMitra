@@ -6,9 +6,11 @@ import {
   formatDurationCompact,
   RouteMetrics,
 } from '../components/BackgroundRouteDistance';
+import { AdSenseUnit } from '../components/AdSenseUnit';
 import { LocationInput } from '../components/LocationInput';
 import { MapsView, OverviewCityPin, OverviewPinRole } from '../components/MapsView';
 import { useAuth } from '../context/AuthContext';
+import { ADSENSE_SLOTS } from '../lib/adsense';
 import { findCityCoordinates, haversineDistanceKm, INDIAN_CITIES, matchCityCoordinates } from '../lib/indianCities';
 import { AppPage, RideListing } from '../types/ridemitra';
 
@@ -1074,6 +1076,11 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
             </a>
           </div>
         </div>
+      </section>
+
+      {/* Responsive Display Ad Placement (renders only when AdSense is configured) */}
+      <section className="max-w-7xl mx-auto px-4 sm:px-6 empty:hidden">
+        <AdSenseUnit page="home" slotId={ADSENSE_SLOTS.homeContent} format="horizontal" />
       </section>
 
       {/* Carpooling FAQ (Aligned with FAQPage Schema.org) */}

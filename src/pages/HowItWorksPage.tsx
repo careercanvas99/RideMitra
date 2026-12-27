@@ -1,4 +1,6 @@
+import { AdSenseUnit } from '../components/AdSenseUnit';
 import { useAuth } from '../context/AuthContext';
+import { ADSENSE_SLOTS } from '../lib/adsense';
 import { AppPage } from '../types/ridemitra';
 
 export function HowItWorksPage(_props: { onNavigate?: (p: AppPage) => void }) {
@@ -78,6 +80,8 @@ export function HowItWorksPage(_props: { onNavigate?: (p: AppPage) => void }) {
           </div>
         </div>
       </section>
+
+      <AdSenseUnit page="how-it-works" slotId={ADSENSE_SLOTS.infoPage} format="auto" />
     </div>
   );
 }

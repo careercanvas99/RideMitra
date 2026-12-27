@@ -1,4 +1,6 @@
 import { ShieldCheck } from 'lucide-react';
+import { AdSenseUnit } from '../components/AdSenseUnit';
+import { ADSENSE_SLOTS } from '../lib/adsense';
 import { AppPage } from '../types/ridemitra';
 
 export function SafetyPage(_props: { onNavigate?: (p: AppPage) => void }) {
@@ -36,6 +38,8 @@ export function SafetyPage(_props: { onNavigate?: (p: AppPage) => void }) {
           </div>
         ))}
       </div>
+
+      <AdSenseUnit page="safety" slotId={ADSENSE_SLOTS.infoPage} format="auto" />
     </div>
   );
 }

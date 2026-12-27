@@ -3,7 +3,9 @@ import { APIProvider } from '@vis.gl/react-google-maps';
 import { CheckCircle2, Info, ShieldAlert, X } from 'lucide-react';
 import { AuthProvider, extractErrorMessage, useAuth } from './context/AuthContext';
 import { MapsRuntimeProvider, useMapsRuntime } from './context/MapsContext';
+import { AdSenseUnit } from './components/AdSenseUnit';
 import { Navbar } from './components/Navbar';
+import { ADSENSE_SLOTS } from './lib/adsense';
 import { HomePage } from './pages/HomePage';
 import { FindRidePage } from './pages/FindRidePage';
 import { OfferRidePage } from './pages/OfferRidePage';
@@ -758,6 +760,14 @@ function AppShell({
               </li>
             </ul>
           </div>
+        </div>
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 pb-4 empty:hidden">
+          <AdSenseUnit
+            page={currentPage}
+            slotId={ADSENSE_SLOTS.footer}
+            format="horizontal"
+            variant="dark"
+          />
         </div>
         <div className="max-w-7xl mx-auto px-4 sm:px-6 pt-4 border-t border-slate-800/80 flex flex-col sm:flex-row justify-between items-center gap-2 text-[11px] text-slate-400">
           <span>© {new Date().getFullYear()} RideMitra (ridemitra.live) · All prices in INR (₹).</span>
