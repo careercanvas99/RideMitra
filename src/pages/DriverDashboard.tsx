@@ -39,7 +39,6 @@ import {
   formatINR,
 } from '../lib/commission';
 import { findCityCoordinates, haversineDistanceKm } from '../lib/indianCities';
-import { supabase } from '../lib/supabaseClient';
 import {
   AppPage,
   DriverAccountStatus,
@@ -456,86 +455,21 @@ export function DriverDashboard({
     loadDashboard();
   }, [loadDashboard]);
 
-  // Live Supabase Realtime listener for passenger post-trip payments & notifications
+  // Periodic refresh for driver post-trip payments & notifications
   useEffect(() => {
-    const client = supabase;
     const uid = authUser?.id || profile?.uid;
-    if (!client || !uid) return;
-
-    const channel = client
-      .channel(`driver-ride-payments-${uid}`)
-      .on(
-        'postgres_changes',
-        {
-          event: '*',
-          schema: 'public',
-          table: 'ride_payments',
-          filter: `driver_id=eq.${uid}`,
-        },
-        (payload) => {
-          const nextRow = payload.new as
-            | {
-                payment_status?: string;
-                amount?: string | number;
-                gateway_transaction_id?: string | null;
-                gateway_payment_id?: string | null;
-                paid_at?: string | null;
-                booking_id?: string;
-              }
-            | undefined;
-          const prevRow = payload.old as { payment_status?: string } | undefined;
-          if (nextRow?.payment_status === 'successful' && prevRow?.payment_status !== 'successful') {
-            showToast(
-              `Payment Received Successfully! ₹${Number(nextRow.amount || 0).toLocaleString('en-IN')} confirmed.`,
-              'success'
-            );
-          }
-          loadDashboard();
-        }
-      )
-      .on(
-        'postgres_changes',
-        {
-          event: 'INSERT',
-          schema: 'public',
-          table: 'ride_payment_notifications',
-          filter: `recipient_id=eq.${uid}`,
-        },
-        (payload) => {
-          const notif = payload.new as
-            | {
-                id?: string;
-                notification_type?: string;
-                notification_title?: string;
-                notification_message?: string;
-                title?: string;
-                message?: string;
-                created_at?: string;
-              }
-            | undefined;
-          const title = notif?.notification_title || notif?.title || 'Payment Received Successfully!';
-          const message = notif?.notification_message || notif?.message;
-          if (message) {
-            setLivePaymentAlert({
-              title,
-              message,
-              paidAt: notif?.created_at,
-              notificationId: notif?.id,
-            });
-            showToast(message, 'success');
-          }
-          loadDashboard();
-        }
-      )
-      .subscribe((status) => {
-        setRealtimeLive(status === 'SUBSCRIBED');
-      });
-
+    if (!uid) return;
+    setRealtimeLive(true);
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void loadDashboard();
+      }
+    }, 25000);
     return () => {
       setRealtimeLive(false);
-      client.removeChannel(channel);
+      window.clearInterval(interval);
     };
-  }, [authUser?.id, loadDashboard, profile?.uid, showToast]);
+  }, [authUser?.id, loadDashboard, profile?.uid]);
 
   // Broadcast live GPS telemetry when driver enables Live GPS Broadcast on an active ride
   useEffect(() => {

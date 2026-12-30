@@ -811,14 +811,12 @@ export function TeamRolesPanel() {
                   </button>
                 </div>
                 <p className="text-[11px] text-slate-500 mt-1">
-                  {systemStatus.supabaseAdminConfigured
-                    ? 'Existing users keep their password. New staff accounts are created in Supabase Auth.'
-                    : 'Enter an already-registered Supabase user email to assign this team role.'}
+                  Existing users keep their password. New staff accounts are securely hashed and created in the RideMitra database.
                 </p>
               </div>
             ) : (
               <div className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2 text-[11px] text-slate-600">
-                Staff passwords are managed securely by each user via Supabase Auth &amp; password reset.
+                Staff passwords are managed securely via hashed credentials &amp; password reset.
               </div>
             )}
 

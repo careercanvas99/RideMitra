@@ -31,7 +31,6 @@ import {
 import { formatINR } from '../lib/commission';
 import { haversineDistanceKm, matchCityCoordinates } from '../lib/indianCities';
 import { downloadRidePaymentReceipt } from '../lib/receipt';
-import { supabase } from '../lib/supabaseClient';
 import {
   AppPage,
   CashfreeDetails,
@@ -249,66 +248,17 @@ export function PassengerDashboard({
     loadData();
   }, [loadData]);
 
-  // Real-time Supabase subscription for passenger ride payments & payment notifications
+  // Periodic refresh for passenger ride payments & payment notifications
   useEffect(() => {
-    const client = supabase;
     const uid = authUser?.id || profile?.uid;
-    if (!client || !uid) return;
-
-    const channel = client
-      .channel(`passenger-ride-payments-${uid}`)
-      .on(
-        'postgres_changes',
-        {
-          event: '*',
-          schema: 'public',
-          table: 'ride_payments',
-          filter: `passenger_id=eq.${uid}`,
-        },
-        (payload) => {
-          const nextRow = payload.new as { payment_status?: string; amount?: string | number } | undefined;
-          const prevRow = payload.old as { payment_status?: string } | undefined;
-          if (nextRow?.payment_status === 'successful' && prevRow?.payment_status !== 'successful') {
-            showToast(
-              `Payment confirmed! ₹${Number(nextRow.amount || 0).toLocaleString('en-IN')} verified via ${gwName}.`,
-              'success'
-            );
-          } else if (payload.eventType === 'INSERT' && nextRow?.payment_status === 'pending') {
-            showToast(`Trip completed! You can now pay your fare securely via ${gwName}.`, 'info');
-          }
-          loadData();
-        }
-      )
-      .on(
-        'postgres_changes',
-        {
-          event: 'INSERT',
-          schema: 'public',
-          table: 'ride_payment_notifications',
-          filter: `recipient_id=eq.${uid}`,
-        },
-        (payload) => {
-          const notif = payload.new as
-            | {
-                notification_title?: string;
-                notification_message?: string;
-                title?: string;
-                message?: string;
-              }
-            | undefined;
-          const msg = notif?.notification_message || notif?.message;
-          if (msg) {
-            showToast(msg, 'success');
-          }
-          loadData();
-        }
-      )
-      .subscribe();
-
-    return () => {
-      client.removeChannel(channel);
-    };
-  }, [authUser?.id, gwName, loadData, profile?.uid, showToast]);
+    if (!uid) return;
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void loadData();
+      }
+    }, 25000);
+    return () => window.clearInterval(interval);
+  }, [authUser?.id, loadData, profile?.uid]);
 
   useEffect(() => {
     if (profile) {

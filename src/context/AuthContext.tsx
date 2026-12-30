@@ -1,22 +1,25 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
-import type { Session, User as SupabaseAuthUser } from '@supabase/supabase-js';
 import {
   DriverProfile,
   NotificationItem,
   UserProfile,
   Vehicle,
 } from '../types/ridemitra';
-import {
-  getRememberMePreference,
-  isSupabaseConfigured,
-  setRememberMePreference,
-  supabase,
-} from '../lib/supabaseClient';
 
 export interface ToastItem {
   id: string;
   type: 'success' | 'error' | 'info';
   message: string;
+}
+
+export interface AuthUserSummary {
+  id: string;
+  email: string;
+  created_at: string;
+}
+
+export interface AuthSessionSummary {
+  user: AuthUserSummary;
 }
 
 export interface AuthActionResult {
@@ -31,8 +34,9 @@ export interface AuthActionResult {
 }
 
 export interface SystemStatus {
-  supabaseConfigured: boolean;
-  supabaseAdminConfigured: boolean;
+  authConfigured: boolean;
+  authMode: string;
+  databaseConnected: boolean;
   mailConfigured: boolean;
   mailProvider: string;
   cashfreeConfigured: boolean;
@@ -104,8 +108,8 @@ export function validatePasswordStrengthClient(password: string): { ok: boolean;
 }
 
 interface AuthContextValue {
-  session: Session | null;
-  authUser: SupabaseAuthUser | null;
+  session: AuthSessionSummary | null;
+  authUser: AuthUserSummary | null;
   profile: UserProfile | null;
   roles: string[];
   adminUser: AdminUserSessionInfo | null;
@@ -115,7 +119,6 @@ interface AuthContextValue {
   loading: boolean;
   recoveryMode: boolean;
   clearRecoveryMode: () => void;
-  supabaseConfigured: boolean;
   systemStatus: SystemStatus;
   refreshSystemStatus: () => Promise<void>;
 
@@ -134,10 +137,12 @@ interface AuthContextValue {
   }) => Promise<AuthActionResult>;
   forgotPassword: (email: string) => Promise<AuthActionResult>;
   resetPassword: (input: {
+    token?: string;
     newPassword: string;
     confirmPassword: string;
   }) => Promise<AuthActionResult>;
   changePassword: (input: {
+    currentPassword?: string;
     newPassword: string;
     confirmPassword: string;
   }) => Promise<AuthActionResult>;
@@ -155,7 +160,7 @@ interface AuthContextValue {
   }) => Promise<{ ok: boolean; error?: string; profile?: UserProfile }>;
   logout: () => Promise<void>;
   logoutAll: () => Promise<void>;
-  refreshProfile: (explicitToken?: string) => Promise<{
+  refreshProfile: () => Promise<{
     profile: UserProfile | null;
     adminUser: AdminUserSessionInfo | null;
     roles: string[];
@@ -172,33 +177,9 @@ interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
-function mapSupabaseAuthError(err: { message?: string; status?: number } | null): string {
-  const msg = (err?.message || '').toLowerCase();
-  if (!msg) return 'Authentication failed. Please try again.';
-  if (msg.includes('invalid login credentials') || msg.includes('invalid_credentials')) {
-    return 'Invalid email address or password.';
-  }
-  if (msg.includes('email not confirmed')) {
-    return 'Unable to sign in right now. Please try again.';
-  }
-  if (msg.includes('user already registered') || msg.includes('already been registered')) {
-    return 'An account with this email address is already registered.';
-  }
-  if (msg.includes('password should be at least')) {
-    return 'Password does not meet security requirements (minimum 8 characters).';
-  }
-  if (msg.includes('rate limit') || msg.includes('too many requests')) {
-    return 'Too many authentication attempts. Please wait a moment and try again.';
-  }
-  if (msg.includes('user is banned') || msg.includes('banned')) {
-    return 'Your account has been suspended or deactivated. Please contact support.';
-  }
-  return err?.message || 'Authentication failed. Please try again.';
-}
-
 export function AuthProvider({ children }: { children: React.ReactNode }) {
-  const [session, setSession] = useState<Session | null>(null);
-  const [authUser, setAuthUser] = useState<SupabaseAuthUser | null>(null);
+  const [session, setSession] = useState<AuthSessionSummary | null>(null);
+  const [authUser, setAuthUser] = useState<AuthUserSummary | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [roles, setRoles] = useState<string[]>([]);
   const [adminUser, setAdminUser] = useState<AdminUserSessionInfo | null>(null);
@@ -208,25 +189,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState(true);
   const [recoveryMode, setRecoveryMode] = useState<boolean>(() => {
     const search = new URLSearchParams(window.location.search);
-    const hash = new URLSearchParams(window.location.hash.replace(/^#/, ''));
-    return (
-      search.get('page') === 'reset-password' ||
-      search.get('type') === 'recovery' ||
-      hash.get('type') === 'recovery'
-    );
+    return search.get('page') === 'reset-password' || Boolean(search.get('token'));
   });
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const [systemStatus, setSystemStatus] = useState<SystemStatus>({
-    supabaseConfigured: isSupabaseConfigured,
-    supabaseAdminConfigured: false,
+    authConfigured: true,
+    authMode: 'sql_custom',
+    databaseConnected: true,
     mailConfigured: false,
-    mailProvider: 'supabase',
+    mailProvider: 'smtp',
     cashfreeConfigured: false,
     paymentGatewayName: 'Online Payment',
   });
 
-  const sessionRef = useRef<Session | null>(null);
+  // In-memory opaque session token (HTTP-only cookie handles persistence across reloads).
+  const accessTokenRef = useRef<string>('');
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -245,7 +223,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
 
   const clearAuthState = useCallback(() => {
-    sessionRef.current = null;
+    accessTokenRef.current = '';
     setSession(null);
     setAuthUser(null);
     setProfile(null);
@@ -257,24 +235,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const authFetch = useCallback(async (url: string, init: RequestInit = {}) => {
-    let token = sessionRef.current?.access_token || '';
-    if (!token && supabase) {
-      const { data } = await supabase.auth.getSession();
-      token = data.session?.access_token || '';
-      if (data.session) {
-        sessionRef.current = data.session;
-      }
-    }
-
     const headers = new Headers(init.headers || {});
-    if (token) {
-      headers.set('Authorization', `Bearer ${token}`);
+    if (accessTokenRef.current) {
+      headers.set('Authorization', `Bearer ${accessTokenRef.current}`);
     }
     headers.set('X-Requested-With', 'XMLHttpRequest');
     if (init.body && !headers.has('Content-Type')) {
       headers.set('Content-Type', 'application/json');
     }
-    return fetch(url, { ...init, headers });
+    return fetch(url, { ...init, headers, credentials: 'same-origin' });
   }, []);
 
   const refreshSystemStatus = useCallback(async () => {
@@ -283,10 +252,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (res.ok) {
         const d = await res.json();
         setSystemStatus({
-          supabaseConfigured: Boolean(d.supabaseConfigured) && isSupabaseConfigured,
-          supabaseAdminConfigured: Boolean(d.supabaseAdminConfigured),
+          authConfigured: true,
+          authMode: String(d.authMode || 'sql_custom'),
+          databaseConnected: Boolean(d.databaseConnected),
           mailConfigured: Boolean(d.mailConfigured),
-          mailProvider: String(d.mailProvider || 'supabase'),
+          mailProvider: String(d.mailProvider || 'smtp'),
           cashfreeConfigured: Boolean(d.cashfreeConfigured),
           paymentGatewayName: String(d.paymentGatewayName || 'Online Payment'),
         });
@@ -296,125 +266,97 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  const refreshProfile = useCallback(
-    async (explicitToken?: string) => {
-      const activeToken = explicitToken || sessionRef.current?.access_token || '';
-      if (!activeToken) {
-        setProfile(null);
-        setRoles([]);
-        setAdminUser(null);
-        setDriverProfile(null);
-        setVehicles([]);
-        setNotifications([]);
-        return { profile: null, adminUser: null, roles: [] as string[] };
+  const applyAuthenticatedPayload = useCallback(
+    (data: {
+      token?: string;
+      user?: AuthUserSummary | null;
+      profile?: UserProfile | null;
+      roles?: string[];
+      adminUser?: AdminUserSessionInfo | null;
+      driverProfile?: DriverProfile | null;
+      vehicles?: Vehicle[];
+      notifications?: NotificationItem[];
+    }) => {
+      if (data.token) {
+        accessTokenRef.current = data.token;
       }
+      const nextProfile = data.profile || null;
+      const nextUser: AuthUserSummary | null =
+        data.user ||
+        (nextProfile
+          ? {
+              id: nextProfile.id,
+              email: nextProfile.email,
+              created_at: nextProfile.createdAt || new Date().toISOString(),
+            }
+          : null);
+      const nextRoles = Array.isArray(data.roles)
+        ? data.roles.filter((r): r is string => typeof r === 'string')
+        : ['passenger'];
+      const nextAdmin = data.adminUser || null;
 
-      try {
-        const headers: Record<string, string> = {
-          Authorization: `Bearer ${activeToken}`,
-          'X-Requested-With': 'XMLHttpRequest',
-        };
-        const res = await fetch('/api/auth/me', { headers, cache: 'no-store' });
-        if (res.ok) {
-          const data = await res.json();
-          const nextProfile = (data?.profile as UserProfile) || null;
-          const nextAdmin = (data?.adminUser as AdminUserSessionInfo) || null;
-          const nextRoles = Array.isArray(data?.roles)
-            ? data.roles.filter((r: unknown): r is string => typeof r === 'string')
-            : ['passenger'];
-          setProfile(nextProfile);
-          setRoles(nextRoles);
-          setAdminUser(nextAdmin);
-          setDriverProfile(data?.driverProfile || null);
-          setVehicles(Array.isArray(data?.vehicles) ? data.vehicles : []);
-          setNotifications(Array.isArray(data?.notifications) ? data.notifications : []);
-          return { profile: nextProfile, adminUser: nextAdmin, roles: nextRoles };
-        }
+      setAuthUser(nextUser);
+      setSession(nextUser ? { user: nextUser } : null);
+      setProfile(nextProfile);
+      setRoles(nextRoles);
+      setAdminUser(nextAdmin);
+      if (data.driverProfile !== undefined) setDriverProfile(data.driverProfile || null);
+      if (Array.isArray(data.vehicles)) setVehicles(data.vehicles);
+      if (Array.isArray(data.notifications)) setNotifications(data.notifications);
 
-        if (res.status === 401 || res.status === 403) {
-          const errBody = await res.json().catch(() => ({}));
-          if (supabase) {
-            await supabase.auth.signOut().catch(() => {});
-          }
-          clearAuthState();
-          return {
-            profile: null,
-            adminUser: null,
-            roles: [] as string[],
-            errorStatus: res.status,
-            errorMessage: extractErrorMessage(errBody.error, 'Session invalid or account suspended.'),
-          };
-        }
-      } catch {
-        // Transient error
-      }
-      return { profile: null, adminUser: null, roles: [] as string[] };
+      return { profile: nextProfile, adminUser: nextAdmin, roles: nextRoles };
     },
-    [clearAuthState]
+    []
   );
+
+  const refreshProfile = useCallback(async () => {
+    try {
+      const headers: Record<string, string> = {
+        'X-Requested-With': 'XMLHttpRequest',
+      };
+      if (accessTokenRef.current) {
+        headers.Authorization = `Bearer ${accessTokenRef.current}`;
+      }
+      const res = await fetch('/api/auth/me', {
+        headers,
+        cache: 'no-store',
+        credentials: 'same-origin',
+      });
+      if (res.ok) {
+        const data = await res.json();
+        return applyAuthenticatedPayload(data);
+      }
+      if (res.status === 401 || res.status === 403) {
+        const errBody = await res.json().catch(() => ({}));
+        clearAuthState();
+        return {
+          profile: null,
+          adminUser: null,
+          roles: [] as string[],
+          errorStatus: res.status,
+          errorMessage: extractErrorMessage(errBody.error, 'Session invalid or account suspended.'),
+        };
+      }
+    } catch {
+      // Transient error
+    }
+    return { profile: null, adminUser: null, roles: [] as string[] };
+  }, [applyAuthenticatedPayload, clearAuthState]);
 
   useEffect(() => {
     let active = true;
-    refreshSystemStatus();
-
-    if (!supabase) {
-      setLoading(false);
-      return;
-    }
-    const client = supabase;
-
-    const initSession = async () => {
+    const init = async () => {
       try {
-        const params = new URLSearchParams(window.location.search);
-        const code = params.get('code');
-        const typeParam = params.get('type');
-        const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
-        if (typeParam === 'recovery' || hashParams.get('type') === 'recovery') {
-          if (active) setRecoveryMode(true);
-        }
-        if (code) {
-          await client.auth.exchangeCodeForSession(code).catch(() => {});
-        }
-
-        const { data } = await client.auth.getSession();
-        if (!active) return;
-        const sess = data.session || null;
-        sessionRef.current = sess;
-        setSession(sess);
-        setAuthUser(sess?.user || null);
-        if (sess?.access_token) {
-          await refreshProfile(sess.access_token);
-        }
+        await Promise.all([refreshSystemStatus(), refreshProfile()]);
       } finally {
         if (active) setLoading(false);
       }
     };
-
-    initSession();
-
-    const { data: sub } = client.auth.onAuthStateChange(async (event, nextSession) => {
-      if (!active) return;
-      sessionRef.current = nextSession;
-      setSession(nextSession);
-      setAuthUser(nextSession?.user || null);
-
-      if (event === 'PASSWORD_RECOVERY') {
-        setRecoveryMode(true);
-      }
-      if (event === 'SIGNED_OUT' || !nextSession) {
-        clearAuthState();
-        return;
-      }
-      if (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED') {
-        await refreshProfile(nextSession.access_token);
-      }
-    });
-
+    void init();
     return () => {
       active = false;
-      sub.subscription.unsubscribe();
     };
-  }, [clearAuthState, refreshProfile, refreshSystemStatus]);
+  }, [refreshProfile, refreshSystemStatus]);
 
   const loginWithPassword = useCallback(
     async (input: {
@@ -429,94 +371,32 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (!input.password) {
         return { ok: false, error: 'Please enter your password.' };
       }
-      if (!supabase) {
-        return {
-          ok: false,
-          error: 'Supabase authentication is not configured yet. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.',
-        };
-      }
 
       try {
-        setRememberMePreference(Boolean(input.rememberMe));
-        let { data, error } = await supabase.auth.signInWithPassword({
-          email: cleanEmail,
-          password: input.password,
-        });
-
-        // Automatically activate unconfirmed accounts once password is verified on the server
-        if (error && (error.message || '').toLowerCase().includes('email not confirmed')) {
-          const activateRes = await fetch('/api/auth/activate-unconfirmed', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ email: cleanEmail, password: input.password }),
-          }).catch(() => null);
-
-          if (activateRes?.ok) {
-            const retried = await supabase.auth.signInWithPassword({
-              email: cleanEmail,
-              password: input.password,
-            });
-            data = retried.data;
-            error = retried.error;
-          } else if (activateRes && activateRes.status === 401) {
-            return { ok: false, error: 'Invalid email address or password.' };
-          } else if (activateRes && activateRes.status === 403) {
-            const bodyErr = await activateRes.json().catch(() => ({}));
-            return {
-              ok: false,
-              error: extractErrorMessage(
-                bodyErr.error,
-                'Your account has been suspended or deactivated. Please contact support.'
-              ),
-            };
-          }
-        }
-
-        if (error || !data.session || !data.user) {
-          return {
-            ok: false,
-            error: mapSupabaseAuthError(error),
-          };
-        }
-
-        sessionRef.current = data.session;
-        setSession(data.session);
-        setAuthUser(data.user);
-
-        // Sync login timestamp & verify account status server-side
-        const syncRes = await fetch('/api/auth/sync-profile', {
+        const res = await fetch('/api/auth/login', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            Authorization: `Bearer ${data.session.access_token}`,
+            'X-Requested-With': 'XMLHttpRequest',
           },
-          body: JSON.stringify({ recordLogin: true }),
+          credentials: 'same-origin',
+          body: JSON.stringify({
+            email: cleanEmail,
+            password: input.password,
+            rememberMe: Boolean(input.rememberMe),
+          }),
         });
-
-        if (!syncRes.ok) {
-          const syncErr = await syncRes.json().catch(() => ({}));
-          if (syncRes.status === 403) {
-            await supabase.auth.signOut().catch(() => {});
-            clearAuthState();
-            return {
-              ok: false,
-              status: 403,
-              error: extractErrorMessage(
-                syncErr.error,
-                'Your account has been suspended or deactivated. Please contact support.'
-              ),
-            };
-          }
-        }
-
-        const loaded = await refreshProfile(data.session.access_token);
-        if (loaded.errorStatus === 403) {
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
           return {
             ok: false,
-            status: 403,
-            error: loaded.errorMessage || 'Your account has been suspended.',
+            status: res.status,
+            error: extractErrorMessage(data.error, 'Invalid email address or password.'),
           };
         }
+
+        const loaded = applyAuthenticatedPayload(data);
+        await refreshProfile();
 
         if (loaded.adminUser) {
           showToast('Signed in to Administrator Console.', 'success');
@@ -526,10 +406,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         showToast('Signed in successfully.', 'success');
         return { ok: true, redirectTo: isDriverUser ? 'driver' : 'passenger' };
       } catch {
-        return { ok: false, error: 'Unable to reach Supabase authentication service.' };
+        return { ok: false, error: 'Unable to reach RideMitra authentication service.' };
       }
     },
-    [clearAuthState, refreshProfile, showToast]
+    [applyAuthenticatedPayload, refreshProfile, showToast]
   );
 
   const registerAccount = useCallback(
@@ -556,20 +436,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (input.password !== input.confirmPassword) {
         return { ok: false, error: 'Password and Confirm Password must match.' };
       }
-      if (!supabase) {
-        return {
-          ok: false,
-          error: 'Supabase authentication is not configured yet. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.',
-        };
-      }
 
       try {
-        setRememberMePreference(getRememberMePreference());
-
-        // Prefer immediate server-confirmed registration so passengers are active right away
-        const regRes = await fetch('/api/auth/register', {
+        const res = await fetch('/api/auth/register', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          credentials: 'same-origin',
           body: JSON.stringify({
             fullName: cleanName,
             email: cleanEmail,
@@ -577,126 +452,32 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             confirmPassword: input.confirmPassword,
             phone: input.phone?.trim() || undefined,
             city: input.city?.trim() || undefined,
+            rememberMe: true,
           }),
-        }).catch(() => null);
-
-        if (regRes && (regRes.ok || regRes.status === 400 || regRes.status === 409)) {
-          const regJson = await regRes.json().catch(() => ({}));
-          if (!regRes.ok) {
-            return {
-              ok: false,
-              error: extractErrorMessage(regJson.error, 'Registration failed. Please check your details and try again.'),
-            };
-          }
-
-          const { data: loginData, error: loginErr } = await supabase.auth.signInWithPassword({
-            email: cleanEmail,
-            password: input.password,
-          });
-          if (loginErr || !loginData.session || !loginData.user) {
-            return {
-              ok: false,
-              error: mapSupabaseAuthError(loginErr),
-            };
-          }
-
-          sessionRef.current = loginData.session;
-          setSession(loginData.session);
-          setAuthUser(loginData.user);
-          const loaded = await refreshProfile(loginData.session.access_token);
-          showToast('Account created and activated! Welcome to your Passenger Dashboard.', 'success');
-          return {
-            ok: true,
-            email: cleanEmail,
-            requiresEmailVerification: false,
-            redirectTo: loaded.adminUser ? 'admin' : 'passenger',
-          };
-        }
-
-        // Fallback if server admin key is absent
-        const redirectUrl = `${window.location.origin}/?page=login`;
-        const { data, error } = await supabase.auth.signUp({
-          email: cleanEmail,
-          password: input.password,
-          options: {
-            emailRedirectTo: redirectUrl,
-            data: {
-              full_name: cleanName,
-              ...(input.phone?.trim() ? { phone: input.phone.trim() } : {}),
-              ...(input.city?.trim() ? { city: input.city.trim() } : {}),
-            },
-          },
         });
-
-        if (error) {
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
           return {
             ok: false,
-            error: mapSupabaseAuthError(error),
+            status: res.status,
+            error: extractErrorMessage(data.error, 'Registration failed. Please check your details and try again.'),
           };
         }
 
-        if (data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
-          return {
-            ok: false,
-            error: 'An account with this email address is already registered. Please sign in instead.',
-          };
-        }
-
-        let activeSession = data.session;
-        let activeUser = data.user;
-        if (!activeSession) {
-          await fetch('/api/auth/activate-unconfirmed', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ email: cleanEmail, password: input.password }),
-          }).catch(() => {});
-          const retried = await supabase.auth.signInWithPassword({
-            email: cleanEmail,
-            password: input.password,
-          });
-          activeSession = retried.data.session;
-          activeUser = retried.data.user;
-        }
-
-        if (activeSession) {
-          sessionRef.current = activeSession;
-          setSession(activeSession);
-          setAuthUser(activeUser);
-          await fetch('/api/auth/sync-profile', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${activeSession.access_token}`,
-            },
-            body: JSON.stringify({
-              fullName: cleanName,
-              phone: input.phone?.trim() || undefined,
-              city: input.city?.trim() || undefined,
-              recordLogin: true,
-            }),
-          }).catch(() => {});
-          const loaded = await refreshProfile(activeSession.access_token);
-          showToast('Account created and activated! Welcome to your Passenger Dashboard.', 'success');
-          return {
-            ok: true,
-            email: cleanEmail,
-            requiresEmailVerification: false,
-            redirectTo: loaded.adminUser ? 'admin' : 'passenger',
-          };
-        }
-
-        showToast('Account created! You can now sign in.', 'success');
+        const loaded = applyAuthenticatedPayload(data);
+        await refreshProfile();
+        showToast('Account created and activated! Welcome to your Passenger Dashboard.', 'success');
         return {
           ok: true,
           email: cleanEmail,
           requiresEmailVerification: false,
-          redirectTo: 'login',
+          redirectTo: loaded.adminUser ? 'admin' : 'passenger',
         };
       } catch {
         return { ok: false, error: 'Network error during registration.' };
       }
     },
-    [refreshProfile, showToast]
+    [applyAuthenticatedPayload, refreshProfile, showToast]
   );
 
   const forgotPassword = useCallback(async (email: string): Promise<AuthActionResult> => {
@@ -704,23 +485,28 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (!isValidEmailFormat(cleanEmail)) {
       return { ok: false, error: 'Please enter a valid registered email address.' };
     }
-    if (!supabase) {
-      return {
-        ok: false,
-        error: 'Supabase authentication is not configured yet. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.',
-      };
-    }
 
     try {
-      const { error } = await supabase.auth.resetPasswordForEmail(cleanEmail, {
-        redirectTo: `${window.location.origin}/?page=reset-password`,
+      const res = await fetch('/api/auth/forgot-password', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: JSON.stringify({ email: cleanEmail }),
       });
-      if (error) {
-        return { ok: false, error: mapSupabaseAuthError(error) };
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return {
+          ok: false,
+          error: extractErrorMessage(data.error, 'Unable to send password reset email.'),
+        };
       }
       return {
         ok: true,
-        message: `If an account exists for ${cleanEmail}, a secure password reset link has been sent to your email.`,
+        message:
+          data.message ||
+          `If an account exists for ${cleanEmail}, a secure password reset link has been sent to your email.`,
       };
     } catch {
       return { ok: false, error: 'Network error sending password reset request.' };
@@ -728,7 +514,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const resetPassword = useCallback(
-    async (input: { newPassword: string; confirmPassword: string }): Promise<AuthActionResult> => {
+    async (input: {
+      token?: string;
+      newPassword: string;
+      confirmPassword: string;
+    }): Promise<AuthActionResult> => {
       const check = validatePasswordStrengthClient(input.newPassword);
       if (!check.ok) {
         return { ok: false, error: check.error || 'Weak password.' };
@@ -736,17 +526,35 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (input.newPassword !== input.confirmPassword) {
         return { ok: false, error: 'New Password and Confirm New Password do not match.' };
       }
-      if (!supabase) {
-        return { ok: false, error: 'Supabase authentication is not configured.' };
+
+      const urlToken =
+        input.token || new URLSearchParams(window.location.search).get('token') || '';
+      if (!urlToken) {
+        return { ok: false, error: 'Your password reset link is missing or has expired.' };
       }
 
       try {
-        const { error } = await supabase.auth.updateUser({ password: input.newPassword });
-        if (error) {
-          return { ok: false, error: mapSupabaseAuthError(error) };
+        const res = await fetch('/api/auth/reset-password', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          credentials: 'same-origin',
+          body: JSON.stringify({
+            token: urlToken,
+            newPassword: input.newPassword,
+            confirmPassword: input.confirmPassword,
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          return {
+            ok: false,
+            error: extractErrorMessage(data.error, 'Unable to reset password.'),
+          };
         }
         setRecoveryMode(false);
-        await supabase.auth.signOut().catch(() => {});
         clearAuthState();
         showToast('Password reset successful. Please sign in with your new password.', 'success');
         return {
@@ -761,7 +569,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
 
   const changePassword = useCallback(
-    async (input: { newPassword: string; confirmPassword: string }): Promise<AuthActionResult> => {
+    async (input: {
+      currentPassword?: string;
+      newPassword: string;
+      confirmPassword: string;
+    }): Promise<AuthActionResult> => {
       const check = validatePasswordStrengthClient(input.newPassword);
       if (!check.ok) {
         return { ok: false, error: check.error || 'Weak password.' };
@@ -769,14 +581,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (input.newPassword !== input.confirmPassword) {
         return { ok: false, error: 'New Password and Confirm New Password do not match.' };
       }
-      if (!supabase) {
-        return { ok: false, error: 'Supabase authentication is not configured.' };
-      }
 
       try {
-        const { error } = await supabase.auth.updateUser({ password: input.newPassword });
-        if (error) {
-          return { ok: false, error: mapSupabaseAuthError(error) };
+        const res = await authFetch('/api/auth/change-password', {
+          method: 'POST',
+          body: JSON.stringify({
+            currentPassword: input.currentPassword || undefined,
+            newPassword: input.newPassword,
+            confirmPassword: input.confirmPassword,
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          return {
+            ok: false,
+            error: extractErrorMessage(data.error, 'Unable to update password.'),
+          };
         }
         showToast('Password updated successfully.', 'success');
         return { ok: true, message: 'Password updated successfully.' };
@@ -784,7 +604,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         return { ok: false, error: 'Network error updating password.' };
       }
     },
-    [showToast]
+    [authFetch, showToast]
   );
 
   const updateUserProfile = useCallback(
@@ -826,16 +646,25 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const logout = useCallback(async () => {
     try {
-      if (supabase) {
-        await supabase.auth.signOut();
-      }
+      await authFetch('/api/auth/logout', { method: 'POST' });
     } catch {
       // Ignore network errors during sign-out
     }
     setRecoveryMode(false);
     clearAuthState();
     showToast('Signed out cleanly.', 'info');
-  }, [clearAuthState, showToast]);
+  }, [authFetch, clearAuthState, showToast]);
+
+  const logoutAll = useCallback(async () => {
+    try {
+      await authFetch('/api/auth/logout-all', { method: 'POST' });
+    } catch {
+      // Ignore network errors during sign-out
+    }
+    setRecoveryMode(false);
+    clearAuthState();
+    showToast('Signed out from all devices.', 'info');
+  }, [authFetch, clearAuthState, showToast]);
 
   return (
     <AuthContext.Provider
@@ -851,7 +680,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         loading,
         recoveryMode,
         clearRecoveryMode: () => setRecoveryMode(false),
-        supabaseConfigured: isSupabaseConfigured,
         systemStatus,
         refreshSystemStatus,
         loginWithPassword,
@@ -861,7 +689,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         changePassword,
         updateUserProfile,
         logout,
-        logoutAll: logout,
+        logoutAll,
         refreshProfile,
         authFetch,
         adminFetch: authFetch,

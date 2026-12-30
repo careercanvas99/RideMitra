@@ -13,7 +13,11 @@ export function ResetPasswordPage({ onNavigate }: { onNavigate: (page: AppPage) 
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [done, setDone] = useState(false);
 
-  const hasValidRecoverySession = Boolean(session || recoveryMode);
+  const resetToken =
+    typeof window !== 'undefined'
+      ? new URLSearchParams(window.location.search).get('token') || ''
+      : '';
+  const hasValidRecoverySession = Boolean(resetToken || session || recoveryMode);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -29,7 +33,11 @@ export function ResetPasswordPage({ onNavigate }: { onNavigate: (page: AppPage) 
     }
 
     setSubmitting(true);
-    const res = await resetPassword({ newPassword, confirmPassword });
+    const res = await resetPassword({
+      token: resetToken || undefined,
+      newPassword,
+      confirmPassword,
+    });
     setSubmitting(false);
     if (!res.ok) {
       setErrorMsg(res.error || 'Unable to reset password.');

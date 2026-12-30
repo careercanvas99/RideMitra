@@ -8,7 +8,7 @@ import {
 import { AppPage } from '../types/ridemitra';
 
 export function RegisterPage({ onNavigate }: { onNavigate: (page: AppPage) => void }) {
-  const { authUser, profile, adminUser, registerAccount, supabaseConfigured } = useAuth();
+  const { authUser, profile, adminUser, registerAccount } = useAuth();
 
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
@@ -94,13 +94,6 @@ export function RegisterPage({ onNavigate }: { onNavigate: (page: AppPage) => vo
             Sign up with any valid email address for instant access.
           </p>
         </div>
-
-        {!supabaseConfigured && (
-          <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-950">
-            Supabase environment variables (<code className="font-mono">VITE_SUPABASE_URL</code>,{' '}
-            <code className="font-mono">VITE_SUPABASE_ANON_KEY</code>) are required for registration.
-          </div>
-        )}
 
         {errorMsg && (
           <div

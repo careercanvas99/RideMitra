@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS `profiles` (
   `id` CHAR(36) NOT NULL,
   `uid` VARCHAR(191) NOT NULL,
   `email` VARCHAR(191) NOT NULL,
+  `password_hash` TEXT NULL,
   `full_name` VARCHAR(255) NOT NULL,
   `role` VARCHAR(64) NOT NULL DEFAULT 'user',
   `team_role_id` CHAR(36) NULL,
@@ -63,6 +64,39 @@ CREATE TABLE IF NOT EXISTS `profiles` (
   KEY `profiles_status_idx` (`account_status`),
   CONSTRAINT `profiles_team_role_fk`
     FOREIGN KEY (`team_role_id`) REFERENCES `team_roles` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `user_sessions` (
+  `id` CHAR(36) NOT NULL,
+  `profile_id` CHAR(36) NOT NULL,
+  `token_hash` VARCHAR(128) NOT NULL,
+  `remember_me` TINYINT(1) NOT NULL DEFAULT 0,
+  `ip_address` VARCHAR(120) NOT NULL DEFAULT '',
+  `user_agent` VARCHAR(400) NOT NULL DEFAULT '',
+  `expires_at` DATETIME(3) NOT NULL,
+  `revoked_at` DATETIME(3) NULL,
+  `last_seen_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  `created_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `user_sessions_token_hash_uidx` (`token_hash`),
+  KEY `user_sessions_profile_idx` (`profile_id`),
+  KEY `user_sessions_expires_idx` (`expires_at`),
+  CONSTRAINT `user_sessions_profile_fk`
+    FOREIGN KEY (`profile_id`) REFERENCES `profiles` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `password_resets` (
+  `id` CHAR(36) NOT NULL,
+  `profile_id` CHAR(36) NOT NULL,
+  `token_hash` VARCHAR(128) NOT NULL,
+  `expires_at` DATETIME(3) NOT NULL,
+  `used_at` DATETIME(3) NULL,
+  `created_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `password_resets_token_hash_uidx` (`token_hash`),
+  KEY `password_resets_profile_idx` (`profile_id`),
+  CONSTRAINT `password_resets_profile_fk`
+    FOREIGN KEY (`profile_id`) REFERENCES `profiles` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ----------------------------------------------------------------------------

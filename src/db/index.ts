@@ -12,7 +12,6 @@ function pickPostgresConnectionUrl(): string {
     { name: 'POSTGRES_PRISMA_URL', value: process.env.POSTGRES_PRISMA_URL },
     { name: 'DATABASE_URL', value: process.env.DATABASE_URL },
     { name: 'POSTGRES_URL_NON_POOLING', value: process.env.POSTGRES_URL_NON_POOLING },
-    { name: 'SUPABASE_DB_URL', value: process.env.SUPABASE_DB_URL },
   ];
   for (const candidate of candidates) {
     const trimmed = (candidate.value || '').trim();
@@ -56,17 +55,20 @@ function buildPoolConfig(): ConstructorParameters<typeof Pool>[0] {
     };
   }
 
-  const rawHost = process.env.SQL_HOST || process.env.PGHOST;
+  const rawHost = process.env.DB_HOST || process.env.SQL_HOST || process.env.PGHOST;
+  const rawPort = process.env.DB_PORT || process.env.PGPORT;
+  const port = rawPort ? Number(rawPort) : undefined;
   const isCloudSqlSocket = Boolean(rawHost && rawHost.startsWith('/'));
+  const sslEnabled =
+    !isCloudSqlSocket &&
+    (process.env.DB_SSL === 'true' || process.env.SQL_SSL === 'true');
   return {
     host: rawHost,
-    user: process.env.SQL_USER || process.env.PGUSER,
-    password: process.env.SQL_PASSWORD || process.env.PGPASSWORD,
-    database: process.env.SQL_DB_NAME || process.env.PGDATABASE,
-    ssl:
-      !isCloudSqlSocket && process.env.SQL_SSL === 'true'
-        ? { rejectUnauthorized: false }
-        : undefined,
+    port: Number.isFinite(port) ? port : undefined,
+    user: process.env.DB_USER || process.env.SQL_USER || process.env.PGUSER,
+    password: process.env.DB_PASSWORD || process.env.SQL_PASSWORD || process.env.PGPASSWORD,
+    database: process.env.DB_NAME || process.env.SQL_DB_NAME || process.env.PGDATABASE,
+    ssl: sslEnabled ? { rejectUnauthorized: false } : undefined,
     max: process.env.VERCEL ? 3 : 10,
     connectionTimeoutMillis: 15000,
     idleTimeoutMillis: 30000,

@@ -61,13 +61,24 @@ import {
   requireAuth,
   requireRole,
   runDbWithTransientRetry,
+  sanitizePublicProfile,
 } from './src/middleware/auth.ts';
 import type { AdminUserRecord, AuthRequest, AuthUserContext } from './src/middleware/auth.ts';
 import {
-  isSupabaseAdminConfigured,
-  isSupabaseServerAuthConfigured,
-  supabaseAdmin,
-} from './src/lib/supabaseAdmin.ts';
+  clearSessionCookie,
+  consumePasswordResetToken,
+  createPasswordResetToken,
+  createUserSession,
+  ensureCustomAuthSchema,
+  hashPassword,
+  PASSWORD_RESET_TTL_MINUTES,
+  revokeAllUserSessions,
+  revokeSessionToken,
+  setSessionCookie,
+  validatePasswordStrength,
+  verifyAndUpgradeLegacyPassword,
+  verifyPassword,
+} from './src/lib/customAuth.ts';
 import {
   calculateTripCommission,
   DEFAULT_PLATFORM_COMMISSION_RULE,
@@ -83,6 +94,8 @@ import {
   buildBroadcastAnnouncementEmailContent,
   buildDriverBookingAlertEmailContent,
   buildOfferRideDriverEmailContent,
+  buildPasswordChangedEmailContent,
+  buildPasswordResetEmailContent,
   buildRiderTripDetailsEmailContent,
   buildSupportTicketAlertEmail,
   buildSupportTicketConfirmationEmail,
@@ -1033,13 +1046,33 @@ export async function createExpressApp(options?: {
     })
   );
 
-  // Ensure platform settings & default commission rules are initialized lazily on API traffic
-  app.use('/api', async (_req, _res, next) => {
+  // Ensure platform settings, default commission rules, and custom auth tables exist lazily on API traffic
+  app.use('/api', async (req, _res, next) => {
+    if (req.path === '/health' || req.path === '/health/database') {
+      return next();
+    }
     try {
+      await ensureCustomAuthSchema().catch((err) => {
+        console.error('Custom auth schema init warning:', err instanceof Error ? err.message : err);
+      });
       await ensureSeedData();
       next();
     } catch (err) {
       next(err);
+    }
+  });
+
+  app.get('/api/health/database', async (_req, res) => {
+    try {
+      await db.execute(sql`SELECT 1`);
+      return res.json({ success: true, database: 'connected' });
+    } catch (err) {
+      console.error('Database health check failed:', err);
+      return res.status(503).json({
+        success: false,
+        database: 'disconnected',
+        message: 'Database connection failed',
+      });
     }
   });
 
@@ -1191,7 +1224,7 @@ export async function createExpressApp(options?: {
   });
 
   // =========================================================================
-  // SUPABASE AUTHENTICATION, PROFILE SYNC & TEAM GOVERNANCE APIs
+  // CUSTOM NODE.JS + SQL AUTHENTICATION, SESSION & TEAM GOVERNANCE APIs
   // =========================================================================
 
   function normalizeEmailAddress(raw: string): string | null {
@@ -1230,12 +1263,20 @@ export async function createExpressApp(options?: {
 
   // Public system readiness status (booleans & non-secret labels only)
   app.get('/api/auth/system-status', async (_req, res) => {
+    let databaseConnected = false;
+    try {
+      await db.execute(sql`SELECT 1`);
+      databaseConnected = true;
+    } catch {
+      databaseConnected = false;
+    }
     try {
       const mail = getMailConfigStatus();
       const cfMeta = await getCashfreePublicMeta();
       res.json({
-        supabaseConfigured: isSupabaseServerAuthConfigured,
-        supabaseAdminConfigured: isSupabaseAdminConfigured,
+        authConfigured: true,
+        authMode: 'sql_custom',
+        databaseConnected,
         mailConfigured: mail.configured,
         mailProvider: mail.provider,
         mailDomain: mail.domain,
@@ -1250,9 +1291,10 @@ export async function createExpressApp(options?: {
     }
   });
 
-  // Immediate-activation registration via Supabase Admin (no email confirmation gate)
+  // Register a new RideMitra account directly in SQL with Argon2id password hashing
   app.post('/api/auth/register', rateLimit(20, 60000), async (req, res) => {
     try {
+      await ensureCustomAuthSchema();
       const body = (req.body || {}) as {
         fullName?: string;
         email?: string;
@@ -1260,6 +1302,7 @@ export async function createExpressApp(options?: {
         confirmPassword?: string;
         phone?: string;
         city?: string;
+        rememberMe?: boolean;
       };
       const cleanName = String(body.fullName || '').trim().slice(0, 120);
       const cleanEmail = normalizeEmailAddress(String(body.email || ''));
@@ -1274,18 +1317,12 @@ export async function createExpressApp(options?: {
       if (!cleanEmail) {
         return res.status(400).json({ error: 'Please enter a valid email address.' });
       }
-      if (password.length < 8 || !/[A-Z]/.test(password) || !/[a-z]/.test(password) || !/[0-9]/.test(password)) {
-        return res.status(400).json({
-          error: 'Password must be at least 8 characters and include uppercase, lowercase, and a number.',
-        });
+      const pwdCheck = validatePasswordStrength(password);
+      if (!pwdCheck.ok) {
+        return res.status(400).json({ error: pwdCheck.error || 'Please use a stronger password.' });
       }
       if (password !== confirmPassword) {
         return res.status(400).json({ error: 'Password and Confirm Password must match.' });
-      }
-      if (!supabaseAdmin) {
-        return res.status(503).json({
-          error: 'Server registration service unavailable. Falling back to standard sign up.',
-        });
       }
 
       const [existingProfile] = await db
@@ -1299,78 +1336,26 @@ export async function createExpressApp(options?: {
         });
       }
 
-      const { data: created, error: createErr } = await supabaseAdmin.auth.admin.createUser({
-        email: cleanEmail,
-        password,
-        email_confirm: true,
-        user_metadata: {
-          full_name: cleanName,
-          ...(cleanPhone ? { phone: cleanPhone } : {}),
-          ...(cleanCity ? { city: cleanCity } : {}),
-        },
-      });
-
-      if (createErr || !created?.user) {
-        const msg = String(createErr?.message || '').toLowerCase();
-        if (msg.includes('already') || msg.includes('registered') || msg.includes('exists')) {
-          return res.status(409).json({
-            error: 'An account with this email address is already registered. Please sign in instead.',
-          });
-        }
-        return res.status(400).json({ error: createErr?.message || 'Unable to create account.' });
-      }
-
-      const supaUser = created.user;
+      const newId = crypto.randomUUID();
+      const passwordHash = await hashPassword(password);
       const isOwner = isConfiguredAdminEmail(cleanEmail);
-      let [profileRow] = await db
-        .select()
-        .from(profiles)
-        .where(sql`${profiles.id} = ${supaUser.id}::uuid OR lower(${profiles.email}) = ${cleanEmail}`)
-        .limit(1);
 
-      if (profileRow) {
-        [profileRow] = await db
-          .update(profiles)
-          .set({
-            uid: supaUser.id,
-            email: cleanEmail,
-            fullName: cleanName,
-            role: isOwner ? 'super_admin' : profileRow.role || 'user',
-            emailVerified: true,
-            accountStatus: 'active',
-            ...(cleanPhone ? { phone: cleanPhone } : {}),
-            ...(cleanCity ? { city: cleanCity } : {}),
-            lastLoginAt: new Date(),
-            updatedAt: new Date(),
-          })
-          .where(eq(profiles.id, profileRow.id))
-          .returning();
-      } else {
-        [profileRow] = await db
-          .insert(profiles)
-          .values({
-            id: supaUser.id,
-            uid: supaUser.id,
-            email: cleanEmail,
-            fullName: cleanName,
-            role: isOwner ? 'super_admin' : 'user',
-            accountStatus: 'active',
-            phone: cleanPhone,
-            city: cleanCity,
-            emailVerified: true,
-            lastLoginAt: new Date(),
-          })
-          .onConflictDoUpdate({
-            target: profiles.id,
-            set: {
-              fullName: cleanName,
-              emailVerified: true,
-              accountStatus: 'active',
-              updatedAt: new Date(),
-            },
-          })
-          .returning();
-      }
+      const [profileRow] = await db
+        .insert(profiles)
+        .values({
+          id: newId,
+          uid: newId,
+          email: cleanEmail,
+          passwordHash,
+          fullName: cleanName,
+          role: isOwner ? 'super_admin' : 'user',
+          accountStatus: 'active',
+          phone: cleanPhone,
+          city: cleanCity,
+          emailVerified: true,
+          lastLoginAt: new Date(),
+        })
+        .returning();
 
       await db
         .insert(passengerProfiles)
@@ -1386,11 +1371,48 @@ export async function createExpressApp(options?: {
         .values({ profileId: profileRow.id, role: 'passenger' })
         .onConflictDoNothing();
 
+      if (isOwner) {
+        await db
+          .insert(userRoles)
+          .values({ profileId: profileRow.id, role: 'super_admin' })
+          .onConflictDoNothing();
+      }
+
+      const rememberMe = body.rememberMe !== false;
+      const { token } = await createUserSession(profileRow.id, {
+        rememberMe,
+        ipAddress: req.ip || '',
+        userAgent: String(req.headers['user-agent'] || ''),
+      });
+      setSessionCookie(req, res, token, rememberMe);
+
+      const authCtx = await loadAuthUserByProfileId(profileRow.id);
+      const { resolveProfileAdminRecord } = await import('./src/middleware/auth.ts');
+      const adminUser = await resolveProfileAdminRecord(profileRow);
+
+      await writeAuditLog({
+        actorProfileId: profileRow.id,
+        actorEmail: cleanEmail,
+        actorRole: profileRow.role,
+        action: 'USER_REGISTERED',
+        entityType: 'profiles',
+        entityId: profileRow.id,
+        details: { email: cleanEmail, city: cleanCity },
+        ipAddress: req.ip || '',
+      }).catch(() => {});
+
       res.status(201).json({
         ok: true,
-        userId: profileRow.id,
-        email: cleanEmail,
-        redirectTo: isOwner ? 'admin' : 'passenger',
+        token,
+        user: {
+          id: profileRow.id,
+          email: profileRow.email,
+          created_at: profileRow.createdAt.toISOString(),
+        },
+        profile: sanitizePublicProfile(profileRow),
+        roles: authCtx?.roles || ['passenger'],
+        adminUser: adminUser || null,
+        redirectTo: adminUser ? 'admin' : 'passenger',
       });
     } catch (err) {
       console.error('Register account error:', err);
@@ -1398,79 +1420,310 @@ export async function createExpressApp(options?: {
     }
   });
 
-  // Password-verified auto-activation for existing unconfirmed Supabase accounts so users can sign in directly
-  app.post('/api/auth/activate-unconfirmed', rateLimit(20, 60000), async (req, res) => {
+  // Sign in with email & password verified against Argon2id hash in SQL
+  app.post('/api/auth/login', rateLimit(15, 60000), async (req, res) => {
     try {
-      const body = (req.body || {}) as { email?: string; password?: string };
+      await ensureCustomAuthSchema();
+      const body = (req.body || {}) as {
+        email?: string;
+        password?: string;
+        rememberMe?: boolean;
+      };
       const cleanEmail = normalizeEmailAddress(String(body.email || ''));
       const password = String(body.password || '');
+      const rememberMe = Boolean(body.rememberMe);
+
       if (!cleanEmail || !password) {
-        return res.status(400).json({ error: 'Email and password are required.' });
+        return res.status(400).json({ error: 'Please enter a valid email address and password.' });
       }
 
-      const verifyRes = await db.execute(sql`
-        SELECT
-          id,
-          email,
-          email_confirmed_at,
-          banned_until,
-          (encrypted_password IS NOT NULL AND extensions.crypt(${password}, encrypted_password) = encrypted_password) AS password_valid
-        FROM auth.users
-        WHERE lower(email) = ${cleanEmail}
-        LIMIT 1
-      `);
+      const [profileRow] = await db
+        .select()
+        .from(profiles)
+        .where(sql`lower(${profiles.email}) = ${cleanEmail}`)
+        .limit(1);
 
-      const row = (verifyRes.rows || [])[0] as
-        | {
-            id: string;
-            email: string;
-            email_confirmed_at: string | Date | null;
-            banned_until: string | Date | null;
-            password_valid: boolean;
-          }
-        | undefined;
-
-      if (!row || !row.password_valid) {
+      if (!profileRow) {
         return res.status(401).json({ error: 'Invalid email address or password.' });
       }
 
-      if (row.banned_until && new Date(row.banned_until).getTime() > Date.now()) {
+      if (profileRow.accountStatus === 'suspended' || profileRow.accountStatus === 'deactivated') {
         return res.status(403).json({
-          error: 'Your account has been suspended or deactivated. Please contact support.',
+          error:
+            profileRow.accountStatus === 'suspended'
+              ? 'Your account has been suspended by an administrator.'
+              : 'Your account has been deactivated. Please contact support.',
         });
       }
 
-      if (!row.email_confirmed_at) {
-        if (supabaseAdmin) {
-          const { error: updErr } = await supabaseAdmin.auth.admin.updateUserById(row.id, {
-            email_confirm: true,
-          });
-          if (updErr) {
-            return res.status(500).json({ error: updErr.message || 'Unable to activate account.' });
-          }
-        } else {
-          await db.execute(sql`
-            UPDATE auth.users
-            SET email_confirmed_at = now(), updated_at = now()
-            WHERE id = ${row.id}::uuid AND email_confirmed_at IS NULL
-          `);
-        }
+      let validPassword = false;
+      if (profileRow.passwordHash) {
+        validPassword = await verifyPassword(password, profileRow.passwordHash);
+      } else {
+        // Transparent one-time upgrade for pre-existing accounts stored before custom SQL auth
+        validPassword = await verifyAndUpgradeLegacyPassword(profileRow, password);
       }
 
-      await db
-        .update(profiles)
-        .set({ emailVerified: true, accountStatus: 'active', updatedAt: new Date() })
-        .where(sql`lower(${profiles.email}) = ${cleanEmail}`)
-        .catch(() => {});
+      if (!validPassword) {
+        return res.status(401).json({ error: 'Invalid email address or password.' });
+      }
 
-      res.json({ ok: true, activated: true });
+      const [updatedProfile] = await db
+        .update(profiles)
+        .set({ lastLoginAt: new Date(), updatedAt: new Date() })
+        .where(eq(profiles.id, profileRow.id))
+        .returning();
+      const activeProfile = updatedProfile || profileRow;
+
+      const { token } = await createUserSession(activeProfile.id, {
+        rememberMe,
+        ipAddress: req.ip || '',
+        userAgent: String(req.headers['user-agent'] || ''),
+      });
+      setSessionCookie(req, res, token, rememberMe);
+
+      const authCtx = await loadAuthUserByProfileId(activeProfile.id);
+      const { resolveProfileAdminRecord } = await import('./src/middleware/auth.ts');
+      const adminUser = await resolveProfileAdminRecord(activeProfile);
+
+      await writeAuditLog({
+        actorProfileId: activeProfile.id,
+        actorEmail: activeProfile.email,
+        actorRole: activeProfile.role || 'user',
+        action: adminUser ? 'ADMIN_SIGNED_IN' : 'USER_SIGNED_IN',
+        entityType: 'profiles',
+        entityId: activeProfile.id,
+        details: { email: activeProfile.email, role: activeProfile.role },
+        ipAddress: req.ip || '',
+      }).catch(() => {});
+
+      const rolesList = authCtx?.roles || ['passenger'];
+      res.json({
+        ok: true,
+        token,
+        user: {
+          id: activeProfile.id,
+          email: activeProfile.email,
+          created_at: activeProfile.createdAt.toISOString(),
+        },
+        profile: sanitizePublicProfile(activeProfile),
+        roles: rolesList,
+        adminUser: adminUser || null,
+        redirectTo: adminUser ? 'admin' : rolesList.includes('driver') ? 'driver' : 'passenger',
+      });
     } catch (err) {
-      console.error('Activate unconfirmed account error:', err);
+      console.error('Login error:', err);
       res.status(500).json({ error: 'Unable to sign in right now. Please try again.' });
     }
   });
 
-  // Sync non-privileged user profile metadata after Supabase signIn / signUp and record lastLoginAt
+  // Revoke current session and clear session cookie
+  app.post('/api/auth/logout', async (req, res) => {
+    try {
+      const { extractSessionTokenFromRequest } = await import('./src/lib/customAuth.ts');
+      const { token } = extractSessionTokenFromRequest(req);
+      if (token) {
+        await revokeSessionToken(token).catch(() => {});
+      }
+      clearSessionCookie(req, res);
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Logout error:', err);
+      clearSessionCookie(req, res);
+      res.json({ ok: true });
+    }
+  });
+
+  // Revoke all active sessions for current user
+  app.post('/api/auth/logout-all', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      await revokeAllUserSessions(req.authUser!.profileId);
+      clearSessionCookie(req, res);
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Logout all error:', err);
+      res.status(500).json({ error: 'Unable to sign out from all devices.' });
+    }
+  });
+
+  // Forgot password — creates hashed single-use reset token and sends email via SMTP
+  app.post('/api/auth/forgot-password', rateLimit(10, 60000), async (req, res) => {
+    try {
+      await ensureCustomAuthSchema();
+      const body = (req.body || {}) as { email?: string };
+      const cleanEmail = normalizeEmailAddress(String(body.email || ''));
+      if (!cleanEmail) {
+        return res.status(400).json({ error: 'Please enter a valid registered email address.' });
+      }
+
+      const genericMessage = `If an account exists for ${cleanEmail}, a secure password reset link has been sent to your email.`;
+
+      const [profileRow] = await db
+        .select()
+        .from(profiles)
+        .where(sql`lower(${profiles.email}) = ${cleanEmail}`)
+        .limit(1);
+
+      if (!profileRow || profileRow.accountStatus !== 'active') {
+        return res.json({ ok: true, message: genericMessage });
+      }
+
+      const { token } = await createPasswordResetToken(profileRow.id);
+      const origin = String(
+        req.headers.origin || process.env.APP_URL || 'https://ridemitra.live'
+      ).replace(/\/+$/, '');
+      const resetUrl = `${origin}/?page=reset-password&token=${encodeURIComponent(token)}`;
+      const emailContent = buildPasswordResetEmailContent({
+        fullName: profileRow.fullName || 'RideMitra User',
+        resetUrl,
+        expiryMinutes: PASSWORD_RESET_TTL_MINUTES,
+      });
+
+      const mailRes = await sendTransactionalEmail({
+        to: profileRow.email,
+        subject: emailContent.subject,
+        text: emailContent.text,
+        html: emailContent.html,
+        mailbox: 'admin',
+      });
+      if (!mailRes.ok) {
+        console.warn('Password reset email dispatch skipped/failed:', mailRes.error);
+      }
+
+      res.json({ ok: true, message: genericMessage });
+    } catch (err) {
+      console.error('Forgot password error:', err);
+      res.status(500).json({ error: 'Unable to process password reset request right now.' });
+    }
+  });
+
+  // Reset password using hashed single-use token
+  app.post('/api/auth/reset-password', rateLimit(15, 60000), async (req, res) => {
+    try {
+      await ensureCustomAuthSchema();
+      const body = (req.body || {}) as {
+        token?: string;
+        newPassword?: string;
+        confirmPassword?: string;
+      };
+      const rawToken = String(body.token || '').trim();
+      const newPassword = String(body.newPassword || '');
+      const confirmPassword = String(body.confirmPassword ?? newPassword);
+
+      if (!rawToken) {
+        return res.status(400).json({ error: 'Password reset token is missing or invalid.' });
+      }
+      const pwdCheck = validatePasswordStrength(newPassword);
+      if (!pwdCheck.ok) {
+        return res.status(400).json({ error: pwdCheck.error || 'Weak password.' });
+      }
+      if (newPassword !== confirmPassword) {
+        return res.status(400).json({ error: 'New Password and Confirm New Password do not match.' });
+      }
+
+      const consumed = await consumePasswordResetToken(rawToken);
+      if (!consumed) {
+        return res.status(400).json({
+          error: 'Your password reset link is invalid or has expired. Please request a new reset link.',
+        });
+      }
+
+      const nextHash = await hashPassword(newPassword);
+      const [updated] = await db
+        .update(profiles)
+        .set({ passwordHash: nextHash, updatedAt: new Date() })
+        .where(eq(profiles.id, consumed.profileId))
+        .returning();
+
+      await revokeAllUserSessions(consumed.profileId);
+      clearSessionCookie(req, res);
+
+      if (updated) {
+        const notice = buildPasswordChangedEmailContent({
+          fullName: updated.fullName || 'RideMitra User',
+          timestampIso: new Date().toISOString(),
+        });
+        void sendTransactionalEmail({
+          to: updated.email,
+          subject: notice.subject,
+          text: notice.text,
+          html: notice.html,
+          mailbox: 'admin',
+        }).catch(() => {});
+      }
+
+      res.json({
+        ok: true,
+        message: 'Your password has been updated. Please sign in with your new password.',
+      });
+    } catch (err) {
+      console.error('Reset password error:', err);
+      res.status(500).json({ error: 'Unable to reset password right now.' });
+    }
+  });
+
+  // Change password for authenticated user
+  app.post('/api/auth/change-password', requireAuth, rateLimit(15, 60000), async (req: AuthRequest, res) => {
+    try {
+      const ctx = req.authUser!;
+      const body = (req.body || {}) as {
+        currentPassword?: string;
+        newPassword?: string;
+        confirmPassword?: string;
+      };
+      const newPassword = String(body.newPassword || '');
+      const confirmPassword = String(body.confirmPassword ?? newPassword);
+
+      const pwdCheck = validatePasswordStrength(newPassword);
+      if (!pwdCheck.ok) {
+        return res.status(400).json({ error: pwdCheck.error || 'Weak password.' });
+      }
+      if (newPassword !== confirmPassword) {
+        return res.status(400).json({ error: 'New Password and Confirm New Password do not match.' });
+      }
+
+      const [profileRow] = await db.select().from(profiles).where(eq(profiles.id, ctx.profileId)).limit(1);
+      if (!profileRow) {
+        return res.status(404).json({ error: 'User profile not found.' });
+      }
+
+      if (body.currentPassword) {
+        const curOk = profileRow.passwordHash
+          ? await verifyPassword(String(body.currentPassword), profileRow.passwordHash)
+          : await verifyAndUpgradeLegacyPassword(profileRow, String(body.currentPassword));
+        if (!curOk) {
+          return res.status(401).json({ error: 'Current password is incorrect.' });
+        }
+      }
+
+      const nextHash = await hashPassword(newPassword);
+      await db
+        .update(profiles)
+        .set({ passwordHash: nextHash, updatedAt: new Date() })
+        .where(eq(profiles.id, profileRow.id));
+
+      await revokeAllUserSessions(profileRow.id, req.sessionId);
+
+      const notice = buildPasswordChangedEmailContent({
+        fullName: profileRow.fullName || 'RideMitra User',
+        timestampIso: new Date().toISOString(),
+      });
+      void sendTransactionalEmail({
+        to: profileRow.email,
+        subject: notice.subject,
+        text: notice.text,
+        html: notice.html,
+        mailbox: 'admin',
+      }).catch(() => {});
+
+      res.json({ ok: true, message: 'Password updated successfully.' });
+    } catch (err) {
+      console.error('Change password error:', err);
+      res.status(500).json({ error: 'Unable to update password right now.' });
+    }
+  });
+
+  // Sync non-privileged user profile metadata
   app.post('/api/auth/sync-profile', requireAuth, rateLimit(40, 60000), async (req: AuthRequest, res) => {
     try {
       const ctx = req.authUser!;
@@ -1510,22 +1763,9 @@ export async function createExpressApp(options?: {
         .where(eq(profiles.id, ctx.profileId))
         .returning();
 
-      if (body.recordLogin) {
-        await writeAuditLog({
-          actorProfileId: ctx.profileId,
-          actorEmail: ctx.email,
-          actorRole: ctx.role || 'user',
-          action: req.adminUser ? 'ADMIN_SIGNED_IN' : 'USER_SIGNED_IN',
-          entityType: 'profiles',
-          entityId: ctx.profileId,
-          details: { email: ctx.email, role: ctx.role },
-          ipAddress: req.ip || '',
-        }).catch(() => {});
-      }
-
       res.json({
         ok: true,
-        profile: updated,
+        profile: updated ? sanitizePublicProfile(updated) : null,
         roles: ctx.roles,
         adminUser: req.adminUser || null,
       });
@@ -1622,7 +1862,7 @@ export async function createExpressApp(options?: {
 
       res.json({
         permissionCatalog: ADMIN_PERMISSION_CATALOG,
-        supabaseAdminConfigured: isSupabaseAdminConfigured,
+        authMode: 'sql_custom',
         roles: rolesList.map((r) => ({
           id: r.id,
           name: r.name,
@@ -1892,32 +2132,21 @@ export async function createExpressApp(options?: {
         if (cleanName.length < 2) {
           return res.status(400).json({ error: 'Full Name is required when provisioning a new team member.' });
         }
-        if (!supabaseAdmin) {
-          return res.status(400).json({
-            error:
-              'User has not registered yet. Ask them to sign up via the Registration page first, or configure SUPABASE_SERVICE_ROLE_KEY on the server.',
-          });
-        }
-        if (initialPassword.length < 8) {
-          return res.status(400).json({ error: 'Initial password must be at least 8 characters.' });
+        const pwdCheck = validatePasswordStrength(initialPassword);
+        if (!pwdCheck.ok) {
+          return res.status(400).json({ error: pwdCheck.error || 'Initial password must be strong (min 8 chars).' });
         }
 
-        const { data: createdAuth, error: supaErr } = await supabaseAdmin.auth.admin.createUser({
-          email: cleanEmail,
-          password: initialPassword,
-          email_confirm: true,
-          user_metadata: { full_name: cleanName },
-        });
-        if (supaErr || !createdAuth?.user) {
-          return res.status(400).json({ error: supaErr?.message || 'Unable to provision Supabase user.' });
-        }
+        const newStaffId = crypto.randomUUID();
+        const staffPasswordHash = await hashPassword(initialPassword);
 
         const [inserted] = await db
           .insert(profiles)
           .values({
-            id: createdAuth.user.id,
-            uid: createdAuth.user.id,
+            id: newStaffId,
+            uid: newStaffId,
             email: cleanEmail,
+            passwordHash: staffPasswordHash,
             fullName: cleanName,
             phone: cleanPhone,
             department: cleanDept || 'Operations',
@@ -2054,10 +2283,8 @@ export async function createExpressApp(options?: {
           .where(and(eq(userRoles.profileId, memberId), eq(userRoles.role, 'super_admin')));
       }
 
-      if (typeof body.isActive === 'boolean' && supabaseAdmin) {
-        await supabaseAdmin.auth.admin
-          .updateUserById(memberId, { ban_duration: body.isActive ? 'none' : '876000h' })
-          .catch(() => {});
+      if (body.isActive === false) {
+        await revokeAllUserSessions(memberId).catch(() => {});
       }
 
       await writeAuditLog({
@@ -2232,12 +2459,8 @@ export async function createExpressApp(options?: {
         .where(eq(profiles.id, profileId))
         .returning();
 
-      if (supabaseAdmin) {
-        await supabaseAdmin.auth.admin
-          .updateUserById(profileId, {
-            ban_duration: nextStatus === 'active' ? 'none' : '876000h',
-          })
-          .catch(() => {});
+      if (nextStatus !== 'active') {
+        await revokeAllUserSessions(profileId).catch(() => {});
       }
 
       await writeAuditLog({
@@ -2285,7 +2508,14 @@ export async function createExpressApp(options?: {
         .limit(20);
 
       res.json({
-        profile,
+        user: profile
+          ? {
+              id: profile.id,
+              email: profile.email,
+              created_at: profile.createdAt.toISOString(),
+            }
+          : null,
+        profile: profile ? sanitizePublicProfile(profile) : null,
         roles: ctx.roles,
         adminUser: req.adminUser || null,
         driverProfile,
@@ -2371,7 +2601,7 @@ export async function createExpressApp(options?: {
         .where(eq(profiles.id, ctx.profileId))
         .returning();
 
-      res.json({ profile: updated });
+      res.json({ profile: updated ? sanitizePublicProfile(updated) : null });
     } catch (err) {
       console.error('Profile update failed:', err);
       res.status(500).json({ error: 'Failed to update profile' });
@@ -8559,7 +8789,7 @@ export async function createExpressApp(options?: {
         const vehDocs = drvVehicles.flatMap((v) => allDocs.filter((d) => d.vehicleId === v.id));
         const teamRole = p.teamRoleId ? teamRoleMap.get(p.teamRoleId) || null : null;
         return {
-          ...p,
+          ...sanitizePublicProfile(p),
           role: p.role,
           teamRoleId: p.teamRoleId,
           teamRoleName: teamRole?.name || null,
@@ -8618,7 +8848,7 @@ export async function createExpressApp(options?: {
 
       res.json({
         user: {
-          ...user,
+          ...sanitizePublicProfile(user),
           roles: roleRows.map((r) => r.role),
           driverProfile: drv || null,
           passengerProfile: pax || null,
@@ -9017,10 +9247,6 @@ export async function createExpressApp(options?: {
 
         return { email: target.email, fullName: target.fullName };
       });
-
-      if (supabaseAdmin) {
-        await supabaseAdmin.auth.admin.deleteUser(profileId).catch(() => {});
-      }
 
       res.json({ ok: true, deleted: deletedInfo });
     } catch (err: unknown) {

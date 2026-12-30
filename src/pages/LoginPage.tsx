@@ -4,7 +4,7 @@ import { isValidEmailFormat, useAuth } from '../context/AuthContext';
 import { AppPage } from '../types/ridemitra';
 
 export function LoginPage({ onNavigate }: { onNavigate: (page: AppPage) => void }) {
-  const { authUser, profile, roles, adminUser, loading, loginWithPassword, supabaseConfigured } = useAuth();
+  const { authUser, profile, roles, adminUser, loading, loginWithPassword } = useAuth();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -66,13 +66,6 @@ export function LoginPage({ onNavigate }: { onNavigate: (page: AppPage) => void 
             Sign in with your registered email address and password.
           </p>
         </div>
-
-        {!supabaseConfigured && (
-          <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-950">
-            Supabase environment variables (<code className="font-mono">VITE_SUPABASE_URL</code>,{' '}
-            <code className="font-mono">VITE_SUPABASE_ANON_KEY</code>) are required to sign in.
-          </div>
-        )}
 
         {errorMsg && (
           <div

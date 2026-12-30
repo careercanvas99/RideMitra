@@ -1,6 +1,5 @@
 import type { NextFunction, Request, Response } from 'express';
-import { eq, sql } from 'drizzle-orm';
-import type { User as SupabaseUser } from '@supabase/supabase-js';
+import { eq } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
   driverProfiles,
@@ -9,7 +8,11 @@ import {
   teamRoles,
   userRoles,
 } from '../db/schema.ts';
-import { verifySupabaseAccessToken } from '../lib/supabaseAdmin.ts';
+import {
+  extractSessionTokenFromRequest,
+  passesCsrfCheck,
+  resolveSessionProfile,
+} from '../lib/customAuth.ts';
 
 export interface AuthUserContext {
   uid: string;
@@ -44,9 +47,21 @@ export interface AdminUserRecord {
 }
 
 export interface AuthRequest extends Request {
-  supabaseUser?: SupabaseUser;
+  sessionId?: string;
+  sessionToken?: string;
   authUser?: AuthUserContext;
   adminUser?: AdminUserRecord;
+}
+
+/**
+ * Strips sensitive authentication fields (such as passwordHash) before sending
+ * a profile object in any API response.
+ */
+export function sanitizePublicProfile<T extends { passwordHash?: unknown }>(
+  profile: T
+): Omit<T, 'passwordHash'> {
+  const { passwordHash: _omit, ...safe } = profile;
+  return safe;
 }
 
 export const DEFAULT_OWNER_ADMIN_EMAIL = 'basam.abhishek9@gmail.com';
@@ -228,88 +243,6 @@ function inferAdminPermissionFromPath(pathStr: string): string {
   return 'all';
 }
 
-export async function syncOrCreateProfileForSupabaseUser(
-  supaUser: SupabaseUser
-): Promise<typeof profiles.$inferSelect> {
-  const supaId = supaUser.id;
-  const email = (supaUser.email || '').trim().toLowerCase();
-  const emailVerified = Boolean(supaUser.email_confirmed_at);
-  const metaFullName = String(supaUser.user_metadata?.full_name || '').trim();
-  const fallbackName = email ? email.split('@')[0] : 'RideMitra User';
-  const fullName = metaFullName.length >= 2 ? metaFullName.slice(0, 120) : fallbackName;
-  const metaCity = String(supaUser.user_metadata?.city || '').trim() || 'Hyderabad';
-  const metaPhone = String(supaUser.user_metadata?.phone || '').trim();
-
-  // 1. Lookup by primary UUID (auth.users.id) or uid
-  let [existing] = await db
-    .select()
-    .from(profiles)
-    .where(sql`${profiles.id} = ${supaId}::uuid OR ${profiles.uid} = ${supaId} OR ${profiles.uid} = ${'supabase-' + supaId}`)
-    .limit(1);
-
-  // 2. Fallback lookup by email if a legacy profile existed before Supabase migration
-  if (!existing && email) {
-    [existing] = await db
-      .select()
-      .from(profiles)
-      .where(sql`lower(${profiles.email}) = ${email}`)
-      .limit(1);
-  }
-
-  const isOwnerAdmin = Boolean(email && isConfiguredAdminEmail(email) && emailVerified);
-
-  if (existing) {
-    const nextUpdates: Partial<typeof profiles.$inferInsert> = {};
-    if (email && existing.email.toLowerCase() !== email) nextUpdates.email = email;
-    if (emailVerified && !existing.emailVerified) nextUpdates.emailVerified = true;
-    if (metaFullName.length >= 2 && existing.fullName !== metaFullName && existing.fullName === fallbackName) {
-      nextUpdates.fullName = metaFullName.slice(0, 120);
-    }
-    if (isOwnerAdmin && existing.role !== 'super_admin') {
-      nextUpdates.role = 'super_admin';
-    }
-    if (Object.keys(nextUpdates).length > 0) {
-      nextUpdates.updatedAt = new Date();
-      const [updated] = await db
-        .update(profiles)
-        .set(nextUpdates)
-        .where(eq(profiles.id, existing.id))
-        .returning();
-      return updated || existing;
-    }
-    return existing;
-  }
-
-  // Create fresh profile row linked to Supabase Auth user UUID.
-  // Never trust client metadata for `role` — assign 'user' (or trusted owner admin email only).
-  const initialRole = isOwnerAdmin ? 'super_admin' : 'user';
-  const [created] = await db
-    .insert(profiles)
-    .values({
-      id: supaId,
-      uid: supaId,
-      email: email || `${supaId}@users.local`,
-      fullName,
-      role: initialRole,
-      accountStatus: 'active',
-      phone: metaPhone,
-      city: metaCity,
-      emailVerified,
-      lastLoginAt: new Date(),
-    })
-    .onConflictDoUpdate({
-      target: profiles.uid,
-      set: {
-        email: email || `${supaId}@users.local`,
-        emailVerified,
-        updatedAt: new Date(),
-      },
-    })
-    .returning();
-
-  return created;
-}
-
 export async function loadAuthUserByProfileId(profileId: string): Promise<AuthUserContext | null> {
   const [profile] = await db.select().from(profiles).where(eq(profiles.id, profileId)).limit(1);
   if (!profile) return null;
@@ -385,26 +318,18 @@ export async function loadAuthUserByProfileId(profileId: string): Promise<AuthUs
   };
 }
 
-async function resolveBearerSupabaseUser(token: string): Promise<{
-  supaUser: SupabaseUser;
+async function resolveAuthenticatedSession(rawToken: string): Promise<{
+  sessionId: string;
   profile: typeof profiles.$inferSelect;
   authUser: AuthUserContext;
   adminUser: AdminUserRecord | null;
 } | { error: string; status: number }> {
-  const { user: supaUser, error } = await verifySupabaseAccessToken(token);
-  if (!supaUser) {
-    return { error: error || 'Authentication required. Please sign in.', status: 401 };
+  const resolved = await runDbWithTransientRetry(() => resolveSessionProfile(rawToken));
+  if (!resolved) {
+    return { error: 'Invalid or expired session. Please sign in again.', status: 401 };
   }
 
-  const bannedUntilRaw = (supaUser as unknown as { banned_until?: string | null }).banned_until;
-  if (bannedUntilRaw && new Date(bannedUntilRaw).getTime() > Date.now()) {
-    return {
-      error: 'Your account has been suspended. Please contact support.',
-      status: 403,
-    };
-  }
-
-  const profile = await runDbWithTransientRetry(() => syncOrCreateProfileForSupabaseUser(supaUser));
+  const { sessionId, profile } = resolved;
   if (profile.accountStatus === 'suspended' || profile.accountStatus === 'deactivated') {
     return {
       error:
@@ -421,13 +346,7 @@ async function resolveBearerSupabaseUser(token: string): Promise<{
   }
 
   const adminUser = await resolveProfileAdminRecord(profile);
-  return { supaUser, profile, authUser, adminUser };
-}
-
-function extractBearerToken(req: Request): string {
-  const authHeader = req.headers.authorization || '';
-  if (!authHeader.startsWith('Bearer ')) return '';
-  return authHeader.slice('Bearer '.length).trim();
+  return { sessionId, profile, authUser, adminUser };
 }
 
 export const requireAuth = async (
@@ -435,24 +354,29 @@ export const requireAuth = async (
   res: Response,
   next: NextFunction
 ) => {
-  const token = extractBearerToken(req);
+  const { token, source } = extractSessionTokenFromRequest(req);
   if (!token) {
     return res.status(401).json({ error: 'Authentication required. Please sign in.' });
   }
 
+  if (source === 'cookie' && !passesCsrfCheck(req)) {
+    return res.status(403).json({ error: 'Cross-site request blocked. Please refresh and try again.' });
+  }
+
   try {
-    const resolved = await resolveBearerSupabaseUser(token);
+    const resolved = await resolveAuthenticatedSession(token);
     if ('error' in resolved) {
       return res.status(resolved.status).json({ error: resolved.error });
     }
-    req.supabaseUser = resolved.supaUser;
+    req.sessionId = resolved.sessionId;
+    req.sessionToken = token;
     req.authUser = resolved.authUser;
     if (resolved.adminUser) {
       req.adminUser = resolved.adminUser;
     }
     next();
   } catch (err) {
-    console.error('Supabase auth verification error:', err);
+    console.error('Session verification error:', err);
     return res.status(401).json({ error: 'Invalid or expired session. Please sign in again.' });
   }
 };
@@ -462,13 +386,14 @@ export const optionalAuth = async (
   _res: Response,
   next: NextFunction
 ) => {
-  const token = extractBearerToken(req);
+  const { token } = extractSessionTokenFromRequest(req);
   if (!token) return next();
 
   try {
-    const resolved = await resolveBearerSupabaseUser(token);
+    const resolved = await resolveAuthenticatedSession(token);
     if (!('error' in resolved)) {
-      req.supabaseUser = resolved.supaUser;
+      req.sessionId = resolved.sessionId;
+      req.sessionToken = token;
       req.authUser = resolved.authUser;
       if (resolved.adminUser) {
         req.adminUser = resolved.adminUser;

@@ -33,9 +33,10 @@ export const teamRoles = pgTable(
 export const profiles = pgTable(
   'profiles',
   {
-    id: uuid('id').defaultRandom().primaryKey(), // Matches auth.users.id for Supabase Auth users
-    uid: text('uid').notNull().unique(), // auth.uid()::text
+    id: uuid('id').defaultRandom().primaryKey(),
+    uid: text('uid').notNull().unique(),
     email: text('email').notNull(),
+    passwordHash: text('password_hash'),
     fullName: text('full_name').notNull(),
     role: text('role').default('user').notNull(), // 'user' | 'passenger' | 'driver' | 'admin' | 'super_admin' | team_roles.slug
     teamRoleId: uuid('team_role_id').references(() => teamRoles.id, { onDelete: 'set null' }),
@@ -62,6 +63,47 @@ export const profiles = pgTable(
     index('profiles_email_idx').on(t.email),
     index('profiles_role_idx').on(t.role),
     index('profiles_status_idx').on(t.accountStatus),
+  ]
+);
+
+export const userSessions = pgTable(
+  'user_sessions',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    profileId: uuid('profile_id')
+      .references(() => profiles.id, { onDelete: 'cascade' })
+      .notNull(),
+    tokenHash: text('token_hash').notNull().unique(),
+    rememberMe: boolean('remember_me').default(false).notNull(),
+    ipAddress: text('ip_address').default('').notNull(),
+    userAgent: text('user_agent').default('').notNull(),
+    expiresAt: timestamp('expires_at').notNull(),
+    revokedAt: timestamp('revoked_at'),
+    lastSeenAt: timestamp('last_seen_at').defaultNow().notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (t) => [
+    uniqueIndex('user_sessions_token_hash_uidx').on(t.tokenHash),
+    index('user_sessions_profile_idx').on(t.profileId),
+    index('user_sessions_expires_idx').on(t.expiresAt),
+  ]
+);
+
+export const passwordResets = pgTable(
+  'password_resets',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    profileId: uuid('profile_id')
+      .references(() => profiles.id, { onDelete: 'cascade' })
+      .notNull(),
+    tokenHash: text('token_hash').notNull().unique(),
+    expiresAt: timestamp('expires_at').notNull(),
+    usedAt: timestamp('used_at'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (t) => [
+    uniqueIndex('password_resets_token_hash_uidx').on(t.tokenHash),
+    index('password_resets_profile_idx').on(t.profileId),
   ]
 );
 

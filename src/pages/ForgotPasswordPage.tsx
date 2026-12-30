@@ -4,7 +4,7 @@ import { isValidEmailFormat, useAuth } from '../context/AuthContext';
 import { AppPage } from '../types/ridemitra';
 
 export function ForgotPasswordPage({ onNavigate }: { onNavigate: (page: AppPage) => void }) {
-  const { forgotPassword, supabaseConfigured } = useAuth();
+  const { forgotPassword } = useAuth();
   const [email, setEmail] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -44,13 +44,6 @@ export function ForgotPasswordPage({ onNavigate }: { onNavigate: (page: AppPage)
             Enter your registered email address to receive a secure password reset link.
           </p>
         </div>
-
-        {!supabaseConfigured && (
-          <div className="rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-950">
-            Configure <code className="font-mono">VITE_SUPABASE_URL</code> and{' '}
-            <code className="font-mono">VITE_SUPABASE_ANON_KEY</code> to send password reset emails.
-          </div>
-        )}
 
         {errorMsg && (
           <div

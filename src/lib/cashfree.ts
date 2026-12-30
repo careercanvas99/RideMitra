@@ -151,12 +151,17 @@ export async function getCashfreePublicMeta(): Promise<{
   };
 }
 
+let ephemeralCashfreeSessionSecret: string | null = null;
+
 function getCashfreeSessionSecret(secretKey: string): string {
-  const base =
+  const envBase =
     secretKey ||
     process.env.CASHFREE_SECRET_KEY ||
-    process.env.SUPABASE_JWT_SECRET ||
-    'ridemitra-cashfree-session-key';
+    process.env.CASHFREE_SESSION_SECRET ||
+    process.env.SESSION_SECRET;
+  const base =
+    envBase ||
+    (ephemeralCashfreeSessionSecret ??= crypto.randomBytes(32).toString('hex'));
   return crypto.createHash('sha256').update(`cashfree:${base}`).digest('hex');
 }
 
