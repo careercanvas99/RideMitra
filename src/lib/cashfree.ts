@@ -143,18 +143,39 @@ export async function getCashfreeCredentials(): Promise<CashfreeCredentials> {
     );
   }
 
-  const envAppId = (process.env.CASHFREE_APP_ID || '').trim();
-  const envSecretKey = (process.env.CASHFREE_SECRET_KEY || '').trim();
+  // Environment variables take precedence over database config: updating
+  // CASHFREE_APP_ID / CASHFREE_SECRET_KEY in GoDaddy must not be shadowed by
+  // a stale saved DB row. Aliases cover names commonly used in hosting panels.
+  const envAppIdRaw = (
+    process.env.CASHFREE_APP_ID ||
+    process.env.CASHFREE_CLIENT_ID ||
+    ''
+  ).trim();
+  const envSecretKeyRaw = (
+    process.env.CASHFREE_SECRET_KEY ||
+    process.env.CASHFREE_CLIENT_SECRET ||
+    process.env.CASHFREE_SECRET ||
+    ''
+  ).trim();
+  const envAppId = isPlaceholderCredential(envAppIdRaw) ? '' : envAppIdRaw;
+  const envSecretKey = isPlaceholderCredential(envSecretKeyRaw) ? '' : envSecretKeyRaw;
   const envMode = (process.env.CASHFREE_ENV || '').trim().toLowerCase();
-  const envApiVersion = (process.env.CASHFREE_API_VERSION || '2025-01-01').trim();
+  const envApiVersion = (process.env.CASHFREE_API_VERSION || '').trim();
 
-  const appId = dbAppId || envAppId;
-  const secretKey = dbSecretKey || envSecretKey;
+  // Use a complete pair from one source; never mix env App ID with DB secret.
+  const useEnv = Boolean(envAppId && envSecretKey);
+  const appId = useEnv ? envAppId : dbAppId || envAppId;
+  const secretKey = useEnv ? envSecretKey : dbSecretKey || envSecretKey;
   const displayName = dbDisplayName || 'Online Payment';
-  const rawEnv = dbEnv || envMode || (secretKey.startsWith('cfsk_ma_prod_') ? 'production' : 'sandbox');
+  const rawEnv =
+    (useEnv ? envMode || dbEnv : dbEnv || envMode) ||
+    (secretKey.startsWith('cfsk_ma_prod_') ? 'production' : 'sandbox');
   const environment: 'production' | 'sandbox' =
     rawEnv === 'production' || rawEnv === 'prod' || rawEnv === 'live' ? 'production' : 'sandbox';
-  const apiVersion = dbApiVersion || envApiVersion || '2025-01-01';
+  const apiVersion =
+    (useEnv ? envApiVersion || dbApiVersion : dbApiVersion || envApiVersion) ||
+    '2025-01-01';
+  const isActive = useEnv ? true : dbActive;
   const baseUrl =
     environment === 'production'
       ? 'https://api.cashfree.com/pg'
@@ -167,9 +188,9 @@ export async function getCashfreeCredentials(): Promise<CashfreeCredentials> {
     environment,
     apiVersion,
     baseUrl,
-    isActive: dbActive,
-    configured: Boolean(appId && secretKey && dbActive),
-    source: dbAppId && dbSecretKey ? 'database' : envAppId && envSecretKey ? 'env' : 'none',
+    isActive,
+    configured: Boolean(appId && secretKey && isActive),
+    source: useEnv ? 'env' : dbAppId && dbSecretKey ? 'database' : 'none',
   };
 }
 
