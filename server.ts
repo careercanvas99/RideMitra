@@ -5,7 +5,7 @@ import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { and, desc, eq, gte, ilike, inArray, lte, notInArray, or, sql } from 'drizzle-orm';
+import { and, desc, eq, like, gte, inArray, lte, notInArray, or, sql } from 'drizzle-orm';
 import { db } from './src/db/index.ts';
 import {
   adminCommissionPayouts,
@@ -1929,7 +1929,7 @@ export async function createExpressApp(options?: {
       const [existing] = await db
         .select({ id: teamRoles.id })
         .from(teamRoles)
-        .where(or(eq(teamRoles.slug, slug), ilike(teamRoles.name, cleanName)))
+        .where(or(eq(teamRoles.slug, slug), like(teamRoles.name, cleanName)))
         .limit(1);
       if (existing) {
         return res.status(409).json({ error: 'A team role with this name already exists.' });
@@ -2649,8 +2649,8 @@ export async function createExpressApp(options?: {
           )!
         );
       }
-      if (from) conditions.push(ilike(rides.originCity, `%${from}%`));
-      if (to) conditions.push(ilike(rides.destinationCity, `%${to}%`));
+      if (from) conditions.push(like(rides.originCity, `%${from}%`));
+      if (to) conditions.push(like(rides.destinationCity, `%${to}%`));
       if (seatsNeeded > 0) conditions.push(gte(rides.availableSeats, seatsNeeded));
       if (maxPriceInr > 0) conditions.push(lte(rides.pricePerSeatPaise, Math.round(maxPriceInr * 100)));
       if (minRating > 0) conditions.push(gte(driverProfiles.ratingAvg, Math.round(minRating * 100)));
