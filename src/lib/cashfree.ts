@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import { eq } from 'drizzle-orm';
+import { desc, eq } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import { paymentGatewayConfigs } from '../db/schema.ts';
 
@@ -50,6 +50,50 @@ export function maskCredential(val: string, startChars = 6, endChars = 4): strin
   return `${clean.slice(0, startChars)}****${clean.slice(-endChars)}`;
 }
 
+/** True for blank or masked (e.g. "cfsk_m****ab12") form values: keep saved. */
+export function isBlankOrMaskedCredential(val: unknown): boolean {
+  const clean = String(val || '').trim();
+  return !clean || clean.includes('****');
+}
+
+/**
+ * Persist one config row per provider. Explicit select-then-update/insert
+ * instead of INSERT ... ON DUPLICATE KEY UPDATE: the hosted MySQL table's
+ * provider column is TEXT and may have no unique index, so duplicate-key
+ * upserts silently inserted a new row on every save and loads (limit 1,
+ * unordered) kept returning an old/empty row — admin had to re-enter keys.
+ * Also deletes any duplicate rows for the provider, keeping the updated one.
+ */
+export async function upsertPaymentGatewayConfig(values: {
+  provider: string;
+  displayName: string;
+  environment: string;
+  appId: string;
+  secretKey: string;
+  apiVersion: string;
+  isActive: boolean;
+}): Promise<void> {
+  const existing = await db
+    .select({ id: paymentGatewayConfigs.id })
+    .from(paymentGatewayConfigs)
+    .where(eq(paymentGatewayConfigs.provider, values.provider))
+    .orderBy(desc(paymentGatewayConfigs.updatedAt), desc(paymentGatewayConfigs.createdAt));
+  const now = new Date();
+  if (existing[0]) {
+    await db
+      .update(paymentGatewayConfigs)
+      .set({ ...values, updatedAt: now })
+      .where(eq(paymentGatewayConfigs.id, existing[0].id));
+    for (const dup of existing.slice(1)) {
+      await db
+        .delete(paymentGatewayConfigs)
+        .where(eq(paymentGatewayConfigs.id, dup.id));
+    }
+  } else {
+    await db.insert(paymentGatewayConfigs).values(values);
+  }
+}
+
 function isPlaceholderCredential(val: string): boolean {
   const clean = String(val || '').trim();
   if (!clean) return true;
@@ -77,6 +121,9 @@ export async function getCashfreeCredentials(): Promise<CashfreeCredentials> {
       .select()
       .from(paymentGatewayConfigs)
       .where(eq(paymentGatewayConfigs.provider, 'cashfree'))
+      // Latest row wins: older duplicate rows (from saves before a unique
+      // index existed on provider) must not shadow the saved credentials.
+      .orderBy(desc(paymentGatewayConfigs.updatedAt), desc(paymentGatewayConfigs.createdAt))
       .limit(1);
 
     if (rows[0]) {

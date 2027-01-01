@@ -117,7 +117,9 @@ import {
   getCashfreePublicMeta,
   initiateCashfreeOrder,
   initiateCashfreeRefund,
+  isBlankOrMaskedCredential,
   maskCredential,
+  upsertPaymentGatewayConfig,
   verifyCashfreeOrder,
   verifyCashfreeWebhookSignature,
 } from './src/lib/cashfree.ts';
@@ -10956,8 +10958,8 @@ export async function createExpressApp(options?: {
       };
       const existing = await getCashfreePayoutCredentials();
       const pgExisting = await getCashfreeCredentials();
-      const nextClientId = String(clientId || '').trim() || existing.clientId || pgExisting.appId;
-      const nextSecret = String(secretKey || '').trim() || existing.secretKey || pgExisting.secretKey;
+      const nextClientId = isBlankOrMaskedCredential(clientId) ? existing.clientId || pgExisting.appId : String(clientId).trim();
+      const nextSecret = isBlankOrMaskedCredential(secretKey) ? existing.secretKey || pgExisting.secretKey : String(secretKey).trim();
       const nextEnv =
         environment === 'sandbox' || environment === 'production'
           ? environment
@@ -10988,51 +10990,25 @@ export async function createExpressApp(options?: {
 
       if (verification.mode === 'pg_direct') {
         await db.delete(paymentGatewayConfigs).where(eq(paymentGatewayConfigs.provider, 'cashfree_payouts'));
-        await db
-          .insert(paymentGatewayConfigs)
-          .values({
-            provider: 'cashfree',
-            displayName: pgExisting.displayName || 'Online Payment',
-            environment: nextEnv,
-            appId: nextClientId,
-            secretKey: nextSecret,
-            apiVersion: pgExisting.apiVersion || '2025-01-01',
-            isActive: nextActive,
-          })
-          .onConflictDoUpdate({
-            target: paymentGatewayConfigs.provider,
-            set: {
-              environment: nextEnv,
-              appId: nextClientId,
-              secretKey: nextSecret,
-              isActive: nextActive,
-              updatedAt: new Date(),
-            },
-          });
+        await upsertPaymentGatewayConfig({
+          provider: 'cashfree',
+          displayName: pgExisting.displayName || 'Online Payment',
+          environment: nextEnv,
+          appId: nextClientId,
+          secretKey: nextSecret,
+          apiVersion: pgExisting.apiVersion || '2025-01-01',
+          isActive: nextActive,
+        });
       } else {
-        await db
-          .insert(paymentGatewayConfigs)
-          .values({
-            provider: 'cashfree_payouts',
-            displayName: 'Cashfree Payouts',
-            environment: nextEnv,
-            appId: nextClientId,
-            secretKey: nextSecret,
-            apiVersion: '2024-01-01',
-            isActive: nextActive,
-          })
-          .onConflictDoUpdate({
-            target: paymentGatewayConfigs.provider,
-            set: {
-              displayName: 'Cashfree Payouts',
-              environment: nextEnv,
-              appId: nextClientId,
-              secretKey: nextSecret,
-              apiVersion: '2024-01-01',
-              isActive: nextActive,
-              updatedAt: new Date(),
-            },
-          });
+        await upsertPaymentGatewayConfig({
+          provider: 'cashfree_payouts',
+          displayName: 'Cashfree Payouts',
+          environment: nextEnv,
+          appId: nextClientId,
+          secretKey: nextSecret,
+          apiVersion: '2024-01-01',
+          isActive: nextActive,
+        });
       }
 
       await writeAuditLog({
@@ -11072,8 +11048,8 @@ export async function createExpressApp(options?: {
       const candidate =
         body.clientId || body.secretKey || body.environment
           ? {
-              clientId: body.clientId?.trim() || undefined,
-              secretKey: body.secretKey?.trim() || undefined,
+              clientId: isBlankOrMaskedCredential(body.clientId) ? undefined : body.clientId!.trim(),
+              secretKey: isBlankOrMaskedCredential(body.secretKey) ? undefined : body.secretKey!.trim(),
               environment: body.environment,
             }
           : undefined;
@@ -11407,8 +11383,8 @@ export async function createExpressApp(options?: {
         isActive?: boolean;
       };
       const existing = await getCashfreeCredentials();
-      const nextAppId = String(appId || '').trim() || existing.appId;
-      const nextSecret = String(secretKey || '').trim() || existing.secretKey;
+      const nextAppId = isBlankOrMaskedCredential(appId) ? existing.appId : String(appId).trim();
+      const nextSecret = isBlankOrMaskedCredential(secretKey) ? existing.secretKey : String(secretKey).trim();
       const cleanDisplayName =
         typeof displayName === 'string' ? displayName.trim().slice(0, 60) : existing.displayName;
       if (typeof displayName === 'string' && cleanDisplayName.length < 2) {
@@ -11425,28 +11401,15 @@ export async function createExpressApp(options?: {
         return res.status(400).json({ error: 'Payment Gateway App ID and Secret Key are required.' });
       }
 
-      await db
-        .insert(paymentGatewayConfigs)
-        .values({
-          provider: 'cashfree',
-          displayName: nextDisplayName,
-          environment: nextEnv,
-          appId: nextAppId,
-          secretKey: nextSecret,
-          apiVersion: existing.apiVersion || '2025-01-01',
-          isActive: nextActive,
-        })
-        .onConflictDoUpdate({
-          target: paymentGatewayConfigs.provider,
-          set: {
-            displayName: nextDisplayName,
-            environment: nextEnv,
-            appId: nextAppId,
-            secretKey: nextSecret,
-            isActive: nextActive,
-            updatedAt: new Date(),
-          },
-        });
+      await upsertPaymentGatewayConfig({
+        provider: 'cashfree',
+        displayName: nextDisplayName,
+        environment: nextEnv,
+        appId: nextAppId,
+        secretKey: nextSecret,
+        apiVersion: existing.apiVersion || '2025-01-01',
+        isActive: nextActive,
+      });
 
       await writeAuditLog({
         actorProfileId: req.authUser!.profileId,
