@@ -77,11 +77,15 @@ export async function getCashfreePayoutCredentials(): Promise<CashfreePayoutCred
     .trim()
     .toLowerCase();
 
-  const clientId = dbClientId || (isPlaceholderValue(envClientId) ? '' : envClientId);
-  const secretKey = dbSecret || (isPlaceholderValue(envSecret) ? '' : envSecret);
+  // Env pair takes precedence over DB (same rule as PG credentials), and a
+  // complete pair from one source is used — never mix env ID with DB secret.
+  const cleanEnvClientId = isPlaceholderValue(envClientId) ? '' : envClientId;
+  const cleanEnvSecret = isPlaceholderValue(envSecret) ? '' : envSecret;
+  const useEnv = Boolean(cleanEnvClientId && cleanEnvSecret);
+  const clientId = useEnv ? cleanEnvClientId : dbClientId || cleanEnvClientId;
+  const secretKey = useEnv ? cleanEnvSecret : dbSecret || cleanEnvSecret;
   const rawEnv =
-    dbEnv ||
-    envMode ||
+    (useEnv ? envMode || dbEnv : dbEnv || envMode) ||
     (secretKey.startsWith('cfsk_ma_prod_') ? 'production' : 'sandbox');
   const environment: 'production' | 'sandbox' =
     rawEnv === 'production' || rawEnv === 'prod' || rawEnv === 'live'
@@ -99,9 +103,9 @@ export async function getCashfreePayoutCredentials(): Promise<CashfreePayoutCred
     environment,
     apiVersion,
     baseUrl,
-    isActive: dbActive,
-    configured: Boolean(clientId && secretKey && dbActive),
-    source: dbClientId && dbSecret ? 'database' : envClientId && envSecret ? 'env' : 'none',
+    isActive: useEnv ? true : dbActive,
+    configured: Boolean(clientId && secretKey && (useEnv || dbActive)),
+    source: useEnv ? 'env' : dbClientId && dbSecret ? 'database' : 'none',
   };
 }
 
