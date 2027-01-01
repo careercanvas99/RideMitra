@@ -582,6 +582,14 @@ export function AdminDashboard({
         if (pgwJson.config) {
           setPayoutGatewayConfig(pgwJson.config);
           setPayoutEnvInput(pgwJson.config.environment === 'sandbox' ? 'sandbox' : 'production');
+          // Show saved (masked) keys from database; server keeps the real
+          // secret when a masked/blank value is submitted again.
+          setPayoutClientIdInput((prev) =>
+            prev && !prev.includes('****') ? prev : pgwJson.config.clientIdMasked || ''
+          );
+          setPayoutSecretKeyInput((prev) =>
+            prev && !prev.includes('****') ? prev : pgwJson.config.secretKeyMasked || ''
+          );
         }
       }
       if (docVerRes?.ok) {
@@ -947,8 +955,8 @@ export function AdminDashboard({
         showToast(msg, 'error');
         return;
       }
-      setPayoutClientIdInput('');
-      setPayoutSecretKeyInput('');
+      setPayoutClientIdInput(d.config?.clientIdMasked || '');
+      setPayoutSecretKeyInput(d.config?.secretKeyMasked || '');
       if (d.config) {
         setPayoutGatewayConfig((prev) => ({
           ...(prev || {}),
@@ -3751,7 +3759,7 @@ export function AdminDashboard({
                       {gwName} Gateway Configuration ({gatewayConfig.configured ? 'Active' : 'Setup Needed'})
                     </h3>
                     <p className="text-xs text-slate-500">
-                      Rename how the payment gateway appears across Driver Hub, Passenger Hub &amp; Checkout. Credentials stay securely in PostgreSQL.
+                      Rename how the payment gateway appears across Driver Hub, Passenger Hub &amp; Checkout. Credentials stay securely in the database.
                     </p>
                   </div>
                   <span
@@ -3902,13 +3910,21 @@ export function AdminDashboard({
                 </div>
               )}
 
-              <form onSubmit={handleSavePayoutGateway} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 items-end">
+              {/* autoComplete off: these are API credentials, not a login form —
+                  without this Chrome autofills the admin email/password into them. */}
+              <form onSubmit={handleSavePayoutGateway} autoComplete="off" className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 items-end">
                 <div>
-                  <label className="block text-xs font-semibold text-slate-600 mb-1">
+                  <label htmlFor="cashfree-app-id" className="block text-xs font-semibold text-slate-600 mb-1">
                     Cashfree App ID / Client ID
                   </label>
                   <input
+                    id="cashfree-app-id"
+                    name="cashfree-app-id"
                     type="text"
+                    autoComplete="off"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
                     required={!payoutGatewayConfig?.clientIdMasked}
                     value={payoutClientIdInput}
                     onChange={(e) => setPayoutClientIdInput(e.target.value)}
@@ -3917,11 +3933,17 @@ export function AdminDashboard({
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-600 mb-1">
+                  <label htmlFor="cashfree-secret-key" className="block text-xs font-semibold text-slate-600 mb-1">
                     Cashfree Secret Key
                   </label>
                   <input
+                    id="cashfree-secret-key"
+                    name="cashfree-secret-key"
                     type="password"
+                    autoComplete="new-password"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
                     required={!payoutGatewayConfig?.secretKeyMasked}
                     value={payoutSecretKeyInput}
                     onChange={(e) => setPayoutSecretKeyInput(e.target.value)}
@@ -3950,6 +3972,13 @@ export function AdminDashboard({
                   {savingPayoutGateway ? 'Verifying & Saving...' : 'Verify & Save Cashfree Keys'}
                 </button>
               </form>
+
+              {(payoutGatewayConfig?.clientIdMasked || payoutGatewayConfig?.secretKeyMasked) && (
+                <p className="text-xs font-semibold text-[#0B7A53]">
+                  ✓ Saved in database ({payoutGatewayConfig.source}). Masked keys above are your saved
+                  keys — no need to re-enter. Paste new keys only to change them.
+                </p>
+              )}
 
               <div className="rounded-xl bg-[#F8FAFC] border border-slate-200 p-4 text-xs text-slate-600 space-y-1">
                 <div className="font-bold text-[#14213D]">Supported Cashfree Settlement Modes:</div>

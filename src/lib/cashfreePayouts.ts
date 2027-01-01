@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import { eq } from 'drizzle-orm';
+import { desc, eq } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import { paymentGatewayConfigs } from '../db/schema.ts';
 import { getCashfreeCredentials, maskCredential } from './cashfree.ts';
@@ -40,6 +40,7 @@ export async function getCashfreePayoutCredentials(): Promise<CashfreePayoutCred
       .select()
       .from(paymentGatewayConfigs)
       .where(eq(paymentGatewayConfigs.provider, 'cashfree_payouts'))
+      .orderBy(desc(paymentGatewayConfigs.updatedAt), desc(paymentGatewayConfigs.createdAt))
       .limit(1);
 
     if (rows[0]) {
