@@ -20,40 +20,44 @@ let schemaEnsurePromise: Promise<void> | null = null;
 export async function ensureCustomAuthSchema(): Promise<void> {
   if (schemaEnsurePromise) return schemaEnsurePromise;
   schemaEnsurePromise = (async () => {
-    await pool.query(`ALTER TABLE profiles ADD COLUMN IF NOT EXISTS password_hash TEXT`);
+    // MySQL/MariaDB: tables are created by
+    // database/ridemitra_mariadb_phpmyadmin.sql (+ godaddy_auth_upgrade).
+    // CREATE TABLE IF NOT EXISTS here is a safety net only.
+    const [cols]: any = await pool.query(
+      `SELECT column_name AS c FROM information_schema.columns
+       WHERE table_schema = DATABASE() AND table_name = 'profiles'
+         AND column_name = 'password_hash'`
+    );
+    if (!cols.length) {
+      await pool.query(`ALTER TABLE profiles ADD COLUMN password_hash TEXT NULL`);
+    }
     await pool.query(`
       CREATE TABLE IF NOT EXISTS user_sessions (
-        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-        profile_id UUID NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
-        token_hash TEXT NOT NULL UNIQUE,
-        remember_me BOOLEAN NOT NULL DEFAULT FALSE,
-        ip_address TEXT NOT NULL DEFAULT '',
-        user_agent TEXT NOT NULL DEFAULT '',
-        expires_at TIMESTAMPTZ NOT NULL,
-        revoked_at TIMESTAMPTZ NULL,
-        last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      )
+        id CHAR(36) NOT NULL PRIMARY KEY,
+        profile_id CHAR(36) NOT NULL,
+        token_hash VARCHAR(128) NOT NULL UNIQUE,
+        remember_me TINYINT(1) NOT NULL DEFAULT 0,
+        ip_address VARCHAR(120) NOT NULL DEFAULT '',
+        user_agent VARCHAR(400) NOT NULL DEFAULT '',
+        expires_at DATETIME(3) NOT NULL,
+        revoked_at DATETIME(3) NULL,
+        last_seen_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+        created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+        KEY user_sessions_profile_idx (profile_id),
+        KEY user_sessions_expires_idx (expires_at)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
     `);
-    await pool.query(
-      `CREATE INDEX IF NOT EXISTS user_sessions_profile_idx ON user_sessions(profile_id)`
-    );
-    await pool.query(
-      `CREATE INDEX IF NOT EXISTS user_sessions_expires_idx ON user_sessions(expires_at)`
-    );
     await pool.query(`
       CREATE TABLE IF NOT EXISTS password_resets (
-        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-        profile_id UUID NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
-        token_hash TEXT NOT NULL UNIQUE,
-        expires_at TIMESTAMPTZ NOT NULL,
-        used_at TIMESTAMPTZ NULL,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      )
+        id CHAR(36) NOT NULL PRIMARY KEY,
+        profile_id CHAR(36) NOT NULL,
+        token_hash VARCHAR(128) NOT NULL UNIQUE,
+        expires_at DATETIME(3) NOT NULL,
+        used_at DATETIME(3) NULL,
+        created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+        KEY password_resets_profile_idx (profile_id)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
     `);
-    await pool.query(
-      `CREATE INDEX IF NOT EXISTS password_resets_profile_idx ON password_resets(profile_id)`
-    );
   })().catch((err) => {
     schemaEnsurePromise = null;
     console.error('Failed to ensure custom auth schema:', err);
@@ -280,7 +284,7 @@ export async function revokeAllUserSessions(
         and(
           eq(userSessions.profileId, profileId),
           isNull(userSessions.revokedAt),
-          sql`${userSessions.id} <> ${exceptSessionId}::uuid`
+          sql`${userSessions.id} <> ${exceptSessionId}`
         )
       );
   } else {
@@ -343,50 +347,13 @@ export async function consumePasswordResetToken(
  * and immediately upgrades the password into profiles.password_hash (Argon2id).
  */
 export async function verifyAndUpgradeLegacyPassword(
-  profile: typeof profiles.$inferSelect,
-  plainPassword: string
+  _profile: typeof profiles.$inferSelect,
+  _plainPassword: string
 ): Promise<boolean> {
-  if (!plainPassword) return false;
-  try {
-    const check = await pool.query(
-      `SELECT EXISTS (
-         SELECT 1 FROM information_schema.tables
-         WHERE table_schema = 'auth' AND table_name = 'users'
-       ) AS has_legacy`
-    );
-    if (!check.rows[0]?.has_legacy) return false;
-
-    const cleanEmail = profile.email.trim().toLowerCase();
-    const res = await pool.query(
-      `SELECT
-         id,
-         banned_until,
-         (encrypted_password IS NOT NULL AND extensions.crypt($1, encrypted_password) = encrypted_password) AS valid
-       FROM auth.users
-       WHERE lower(email) = $2
-       LIMIT 1`,
-      [plainPassword, cleanEmail]
-    );
-    const row = res.rows[0] as { id: string; banned_until: string | Date | null; valid: boolean } | undefined;
-    if (!row || !row.valid) return false;
-    if (row.banned_until && new Date(row.banned_until).getTime() > Date.now()) {
-      return false;
-    }
-
-    const upgradedHash = await hashPassword(plainPassword);
-    await db
-      .update(profiles)
-      .set({
-        passwordHash: upgradedHash,
-        emailVerified: true,
-        updatedAt: new Date(),
-      })
-      .where(eq(profiles.id, profile.id));
-
-    return true;
-  } catch {
-    return false;
-  }
+  // Legacy Supabase (PostgreSQL auth.users) verification is not available
+  // on MySQL. Accounts must have profiles.password_hash set (Argon2id);
+  // users without one should use the password-reset flow.
+  return false;
 }
 
 export function validatePasswordStrength(password: string): { ok: boolean; error?: string } {
