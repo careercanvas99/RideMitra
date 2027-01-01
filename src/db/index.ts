@@ -29,6 +29,13 @@ function pickMysqlConnectionUrl(): string {
 function buildPool(): mysql.Pool {
   const url = pickMysqlConnectionUrl();
   const common: mysql.PoolOptions = {
+    // GoDaddy Hosted MySQL 8 uses caching_sha2_password over non-TLS;
+    // without this mysql2 cannot retrieve the server RSA public key and
+    // fresh connections fail fatally with
+    // PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED ("Server requested authentication
+    // using caching_sha2_password..."). Applies to both the mysql:// URI
+    // and DB_* config paths via this shared options object.
+    allowPublicKeyRetrieval: true,
     waitForConnections: true,
     connectionLimit: process.env.VERCEL ? 3 : 10,
     connectTimeout: 15000,
