@@ -13,6 +13,92 @@ const PASSWORD_RESET_TTL_MS = PASSWORD_RESET_TTL_MINUTES * 60 * 1000;
 
 let schemaEnsurePromise: Promise<void> | null = null;
 
+const SAFE_COLLATION = /^[a-z0-9_]+$/i;
+
+/**
+ * Collation the auth tables must use so joins/comparisons against
+ * `profiles` never hit "Illegal mix of collations".
+ *
+ * GoDaddy Hosted MySQL 8 defaults to utf8mb4_0900_ai_ci, while the
+ * MariaDB import SQL created tables with utf8mb4_unicode_ci. Hardcoding
+ * either one breaks the other server (MariaDB has no 0900 collation),
+ * so align to the actual collation of profiles.id, falling back to the
+ * database collation.
+ */
+async function resolveAuthCollation(): Promise<string> {
+  try {
+    const [rows]: any = await pool.query(
+      `SELECT collation_name AS c FROM information_schema.columns
+       WHERE table_schema = DATABASE() AND table_name = 'profiles'
+         AND column_name = 'id' AND collation_name IS NOT NULL
+       LIMIT 1`
+    );
+    const fromProfiles = String(rows?.[0]?.c || '');
+    if (SAFE_COLLATION.test(fromProfiles)) return fromProfiles;
+  } catch {
+    // fall through to database collation
+  }
+  const [rows]: any = await pool.query(`SELECT @@collation_database AS c`);
+  const fromDb = String(rows?.[0]?.c || '');
+  return SAFE_COLLATION.test(fromDb) ? fromDb : 'utf8mb4_unicode_ci';
+}
+
+/**
+ * Converts an existing auth table to the target collation if any of its
+ * string columns differ. Foreign keys to profiles can block CONVERT, so
+ * drop and re-add them around the conversion when needed.
+ * Failures are logged, not fatal: the app should still start.
+ */
+async function alignTableCollation(table: string, targetCollation: string): Promise<void> {
+  try {
+    const [cols]: any = await pool.query(
+      `SELECT column_name AS name, collation_name AS c
+       FROM information_schema.columns
+       WHERE table_schema = DATABASE() AND table_name = ?
+         AND collation_name IS NOT NULL`,
+      [table]
+    );
+    if (!cols.length) return; // table does not exist yet
+    if (cols.every((col: any) => String(col.c) === targetCollation)) return;
+
+    const convert = () =>
+      pool.query(
+        `ALTER TABLE \`${table}\` CONVERT TO CHARACTER SET utf8mb4 COLLATE ${targetCollation}`
+      );
+    try {
+      await convert();
+    } catch {
+      // Likely blocked by the FK to profiles: drop FKs, convert, re-add.
+      const [fks]: any = await pool.query(
+        `SELECT constraint_name AS name, column_name AS col,
+                referenced_table_name AS refTable, referenced_column_name AS refCol
+         FROM information_schema.key_column_usage
+         WHERE table_schema = DATABASE() AND table_name = ?
+           AND referenced_table_name IS NOT NULL`,
+        [table]
+      );
+      for (const fk of fks) {
+        await pool.query(`ALTER TABLE \`${table}\` DROP FOREIGN KEY \`${fk.name}\``);
+      }
+      await convert();
+      for (const fk of fks) {
+        await pool
+          .query(
+            `ALTER TABLE \`${table}\` ADD CONSTRAINT \`${fk.name}\`
+             FOREIGN KEY (\`${fk.col}\`) REFERENCES \`${fk.refTable}\`(\`${fk.refCol}\`)
+             ON DELETE CASCADE`
+          )
+          .catch((err: unknown) =>
+            console.error(`Failed to re-add FK ${fk.name} on ${table}:`, err)
+          );
+      }
+    }
+    console.log(`Aligned ${table} collation to ${targetCollation}`);
+  } catch (err) {
+    console.error(`Failed to align ${table} collation to ${targetCollation}:`, err);
+  }
+}
+
 /**
  * Ensures custom SQL authentication columns and tables exist idempotently
  * without modifying or deleting any existing RideMitra records.
@@ -23,13 +109,27 @@ export async function ensureCustomAuthSchema(): Promise<void> {
     // MySQL/MariaDB: tables are created by
     // database/ridemitra_mariadb_phpmyadmin.sql (+ godaddy_auth_upgrade).
     // CREATE TABLE IF NOT EXISTS here is a safety net only.
+    const collation = await resolveAuthCollation();
     const [cols]: any = await pool.query(
-      `SELECT column_name AS c FROM information_schema.columns
+      `SELECT column_name AS c, collation_name AS coll
+       FROM information_schema.columns
        WHERE table_schema = DATABASE() AND table_name = 'profiles'
          AND column_name = 'password_hash'`
     );
     if (!cols.length) {
-      await pool.query(`ALTER TABLE profiles ADD COLUMN password_hash TEXT NULL`);
+      await pool.query(
+        `ALTER TABLE profiles ADD COLUMN password_hash TEXT
+         CHARACTER SET utf8mb4 COLLATE ${collation} NULL`
+      );
+    } else if (cols[0].coll && String(cols[0].coll) !== collation) {
+      await pool
+        .query(
+          `ALTER TABLE profiles MODIFY password_hash TEXT
+           CHARACTER SET utf8mb4 COLLATE ${collation} NULL`
+        )
+        .catch((err: unknown) =>
+          console.error('Failed to align profiles.password_hash collation:', err)
+        );
     }
     await pool.query(`
       CREATE TABLE IF NOT EXISTS user_sessions (
@@ -45,7 +145,7 @@ export async function ensureCustomAuthSchema(): Promise<void> {
         created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
         KEY user_sessions_profile_idx (profile_id),
         KEY user_sessions_expires_idx (expires_at)
-      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=${collation}
     `);
     await pool.query(`
       CREATE TABLE IF NOT EXISTS password_resets (
@@ -56,8 +156,13 @@ export async function ensureCustomAuthSchema(): Promise<void> {
         used_at DATETIME(3) NULL,
         created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
         KEY password_resets_profile_idx (profile_id)
-      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=${collation}
     `);
+    // Self-heal tables created earlier with a mismatched collation
+    // (e.g. utf8mb4_unicode_ci auth tables vs utf8mb4_0900_ai_ci profiles
+    // on GoDaddy Hosted MySQL 8, which broke the session join).
+    await alignTableCollation('user_sessions', collation);
+    await alignTableCollation('password_resets', collation);
   })().catch((err) => {
     schemaEnsurePromise = null;
     console.error('Failed to ensure custom auth schema:', err);

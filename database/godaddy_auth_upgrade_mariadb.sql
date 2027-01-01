@@ -2,6 +2,19 @@
 -- RideMitra — Idempotent MariaDB / MySQL Auth Upgrade for GoDaddy phpMyAdmin
 -- Safe to run on an existing GoDaddy MariaDB/MySQL database imported from
 -- database/ridemitra_mariadb_phpmyadmin.sql. Preserves all existing records.
+--
+-- COLLATION NOTE: this file stays MariaDB-compatible
+-- (utf8mb4_unicode_ci; MariaDB has no utf8mb4_0900_ai_ci). GoDaddy
+-- Hosted MySQL 8 defaults to utf8mb4_0900_ai_ci, and mixing the two
+-- breaks the session join with "Illegal mix of collations". The app
+-- self-heals on startup (src/lib/customAuth.ts ensureCustomAuthSchema):
+-- it aligns user_sessions/password_resets to the collation of
+-- profiles.id. On hosted MySQL 8 you may instead change the COLLATE
+-- below to utf8mb4_0900_ai_ci before running, or run afterwards:
+--   ALTER TABLE user_sessions CONVERT TO CHARACTER SET utf8mb4
+--     COLLATE utf8mb4_0900_ai_ci;
+--   ALTER TABLE password_resets CONVERT TO CHARACTER SET utf8mb4
+--     COLLATE utf8mb4_0900_ai_ci;
 -- ============================================================================
 
 -- 1. Add password_hash column to profiles (MariaDB 10.2+ supports IF NOT EXISTS)
