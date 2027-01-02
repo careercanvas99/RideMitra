@@ -1,6 +1,7 @@
 import './src/lib/loadEnv.ts';
 import crypto from 'crypto';
 import express from 'express';
+import compression from 'compression';
 import fs from 'fs';
 import http from 'http';
 import path from 'path';
@@ -342,7 +343,23 @@ async function sendRideLifecycleUpdates(params: {
   }
 }
 
+// Perf: global commission rule changes rarely (admin action) but was
+// queried on every public-config and ride-search request. 60s in-memory
+// cache for the non-transactional path only; admin commission writes
+// call invalidatePublicConfigCache(). Transactional callers always read
+// fresh inside their transaction.
+let commissionRuleCache: { value: CommissionRuleInput; expiresAt: number } | null = null;
+let publicConfigCache: { value: Record<string, unknown>; expiresAt: number } | null = null;
+function invalidatePublicConfigCache() {
+  commissionRuleCache = null;
+  publicConfigCache = null;
+}
+
 async function getActiveGlobalCommissionRule(txOrDb: DbTransaction | typeof db = db): Promise<CommissionRuleInput> {
+  const useCache = txOrDb === db;
+  if (useCache && commissionRuleCache && commissionRuleCache.expiresAt > Date.now()) {
+    return commissionRuleCache.value;
+  }
   const [def] = await txOrDb
     .select()
     .from(commissionSettings)
@@ -350,19 +367,21 @@ async function getActiveGlobalCommissionRule(txOrDb: DbTransaction | typeof db =
     .orderBy(desc(commissionSettings.effectiveFrom))
     .limit(1);
 
-  if (!def) {
-    return { ...DEFAULT_PLATFORM_COMMISSION_RULE };
+  const rule: CommissionRuleInput = !def
+    ? { ...DEFAULT_PLATFORM_COMMISSION_RULE }
+    : {
+        commissionType: def.commissionType as CommissionType,
+        fixedAmountPaise: def.fixedAmountPaise,
+        percentageBps: def.percentageBps,
+        minCommissionPaise: def.minCommissionPaise,
+        maxCommissionPaise: def.maxCommissionPaise,
+        appliedSource: 'global_default',
+        commissionSettingId: def.id,
+      };
+  if (useCache) {
+    commissionRuleCache = { value: rule, expiresAt: Date.now() + 60_000 };
   }
-
-  return {
-    commissionType: def.commissionType as CommissionType,
-    fixedAmountPaise: def.fixedAmountPaise,
-    percentageBps: def.percentageBps,
-    minCommissionPaise: def.minCommissionPaise,
-    maxCommissionPaise: def.maxCommissionPaise,
-    appliedSource: 'global_default',
-    commissionSettingId: def.id,
-  };
+  return rule;
 }
 
 async function resolveRuleForRide(
@@ -1030,6 +1049,9 @@ export async function createExpressApp(options?: {
 }): Promise<express.Express> {
   const app = express();
   app.set('trust proxy', 1);
+  // gzip/brotli-capable compression for HTML/JSON/JS/CSS (skips small
+  // bodies and already-compressed media by content type).
+  app.use(compression());
 
   // Security headers (preserve iframe embed compatibility; no X-Frame-Options)
   app.use((_req, res, next) => {
@@ -1096,6 +1118,12 @@ export async function createExpressApp(options?: {
 
   app.get('/api/config/public', async (_req, res) => {
     try {
+      // Perf: 3 DB queries per hit before; now 60s in-memory cache.
+      // Admin config/commission/gateway writes invalidate it.
+      res.setHeader('Cache-Control', 'public, max-age=60, stale-while-revalidate=120');
+      if (publicConfigCache && publicConfigCache.expiresAt > Date.now()) {
+        return res.json(publicConfigCache.value);
+      }
       const globalRule = await getActiveGlobalCommissionRule();
       const paySettings = await getOrInitPlatformPaymentSettings();
       const cfMeta = await getCashfreePublicMeta();
@@ -1104,7 +1132,7 @@ export async function createExpressApp(options?: {
         process.env.GOOGLE_MAPS_API_KEY ||
         ''
       ).trim();
-      res.json({
+      const payload = {
         paymentModel: 'cashfree_post_trip_start',
         paymentGateway: 'cashfree',
         cashfreeConfigured: cfMeta.configured,
@@ -1114,7 +1142,9 @@ export async function createExpressApp(options?: {
         googleMapsApiKey: runtimeMapsKey,
         defaultCommission: globalRule,
         platformUpiId: paySettings.upiId,
-      });
+      };
+      publicConfigCache = { value: payload, expiresAt: Date.now() + 60_000 };
+      res.json(payload);
     } catch (err) {
       console.error('Failed to load public config:', err);
       res.status(500).json({ error: 'Failed to load configuration' });
@@ -2639,6 +2669,11 @@ export async function createExpressApp(options?: {
       const sortBy = String(req.query.sortBy || 'departure_asc').trim().toLowerCase();
       const departureWindow = String(req.query.departureWindow || '').trim().toLowerCase();
       const includeAllStatuses = req.query.allStatuses === 'true';
+      // Pagination: default 50, max 100 per page (was unbounded).
+      const pageLimit = Math.min(100, Math.max(1, Math.floor(Number(req.query.limit) || 50)));
+      const pageOffset = Math.max(0, Math.floor(Number(req.query.offset) || 0));
+      // Escape LIKE wildcards in user input.
+      const likePrefix = (v: string) => `${v.replace(/[%_\\]/g, '\\$&')}%`;
 
       const conditions = [eq(rides.isDemo, false), eq(profiles.isDemo, false)];
       if (!includeAllStatuses) {
@@ -2651,8 +2686,13 @@ export async function createExpressApp(options?: {
           )!
         );
       }
-      if (from) conditions.push(like(rides.originCity, `%${from}%`));
-      if (to) conditions.push(like(rides.destinationCity, `%${to}%`));
+      // Prefix match (was '%city%', which defeats the route index).
+      // Search UI sends full city names / typed prefixes, both match.
+      if (from) conditions.push(like(rides.originCity, likePrefix(from)));
+      if (to) conditions.push(like(rides.destinationCity, likePrefix(to)));
+      if (vehicleType && vehicleType !== 'all') {
+        conditions.push(sql`lower(${vehicles.vehicleType}) = ${vehicleType}`);
+      }
       if (seatsNeeded > 0) conditions.push(gte(rides.availableSeats, seatsNeeded));
       if (maxPriceInr > 0) conditions.push(lte(rides.pricePerSeatPaise, Math.round(maxPriceInr * 100)));
       if (minRating > 0) conditions.push(gte(driverProfiles.ratingAvg, Math.round(minRating * 100)));
@@ -2692,7 +2732,10 @@ export async function createExpressApp(options?: {
         .innerJoin(profiles, eq(driverProfiles.profileId, profiles.id))
         .innerJoin(vehicles, eq(rides.vehicleId, vehicles.id))
         .where(conditions.length > 0 ? and(...conditions) : undefined)
-        .orderBy(rides.departureTime);
+        .orderBy(rides.departureTime)
+        // Bounded fetch (was unbounded): enough rows for the JS
+        // departure-window filter + requested page, hard cap 500.
+        .limit(Math.min(500, pageOffset + pageLimit * 5));
 
       const globalRule = await getActiveGlobalCommissionRule();
 
@@ -2790,7 +2833,13 @@ export async function createExpressApp(options?: {
         enriched.sort((a, b) => b.driver.ratingAvg - a.driver.ratingAvg);
       }
 
-      res.json({ rides: enriched });
+      const total = enriched.length;
+      const page = enriched.slice(pageOffset, pageOffset + pageLimit);
+      res.setHeader('Cache-Control', 'private, max-age=15');
+      res.json({
+        rides: page,
+        pagination: { limit: pageLimit, offset: pageOffset, total, hasMore: pageOffset + page.length < total },
+      });
     } catch (err) {
       console.error('Ride search failed:', err);
       res.status(500).json({ error: 'Failed to search rides' });
@@ -8007,6 +8056,7 @@ export async function createExpressApp(options?: {
         details: { upiId: updated.upiId, accountHolderName: updated.accountHolderName },
       });
 
+      invalidatePublicConfigCache();
       res.json({ settings: updated });
     } catch (err) {
       console.error('Update platform payment settings failed:', err);
@@ -10541,6 +10591,7 @@ export async function createExpressApp(options?: {
         },
       });
 
+      invalidatePublicConfigCache();
       res.status(201).json({ setting: created });
     } catch (err) {
       console.error('Create commission rule failed:', err);
@@ -10603,6 +10654,7 @@ export async function createExpressApp(options?: {
         details: { name: updated.name, commissionType: updated.commissionType },
       });
 
+      invalidatePublicConfigCache();
       res.json({ setting: updated });
     } catch (err) {
       console.error('Update commission rule failed:', err);
@@ -10628,6 +10680,7 @@ export async function createExpressApp(options?: {
         entityId: settingId,
         details: { name: existing.name },
       });
+      invalidatePublicConfigCache();
       res.json({ ok: true });
     } catch (err) {
       console.error('Delete commission rule failed:', err);
@@ -10664,6 +10717,7 @@ export async function createExpressApp(options?: {
         details: { name: updated.name },
       });
 
+      invalidatePublicConfigCache();
       res.json({ setting: updated });
     } catch (err) {
       console.error('Activate commission rule failed:', err);
@@ -11031,6 +11085,7 @@ export async function createExpressApp(options?: {
         getCashfreePayoutPublicMeta(),
         lookupServerOutboundIp(),
       ]);
+      invalidatePublicConfigCache();
       res.json({ ok: true, config: { ...meta, serverOutboundIp }, verification });
     } catch (err) {
       console.error('Admin payout gateway config update error:', err);
@@ -11091,6 +11146,7 @@ export async function createExpressApp(options?: {
         details: {},
       });
       const meta = await getCashfreePayoutPublicMeta();
+      invalidatePublicConfigCache();
       res.json({ ok: true, config: meta });
     } catch (err) {
       console.error('Admin payout gateway config clear error:', err);
@@ -11427,6 +11483,7 @@ export async function createExpressApp(options?: {
       });
 
       const meta = await getCashfreePublicMeta();
+      invalidatePublicConfigCache();
       res.json({ ok: true, config: meta });
     } catch (err) {
       console.error('Admin gateway config update error:', err);
@@ -12542,9 +12599,42 @@ export async function createExpressApp(options?: {
         },
       };
 
-      app.use(express.static(distPath, { index: false }));
+      // Perf: cache index.html template + rendered variants in memory.
+      // Was fs.readFileSync + ~10 regex replaces on EVERY page request.
+      // Template reloads when dist/index.html mtime changes (redeploy);
+      // rendered cache is bounded and keyed by page/from/to/baseUrl.
+      let indexTemplate: { html: string; mtimeMs: number } | null = null;
+      const renderedHtmlCache = new Map<string, string>();
+      const loadIndexTemplate = (): string | null => {
+        try {
+          const stat = fs.statSync(indexHtmlPath);
+          if (!indexTemplate || indexTemplate.mtimeMs !== stat.mtimeMs) {
+            indexTemplate = { html: fs.readFileSync(indexHtmlPath, 'utf8'), mtimeMs: stat.mtimeMs };
+            renderedHtmlCache.clear();
+          }
+          return indexTemplate.html;
+        } catch {
+          return null;
+        }
+      };
+
+      app.use(
+        express.static(distPath, {
+          index: false,
+          maxAge: '30d',
+          immutable: true,
+          setHeaders: (res, filePath) => {
+            // HTML must revalidate; only hashed /assets/ are immutable,
+            // other static files (ads.txt, verification) cache briefly.
+            if (filePath.endsWith('.html')) res.setHeader('Cache-Control', 'no-cache');
+            else if (!filePath.includes(`${path.sep}assets${path.sep}`))
+              res.setHeader('Cache-Control', 'public, max-age=86400');
+          },
+        })
+      );
       app.get('*', (req, res) => {
-        if (!fs.existsSync(indexHtmlPath)) {
+        const templateHtml = loadIndexTemplate();
+        if (!templateHtml) {
           res.status(404).send('Frontend build not found.');
           return;
         }
@@ -12583,7 +12673,14 @@ export async function createExpressApp(options?: {
           ? 'index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1'
           : 'noindex, nofollow';
 
-        let html = fs.readFileSync(indexHtmlPath, 'utf8');
+        const htmlCacheKey = [baseUrl, rawPage, cleanFrom, cleanTo].join('|');
+        const cachedHtml = renderedHtmlCache.get(htmlCacheKey);
+        if (cachedHtml) {
+          res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=600');
+          res.type('text/html').send(cachedHtml);
+          return;
+        }
+        let html = templateHtml;
         html = html.replace(/https:\/\/ridemitra\.live/g, baseUrl);
         html = html.replace(/<title>[\s\S]*?<\/title>/, `<title>${safeTitle}</title>`);
         html = html.replace(
@@ -12654,6 +12751,9 @@ export async function createExpressApp(options?: {
             html = html.replace('</head>', `${injectTags.join('\n')}\n  </head>`);
           }
         }
+        if (renderedHtmlCache.size >= 200) renderedHtmlCache.clear();
+        renderedHtmlCache.set(htmlCacheKey, html);
+        res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=600');
         res.type('text/html').send(html);
       });
     }
