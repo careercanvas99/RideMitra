@@ -13,6 +13,9 @@ import { useAuth } from '../context/AuthContext';
 import { ADSENSE_SLOTS } from '../lib/adsense';
 import { findCityCoordinates, haversineDistanceKm, INDIAN_CITIES, matchCityCoordinates } from '../lib/indianCities';
 import { AppPage, RideListing } from '../types/ridemitra';
+// Imported (not literal /src/... paths) so Vite bundles/hashes them for production.
+import heroHighwayJpg from '../assets/images/hero_indian_highway_1795674178190.jpg';
+import safetyCarJpg from '../assets/images/safety_verified_car_1795674179064.jpg';
 
 interface HomePageProps {
   mapsEnabled: boolean;
@@ -743,7 +746,7 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
             ) : (
               <div className="relative w-full min-h-[280px] lg:h-full rounded-2xl overflow-hidden bg-[#1b2b4e] border border-white/10">
                 <img
-                  src="/src/assets/images/hero_indian_highway_1795674178190.jpg"
+                  src={heroHighwayJpg}
                   alt="Modern SUV travelling on an Indian expressway at golden hour"
                   referrerPolicy="no-referrer"
                   className="w-full h-full object-cover"
@@ -1016,7 +1019,8 @@ export function HomePage({ mapsEnabled, quotaExceeded, onSearch, onNavigate }: H
       <section className="max-w-7xl mx-auto px-4 sm:px-6 grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
         <div className="lg:col-span-6 rounded-2xl overflow-hidden border border-slate-200 bg-white">
           <img
-            src="/src/assets/images/safety_verified_car_1795674179064.jpg"
+            src={safetyCarJpg}
+            loading="lazy"
             alt="Clean Indian SUV cabin with live highway navigation"
             referrerPolicy="no-referrer"
             className="w-full h-72 sm:h-80 object-cover"

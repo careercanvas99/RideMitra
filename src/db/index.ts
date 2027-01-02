@@ -37,8 +37,20 @@ function buildPool(): mysql.Pool {
     // and DB_* config paths via this shared options object.
     allowPublicKeyRetrieval: true,
     waitForConnections: true,
-    connectionLimit: process.env.VERCEL ? 3 : 10,
-    connectTimeout: 15000,
+    // Env-configurable (DB_POOL_LIMIT / DB_POOL_QUEUE_LIMIT). 25 default
+    // (was 10): authenticated requests + search share this pool, and 10
+    // connections queued badly under even modest concurrency. Bounded
+    // queue so overload fails fast instead of hanging unboundedly.
+    connectionLimit: (() => {
+      const n = Number(process.env.DB_POOL_LIMIT);
+      if (Number.isFinite(n) && n > 0) return Math.min(100, Math.floor(n));
+      return process.env.VERCEL ? 3 : 25;
+    })(),
+    queueLimit: (() => {
+      const n = Number(process.env.DB_POOL_QUEUE_LIMIT);
+      return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 100;
+    })(),
+    connectTimeout: 10000,
     enableKeepAlive: true,
     keepAliveInitialDelay: 10000,
     timezone: 'Z',

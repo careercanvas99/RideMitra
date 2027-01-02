@@ -247,45 +247,56 @@ export async function loadAuthUserByProfileId(profileId: string): Promise<AuthUs
   const [profile] = await db.select().from(profiles).where(eq(profiles.id, profileId)).limit(1);
   if (!profile) return null;
 
-  const [passengerProfile] = await db
-    .insert(passengerProfiles)
-    .values({
-      profileId: profile.id,
-      preferredCity: profile.city || 'Hyderabad',
-      isDemo: false,
-    })
-    .onConflictDoUpdate({
-      target: passengerProfiles.profileId,
-      set: { updatedAt: new Date() },
-    })
-    .returning();
-
-  await db
-    .insert(userRoles)
-    .values({
-      profileId: profile.id,
-      role: 'passenger',
-    })
-    .onConflictDoNothing();
-
-  if (
-    profile.role === 'super_admin' ||
-    profile.role === 'admin' ||
-    (isConfiguredAdminEmail(profile.email) && profile.emailVerified)
-  ) {
-    await db
-      .insert(userRoles)
+  // Perf: this runs on EVERY authenticated request, so read first and
+  // only write when a row is actually missing (previously an upsert +
+  // role inserts on every request, serialising on the DB pool).
+  let [passengerProfile] = await db
+    .select()
+    .from(passengerProfiles)
+    .where(eq(passengerProfiles.profileId, profile.id))
+    .limit(1);
+  if (!passengerProfile) {
+    [passengerProfile] = await db
+      .insert(passengerProfiles)
       .values({
         profileId: profile.id,
-        role: 'super_admin',
+        preferredCity: profile.city || 'Hyderabad',
+        isDemo: false,
       })
-      .onConflictDoNothing();
+      .onConflictDoUpdate({
+        target: passengerProfiles.profileId,
+        set: { updatedAt: new Date() },
+      })
+      .returning();
   }
 
-  const roleRows = await db
+  let roleRows = await db
     .select()
     .from(userRoles)
     .where(eq(userRoles.profileId, profile.id));
+  const existingRoles = new Set(roleRows.map((r) => r.role));
+  const rolesToAdd: string[] = [];
+  if (!existingRoles.has('passenger')) rolesToAdd.push('passenger');
+  if (
+    (profile.role === 'super_admin' ||
+      profile.role === 'admin' ||
+      (isConfiguredAdminEmail(profile.email) && profile.emailVerified)) &&
+    !existingRoles.has('super_admin')
+  ) {
+    rolesToAdd.push('super_admin');
+  }
+  for (const role of rolesToAdd) {
+    await db
+      .insert(userRoles)
+      .values({ profileId: profile.id, role })
+      .onConflictDoNothing();
+  }
+  if (rolesToAdd.length > 0) {
+    roleRows = await db
+      .select()
+      .from(userRoles)
+      .where(eq(userRoles.profileId, profile.id));
+  }
 
   const [driverProfile] = await db
     .select()
@@ -464,11 +475,19 @@ export const requireRole = (role: 'super_admin' | 'driver' | 'passenger') => {
 
 // Sliding window in-memory rate limiter for write/sensitive routes
 const rateBuckets = new Map<string, number[]>();
+let lastRateBucketCleanup = 0;
 
 export function rateLimit(maxRequests = 60, windowMs = 60000) {
   return (req: Request, res: Response, next: NextFunction) => {
     const key = `${req.ip || 'unknown'}:${req.baseUrl || req.path}`;
     const now = Date.now();
+    // Opportunistic cleanup so the bucket map cannot grow unboundedly.
+    if (now - lastRateBucketCleanup > 5 * 60 * 1000) {
+      lastRateBucketCleanup = now;
+      for (const [k, hits] of rateBuckets) {
+        if (hits.every((ts) => now - ts >= 10 * 60 * 1000)) rateBuckets.delete(k);
+      }
+    }
     const hits = (rateBuckets.get(key) || []).filter((ts) => now - ts < windowMs);
     if (hits.length >= maxRequests) {
       res.setHeader('Retry-After', String(Math.ceil(windowMs / 1000)));
